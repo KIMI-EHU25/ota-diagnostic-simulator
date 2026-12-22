@@ -8,9 +8,17 @@ from __future__ import annotations
 
 from decimal import Decimal
 from enum import StrEnum
-from typing import Self
+from typing import Annotated, Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    StringConstraints,
+    model_validator,
+)
 
 
 class OtaStage(StrEnum):
@@ -32,26 +40,47 @@ class OtaStage(StrEnum):
 
 TERMINAL_STAGES = frozenset({OtaStage.COMPLETED, OtaStage.FAILED, OtaStage.CANCELLED})
 
+Identifier = Annotated[
+    str,
+    StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"),
+]
+
+
+class ReportableFailureCode(StrEnum):
+    """Closed set of failure codes a vehicle report may carry.
+
+    ``SIM_TIMEOUT`` is a private simulator control and is intentionally absent: a
+    watchdog stop must not create a vehicle failure report.
+    """
+
+    PRECHECK_FAILED = "PRECHECK_FAILED"
+    STORAGE_INSUFFICIENT = "STORAGE_INSUFFICIENT"
+    TRANSFER_TIMEOUT = "TRANSFER_TIMEOUT"
+    RETRY_EXHAUSTED = "RETRY_EXHAUSTED"
+    VERIFICATION_FAILED = "VERIFICATION_FAILED"
+    INSTALLATION_FAILED = "INSTALLATION_FAILED"
+    POST_INSTALL_CHECK_FAILED = "POST_INSTALL_CHECK_FAILED"
+
 
 class ObservationPayload(BaseModel):
     """Allowlisted fields a vehicle report may carry."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
-    vehicle_id: str = Field(min_length=1, max_length=64)
-    vehicle_profile: str = Field(min_length=1, max_length=64)
+    vehicle_id: Identifier
+    vehicle_profile: Identifier
     reported_stage: OtaStage
-    retained_bytes: int = Field(ge=0)
-    package_size_bytes: int = Field(gt=0)
+    retained_bytes: StrictInt = Field(ge=0)
+    package_size_bytes: StrictInt = Field(gt=0)
     displayed_progress_pct: Decimal = Field(ge=0, le=100)
     throughput_mbps: Decimal = Field(ge=0)
-    connected: bool
-    retries: int = Field(ge=0)
-    storage_available_bytes: int = Field(ge=0)
-    latency_ms: int | None = Field(default=None, ge=0)
-    reported_version: str = Field(min_length=1, max_length=64)
-    target_version: str = Field(min_length=1, max_length=64)
-    failure_code: str | None = Field(default=None, max_length=64)
+    connected: StrictBool
+    retries: StrictInt = Field(ge=0)
+    storage_available_bytes: StrictInt = Field(ge=0)
+    latency_ms: StrictInt | None = Field(default=None, ge=0)
+    reported_version: Identifier
+    target_version: Identifier
+    failure_code: ReportableFailureCode | None = None
 
     @model_validator(mode="after")
     def validate_stage_fields(self) -> Self:
@@ -69,11 +98,11 @@ class ObservedSnapshot(ObservationPayload):
 
     model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
-    source_sequence: int = Field(ge=1)
-    source_sim_ms: int = Field(ge=0)
-    delivered_sim_ms: int = Field(ge=0)
-    heartbeat: bool
-    terminal_report: bool
+    source_sequence: StrictInt = Field(ge=1)
+    source_sim_ms: StrictInt = Field(ge=0)
+    delivered_sim_ms: StrictInt = Field(ge=0)
+    heartbeat: StrictBool
+    terminal_report: StrictBool
 
     @model_validator(mode="after")
     def validate_delivery(self) -> Self:

@@ -102,6 +102,8 @@ class Faults(BaseModel):
     telemetry_suppression: TelemetrySuppression | None = None
     network_outages: tuple[NetworkOutage, ...] = ()
     checkpoint_losses: tuple[CheckpointLoss, ...] = ()
+    verification_failure: bool = False
+    post_install_check_failure: bool = False
 
     @model_validator(mode="after")
     def validate_schedules(self) -> Self:

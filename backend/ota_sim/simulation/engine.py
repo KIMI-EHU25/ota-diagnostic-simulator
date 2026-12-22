@@ -11,7 +11,12 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from decimal import ROUND_HALF_UP, Decimal
 
-from ota_sim.observation.contracts import TERMINAL_STAGES, ObservationPayload, OtaStage
+from ota_sim.observation.contracts import (
+    TERMINAL_STAGES,
+    ObservationPayload,
+    OtaStage,
+    ReportableFailureCode,
+)
 from ota_sim.simulation.config import (
     TICK_MS,
     CheckpointLoss,
@@ -20,6 +25,7 @@ from ota_sim.simulation.config import (
 )
 from ota_sim.simulation.edges import (
     FailureReason,
+    InvalidTransition,
     StageTransition,
     TransitionReason,
     validate_transition,
@@ -167,6 +173,7 @@ class SimulationEngine:
                 self._transition(OtaStage.DOWNLOADING, TransitionReason.NORMAL.value, now=now)
                 if state.download_started_sim_ms is None:
                     state.download_started_sim_ms = now
+                    self._start_due_outage(download_elapsed_after=0)
         elif state.stage is OtaStage.IDLE:
             if state.stage_elapsed_ms >= config.idle_ms:
                 self._transition(OtaStage.UPDATE_AVAILABLE, TransitionReason.NORMAL.value, now=now)
@@ -187,7 +194,15 @@ class SimulationEngine:
                     state.connecting_target_ms = config.connecting_ms
         elif state.stage is OtaStage.VERIFYING:
             if state.stage_elapsed_ms >= config.verification_ms:
-                self._transition(OtaStage.READY_TO_INSTALL, TransitionReason.NORMAL.value, now=now)
+                if config.faults.verification_failure:
+                    state.failure_reason = FailureReason.VERIFICATION_FAILED
+                    self._transition(
+                        OtaStage.FAILED, FailureReason.VERIFICATION_FAILED.value, now=now
+                    )
+                else:
+                    self._transition(
+                        OtaStage.READY_TO_INSTALL, TransitionReason.NORMAL.value, now=now
+                    )
         elif state.stage is OtaStage.READY_TO_INSTALL:
             if state.stage_elapsed_ms >= config.ready_hold_ms:
                 self._transition(OtaStage.INSTALLING, TransitionReason.NORMAL.value, now=now)
@@ -200,21 +215,29 @@ class SimulationEngine:
             state.stage is OtaStage.POST_INSTALL_CHECK
             and state.stage_elapsed_ms >= config.post_install_check_ms
         ):
-            self._transition(OtaStage.COMPLETED, TransitionReason.NORMAL.value, now=now)
-            if not state.completion_committed:
-                state.installed_version = config.target_version
-                state.completion_committed = True
+            if config.faults.post_install_check_failure:
+                state.failure_reason = FailureReason.POST_INSTALL_CHECK_FAILED
+                self._transition(
+                    OtaStage.FAILED, FailureReason.POST_INSTALL_CHECK_FAILED.value, now=now
+                )
+            else:
+                self._transition(OtaStage.COMPLETED, TransitionReason.NORMAL.value, now=now)
+                if not state.completion_committed:
+                    state.installed_version = config.target_version
+                    state.completion_committed = True
 
         # The watchdog runs only after valid progress/terminal work. A valid
         # completion in this tick therefore wins the same-tick timeout.
+        watchdog_failed = False
         if not state.terminal and now >= config.watchdog_ms:
             state.failure_reason = FailureReason.SIM_TIMEOUT
             self._transition(OtaStage.FAILED, FailureReason.SIM_TIMEOUT.value, now=now)
+            watchdog_failed = True
 
         self._phase(phase_callback, "commit_transitions")
         transitioned = state.stage is not previous_stage
         heartbeat = now % config.heartbeat_ms == 0
-        due = transitioned or state.terminal or heartbeat
+        due = (transitioned or state.terminal or heartbeat) and not watchdog_failed
         candidate: ObservationCandidate | None = None
         if due:
             throughput = self._measure_throughput(now)
@@ -248,6 +271,12 @@ class SimulationEngine:
     def _transition(self, to_stage: OtaStage, reason: str, *, now: int) -> None:
         state = self.state
         validate_transition(state.stage, to_stage, reason)
+        if (
+            state.stage is OtaStage.DOWNLOADING
+            and to_stage is OtaStage.VERIFYING
+            and state.downloaded_bytes != self.config.package_size_bytes
+        ):
+            raise InvalidTransition("VERIFYING requires retained bytes to equal the package size")
         record = StageTransition(state.stage, to_stage, now, reason)
         state.stage = to_stage
         state.stage_elapsed_ms = 0
@@ -288,16 +317,29 @@ class SimulationEngine:
                 self._transition(OtaStage.FAILED, FailureReason.TRANSFER_TIMEOUT.value, now=now)
                 return
 
+        self._start_due_outage(download_elapsed_after=download_elapsed_after)
+
+    def _start_due_outage(self, *, download_elapsed_after: int) -> bool:
+        state = self.state
         outage = self._next_outage()
-        if outage is not None and download_elapsed_after >= outage.at_download_ms:
-            state.network_outage_index += 1
-            state.connected = False
-            state.network_resume_sim_ms = (
-                state.download_started_sim_ms + outage.at_download_ms + outage.duration_ms
-            )
-            self._transition(
-                OtaStage.TRANSFER_PAUSED, TransitionReason.NETWORK_INTERRUPTED.value, now=now
-            )
+        if (
+            state.stage is not OtaStage.DOWNLOADING
+            or state.download_started_sim_ms is None
+            or outage is None
+            or download_elapsed_after < outage.at_download_ms
+        ):
+            return False
+        state.network_outage_index += 1
+        state.connected = False
+        state.network_resume_sim_ms = (
+            state.download_started_sim_ms + outage.at_download_ms + outage.duration_ms
+        )
+        self._transition(
+            OtaStage.TRANSFER_PAUSED,
+            TransitionReason.NETWORK_INTERRUPTED.value,
+            now=state.sim_ms,
+        )
+        return True
 
     def _remember_frozen_progress(self, now: int) -> None:
         # The freeze suppresses both useful and attempted transfer during this tick.
@@ -390,6 +432,13 @@ class SimulationEngine:
             download_elapsed = None
         else:
             download_elapsed = state.sim_ms - state.download_started_sim_ms
+        failure_code: ReportableFailureCode | None = None
+        if state.stage is OtaStage.FAILED and state.failure_reason is not None:
+            try:
+                failure_code = ReportableFailureCode(state.failure_reason.value)
+            except ValueError:
+                # Simulator controls such as SIM_TIMEOUT are not vehicle-reportable.
+                failure_code = None
         payload = ObservationPayload(
             vehicle_id=config.vehicle_id,
             vehicle_profile=config.vehicle_profile,
@@ -404,10 +453,6 @@ class SimulationEngine:
             latency_ms=config.latency_ms if state.connected else None,
             reported_version=state.installed_version,
             target_version=config.target_version,
-            failure_code=(
-                state.failure_reason.value
-                if state.stage is OtaStage.FAILED and state.failure_reason is not None
-                else None
-            ),
+            failure_code=failure_code,
         )
         return payload

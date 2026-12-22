@@ -37,6 +37,9 @@ class TickRecord:
     phases: tuple[str, ...]
     delivered_sequence: int | None
     diagnostic_summary: SummaryCode
+    retained_bytes_delta: int
+    transferred_bytes_delta: int
+    transitions: tuple[StageTransition, ...]
 
 
 @dataclass(frozen=True)
@@ -139,6 +142,8 @@ class HeadlessRunner:
                 stopped_by_tick_limit = True
                 break
             phases: list[str] = []
+            retained_before = engine.state.downloaded_bytes
+            transferred_before = engine.state.transferred_bytes
             step = engine.step(phase_callback=phases.append)
             ticks += 1
             for transition in step.transitions:
@@ -166,8 +171,8 @@ class HeadlessRunner:
             phases.append("deliver_due_observations")
             last_diagnostic = diagnostics.evaluate(observations, step.sim_ms)
             phases.append("evaluate_rules")
-            # R01 has no durable store; the complete diagnostic result is retained
-            # before any event is exposed from this composition layer.
+            # This core has no durable store; the complete diagnostic result is
+            # retained before any event is exposed from this composition layer.
             phases.append("persist_results")
             new_events = last_diagnostic.events[emitted_count:]
             emitted_count = len(last_diagnostic.events)
@@ -185,6 +190,9 @@ class HeadlessRunner:
                     phases=tuple(phases),
                     delivered_sequence=delivered_sequence,
                     diagnostic_summary=last_diagnostic.summary,
+                    retained_bytes_delta=engine.state.downloaded_bytes - retained_before,
+                    transferred_bytes_delta=engine.state.transferred_bytes - transferred_before,
+                    transitions=step.transitions,
                 )
             )
 

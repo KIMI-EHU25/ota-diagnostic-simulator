@@ -5,6 +5,13 @@ from ota_sim.observation.contracts import (
     ObservationPayload,
     ObservedSnapshot,
     OtaStage,
+    ReportableFailureCode,
 )
 
-__all__ = ["TERMINAL_STAGES", "ObservationPayload", "ObservedSnapshot", "OtaStage"]
+__all__ = [
+    "TERMINAL_STAGES",
+    "ObservationPayload",
+    "ObservedSnapshot",
+    "OtaStage",
+    "ReportableFailureCode",
+]
