@@ -18,7 +18,7 @@ not Tesla thresholds, network-service limits, or claims about real vehicles.
 | Telemetry stale after | 3 heartbeat intervals (15,000 ms at default) | Age of the last delivered heartbeat |
 | Telemetry recovery | 2 fresh heartbeat reports, 5,000 ms apart | Required fresh evidence to close stale |
 | Download stalled after | 120,000 ms | Unchanged retained bytes while connected and DOWNLOADING |
-| Low-throughput window | 30,000 ms | Complete trailing retained-byte delta window |
+| Low-throughput window | 30,000 ms | Complete trailing retained-byte delta window covering at least 30,000 ms |
 | Low-throughput level | strictly less than 2 Mbps, greater than zero | Mean payload rate for low condition |
 | Low-throughput sustain | 60,000 ms | Duration the complete window condition must hold |
 | Low-throughput recovery | at least 3 Mbps for 30,000 ms | Clear condition, or confirmed transfer completion |
@@ -62,18 +62,26 @@ the boundary timestamp itself is evaluated first, so a threshold is met at equal
 Sample and rule handling:
 
 - Only delivered observations at or before the evaluation time are considered. Nothing is
-  predicted or interpolated into a missing interval. Rule duration windows use the
-  delivered timestamp of accepted heartbeat samples; with a constant delivery latency,
-  findings shift by that latency rather than disappearing.
+  predicted or interpolated into a missing interval. Rule duration windows use the delivered
+  timestamp of accepted reports; with a constant delivery latency, findings shift by that
+  latency rather than disappearing.
+- The heartbeat flag governs `TELEMETRY_STALE` only. Every accepted report — including a
+  transition report with `heartbeat=False` — is evidence of stage, connection, retained
+  bytes, retry counters and completion for the four non-stale rules.
 - History is sorted by delivery order with source sequence as the tie-break, duplicates are
   ignored, and a snapshot with a source timestamp older than the latest accepted snapshot
   cannot replace current state or reset freshness. A higher sequence at the same source time
   is accepted, because it is not older evidence.
-- Stage-specific rules use a contiguous fresh suffix of the relevant stage. A genuinely
-  missed heartbeat — no heartbeat delivered on the expected cadence — resets pending
-  windows; constant delivery latency with an intact heartbeat cadence does not. A stale gap
-  suspends other conclusions and clears their pending windows. A newer report after a gap
-  cannot reuse pre-gap samples to establish a duration.
+- Stage-specific rules use a contiguous fresh suffix of the relevant stage. Contiguity is
+  judged from source timestamps: a source heartbeat cadence at the expected interval stays
+  one run when delivery latency varies (for example alternating 0 s and 1 s), while a
+  genuinely missing source heartbeat resets pending windows. A stale gap suspends other
+  conclusions and clears their pending windows. A newer report after a gap cannot reuse
+  pre-gap samples to establish a duration.
+- A low-throughput window is the trailing contiguous segment covering at least the
+  30,000 ms policy window. If the cadence does not land exactly 30 s back (for example an
+  agreed 4 s profile), the shortest segment covering at least 30 s is used and its measured
+  span is the denominator of the mean rate.
 - Freshness and recovery consider reports with `heartbeat=True` only. A heartbeat sample is
   fresh when `now - source_sim_ms < 3 × expected heartbeat`. A transition-only report with
   `heartbeat=False` never refreshes freshness or counts toward recovery. Freshness is never
@@ -94,6 +102,11 @@ Sample and rule handling:
 - A gap resets pending windows before a finding opens. For a rollback, unchanged-byte timing
   restarts at the rollback sample. Explicit disconnection suppresses connected-stall claims;
   new evidence must start after reconnection.
+- For retries, the first accepted cumulative counter is a baseline, not evidence of
+  increments. Only observed increases count. A counter jump across a missing source or
+  delivery gap has unknown timing and is not converted into synthetic retry events. A
+  suspended `EXCESSIVE_RETRIES` occurrence clears after 600 s of fresh quiet reports with
+  actual retained-byte progress.
 - A confirmed failure closes unresolved findings with `ENDED_UNRESOLVED`. A terminal
   `COMPLETED` report ends telemetry staleness; it clears a transfer claim only when the
   retained byte count is the full package size, and clears a mismatch only when the

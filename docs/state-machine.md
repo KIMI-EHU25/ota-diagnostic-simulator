@@ -104,6 +104,11 @@ An outage beginning exactly when download begins is applied before that interval
 byte: transfer pauses at t=0 with no bytes added for its full duration. An outage beginning
 at 100 s pauses at t=100 and returns to `CONNECTING` at t=120 s.
 
+The same pre-work rule applies whenever download re-enters from `CONNECTING`, including
+after a checkpoint loss or an earlier outage. If a scheduled outage's whole window elapsed
+while `RETRY_WAIT` or a previous pause owned the transfer, it is treated as missed and is
+not replayed late.
+
 ## Version commit
 
 `SimulationState.installed_version` starts at the initial version. It changes exactly once,

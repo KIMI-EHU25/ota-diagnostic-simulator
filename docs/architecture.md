@@ -80,7 +80,9 @@ the owner-facing number.
 
 - `ObservationPayload` is the allowlist at the vehicle-report boundary. Any missing or
   unexpected field, non-finite number, out-of-range percentage, or bytes value above the
-  package is rejected. This is tested with injected fault/scenario/event metadata.
+  package is rejected. Numeric fields have explicit finite upper bounds, and identifiers
+  use the same bounded character rule in `SimulationConfig`. This is tested with injected
+  fault/scenario/event metadata and with oversized values.
 - `ObservedSnapshot` additionally requires delivery not earlier than its source timestamp,
   and requires the terminal flag to agree with the reported stage.
 - `HeadlessResult` is a **review/test object** containing private state, ground truth-like

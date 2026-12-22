@@ -70,11 +70,14 @@ another non-observation signal cannot refresh it. The diagnostic engine has no p
 through which such a signal could enter. An explicitly terminal delivered snapshot does
 not age further.
 
-Delivery latency does not create a synthetic heartbeat gap: pending windows are cleared
-when the next expected heartbeat is not delivered on the delivery-time cadence, while
-rule durations use the delivered timestamp of accepted heartbeat samples. With five-second
-reports and a constant six-second delivery latency, the same stall, low-throughput and
-mismatch findings appear no later than six seconds after their zero-latency times.
+Contiguity is judged from source timestamps. Reports whose source heartbeats are spaced by
+the expected cadence remain one stage run even when delivery latency alternates between
+0 s and 1 s; a heartbeat missing from the source sequence still resets pending windows.
+Rule duration windows use the delivered timestamp of accepted reports (transitions
+included), so a constant delivery latency shifts a finding by that latency rather than
+erasing it. With five-second reports and a constant six-second delivery latency, the same
+stall, low-throughput and mismatch findings appear no later than six seconds after their
+zero-latency times.
 
 ## Tick phase order
 
