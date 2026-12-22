@@ -1,0 +1,1295 @@
+"""Pure observed-data diagnostics: no simulator, database, or web dependencies."""
+
+from __future__ import annotations
+
+import hashlib
+import itertools
+from collections.abc import Sequence
+from decimal import Decimal
+
+from ota_sim.diagnostics.contracts import (
+    DiagnosticEvent,
+    DiagnosticEventType,
+    DiagnosticResult,
+    Finding,
+    FindingEvidence,
+    FindingStatus,
+    JsonScalar,
+    Resolution,
+    SummaryCode,
+)
+from ota_sim.diagnostics.policy import DiagnosticPolicy
+from ota_sim.observation.contracts import ObservedSnapshot, OtaStage
+
+_EVALUATION_STEP_MS = 1000
+_SCOPE = "session"
+_SUCCESS_PATH_AFTER_TRANSFER = frozenset(
+    {
+        OtaStage.VERIFYING,
+        OtaStage.READY_TO_INSTALL,
+        OtaStage.INSTALLING,
+        OtaStage.POST_INSTALL_CHECK,
+        OtaStage.COMPLETED,
+    }
+)
+_RULE_ORDER = (
+    "DOWNLOAD_STALLED",
+    "NETWORK_THROUGHPUT_LOW",
+    "PROGRESS_REPORTING_MISMATCH",
+    "EXCESSIVE_RETRIES",
+    "TELEMETRY_STALE",
+)
+
+
+class DiagnosticEngine:
+    """Incrementally evaluates observations every virtual second.
+
+    Public inputs are observed snapshots and the evaluation virtual time. The
+    policy is fixed at construction. Internal rule memory is derived solely from
+    those inputs and never contains laboratory or simulator state.
+    """
+
+    def __init__(self, policy: DiagnosticPolicy) -> None:
+        self.policy = policy
+        self._last_evaluated_sim_ms: int | None = None
+        self._latest: ObservedSnapshot | None = None
+        self._accepted: list[ObservedSnapshot] = []
+        self._seen_delivery_sequences: set[int] = set()
+        self._max_accepted_sequence = 0
+        self._max_accepted_source_sim_ms = -1
+        self._fresh_epoch_start_sim_ms: int | None = None
+        self._stale_recovery_count = 0
+        self._stale_recovery_last_source_ms: int | None = None
+        self._stale_recovery_first_source_ms: int | None = None
+        self._findings: dict[str, Finding] = {}
+        self._active_occurrence: dict[str, str] = {}
+        self._occurrence_counts: dict[str, int] = {}
+        self._cooldown_until: dict[str, int] = {}
+        self._pending_start: dict[str, int] = {}
+        self._low_recovery_start: int | None = None
+        self._mismatch_clear_start: int | None = None
+        self._retry_events: list[int] = []
+        self._events: list[DiagnosticEvent] = []
+        self._accepted_observation_count = 0
+        self._ignored_delivery_count = 0
+
+    # ------------------------------------------------------------------ public
+
+    def evaluate(
+        self,
+        observations: Sequence[ObservedSnapshot],
+        evaluation_sim_ms: int,
+    ) -> DiagnosticResult:
+        """Advance to ``evaluation_sim_ms``, ingesting only delivered observations."""
+
+        if isinstance(evaluation_sim_ms, bool) or not isinstance(evaluation_sim_ms, int):
+            raise TypeError("evaluation_sim_ms must be an integer")
+        if evaluation_sim_ms < 0:
+            raise ValueError("evaluation_sim_ms must be non-negative")
+        if self._last_evaluated_sim_ms is not None:
+            if evaluation_sim_ms < self._last_evaluated_sim_ms:
+                raise ValueError("evaluation time must not move backwards")
+            if evaluation_sim_ms == self._last_evaluated_sim_ms:
+                return self._result(evaluation_sim_ms)
+        for item in observations:
+            if not isinstance(item, ObservedSnapshot):
+                raise TypeError("diagnostic history accepts ObservedSnapshot values only")
+
+        ordered = sorted(
+            observations,
+            key=lambda obs: (obs.delivered_sim_ms, obs.source_sequence, obs.source_sim_ms),
+        )
+        next_tick = 0 if self._last_evaluated_sim_ms is None else self._last_evaluated_sim_ms + 1000
+        while next_tick <= evaluation_sim_ms:
+            self._ingest_delivered_at(ordered, next_tick)
+            self._evaluate_tick(next_tick)
+            self._last_evaluated_sim_ms = next_tick
+            next_tick += _EVALUATION_STEP_MS
+        if self._last_evaluated_sim_ms is not None and (
+            self._last_evaluated_sim_ms < evaluation_sim_ms
+        ):
+            # Keep non-aligned queries well-defined without pretending another full tick passed.
+            self._ingest_delivered_at(ordered, evaluation_sim_ms)
+            self._evaluate_tick(evaluation_sim_ms)
+            self._last_evaluated_sim_ms = evaluation_sim_ms
+        return self._result(evaluation_sim_ms)
+
+    # ------------------------------------------------------------- observation IO
+
+    def _ingest_delivered_at(self, ordered: Sequence[ObservedSnapshot], now_sim_ms: int) -> None:
+        for obs in ordered:
+            if obs.delivered_sim_ms > now_sim_ms:
+                break
+            if obs.source_sequence in self._seen_delivery_sequences:
+                continue
+            self._seen_delivery_sequences.add(obs.source_sequence)
+            if obs.source_sequence <= self._max_accepted_sequence:
+                self._ignored_delivery_count += 1
+                continue
+            if obs.source_sim_ms < self._max_accepted_source_sim_ms:
+                # A late, older report must never replace current state or reset freshness.
+                self._ignored_delivery_count += 1
+                continue
+            self._accept(obs, now_sim_ms)
+
+    def _accept(self, obs: ObservedSnapshot, now_sim_ms: int) -> None:
+        previous_latest = self._latest
+        self._latest = obs
+        self._accepted.append(obs)
+        self._accepted_observation_count += 1
+        self._max_accepted_sequence = obs.source_sequence
+        self._max_accepted_source_sim_ms = obs.source_sim_ms
+
+        if previous_latest is not None and obs.retries > previous_latest.retries:
+            self._retry_events.extend([obs.source_sim_ms] * (obs.retries - previous_latest.retries))
+
+        stale = self._active("TELEMETRY_STALE")
+        if stale is not None:
+            age = now_sim_ms - obs.source_sim_ms
+            if obs.terminal_report or age < self.policy.telemetry_stale_after_ms:
+                self._note_recovery_report(obs, now_sim_ms)
+            else:
+                self._reset_recovery_count()
+            return
+
+        if self._fresh_epoch_start_sim_ms is None:
+            self._fresh_epoch_start_sim_ms = obs.source_sim_ms
+
+    def _note_recovery_report(self, obs: ObservedSnapshot, now_sim_ms: int) -> None:
+        needed = self.policy.telemetry_recovery_samples
+        spacing = self.policy.expected_heartbeat_ms
+        if self._stale_recovery_count == 0:
+            self._stale_recovery_count = 1
+            self._stale_recovery_last_source_ms = obs.source_sim_ms
+            self._stale_recovery_first_source_ms = obs.source_sim_ms
+        else:
+            assert self._stale_recovery_last_source_ms is not None
+            delta = obs.source_sim_ms - self._stale_recovery_last_source_ms
+            if delta == spacing:
+                self._stale_recovery_count += 1
+                self._stale_recovery_last_source_ms = obs.source_sim_ms
+            elif delta > spacing:
+                self._stale_recovery_count = 1
+                self._stale_recovery_last_source_ms = obs.source_sim_ms
+                self._stale_recovery_first_source_ms = obs.source_sim_ms
+            # delta < spacing: an extra transition report does not count as a heartbeat.
+
+        age = now_sim_ms - obs.source_sim_ms
+        if self._stale_recovery_count >= needed and age < self.policy.telemetry_stale_after_ms:
+            stale = self._active("TELEMETRY_STALE")
+            assert stale is not None
+            self._recover(
+                stale,
+                now_sim_ms,
+                reason="TWO_CONSECUTIVE_FRESH_REPORTS",
+                compared_values={
+                    "fresh_reports": self._stale_recovery_count,
+                    "spacing_ms": spacing,
+                    "last_report_sim_ms": obs.source_sim_ms,
+                },
+                sample_refs=(obs.source_sequence,),
+                apply_cooldown=False,
+            )
+            self._fresh_epoch_start_sim_ms = self._stale_recovery_first_source_ms
+            self._reset_recovery_count()
+            self._clear_pending_windows()
+
+    def _reset_recovery_count(self) -> None:
+        self._stale_recovery_count = 0
+        self._stale_recovery_last_source_ms = None
+        self._stale_recovery_first_source_ms = None
+
+    # ------------------------------------------------------------ per-second ticks
+
+    def _evaluate_tick(self, now: int) -> None:
+        latest = self._latest
+
+        if latest is not None and latest.terminal_report:
+            if latest.reported_stage is OtaStage.FAILED:
+                self._handle_terminal_failure(now)
+            elif latest.reported_stage is OtaStage.COMPLETED:
+                self._handle_terminal_success(now)
+            else:
+                self._handle_terminal_cancelled(now)
+            return
+
+        stale_active = self._active("TELEMETRY_STALE") is not None
+        age = now if latest is None else now - latest.source_sim_ms
+        stale_by_age = age >= self.policy.telemetry_stale_after_ms
+
+        if stale_active or stale_by_age:
+            self._handle_unavailable(now, age)
+            return
+
+        if latest is None:
+            return
+        if age > self.policy.expected_heartbeat_ms:
+            self._clear_pending_windows()
+            return
+        if self._fresh_epoch_start_sim_ms is None:
+            self._fresh_epoch_start_sim_ms = latest.source_sim_ms
+
+        self._eval_stall(now)
+        self._eval_low(now)
+        self._eval_mismatch(now)
+        self._eval_retries(now)
+
+    def _handle_unavailable(self, now: int, age: int) -> None:
+        latest = self._latest
+        stale = self._active("TELEMETRY_STALE")
+        if stale is None:
+            onset = (0 if latest is None else latest.source_sim_ms) + (
+                self.policy.telemetry_stale_after_ms
+            )
+            compared: dict[str, JsonScalar] = {
+                "age_ms": max(0, age),
+                "stale_after_ms": self.policy.telemetry_stale_after_ms,
+                "expected_heartbeat_ms": self.policy.expected_heartbeat_ms,
+                "last_report_sim_ms": None if latest is None else latest.source_sim_ms,
+                "last_reported_stage": (None if latest is None else latest.reported_stage.value),
+            }
+            stale = self._open_finding(
+                "TELEMETRY_STALE",
+                first_seen_sim_ms=onset,
+                detected_sim_ms=now,
+                now_sim_ms=now,
+                compared_values=compared,
+                sample_refs=() if latest is None else (latest.source_sequence,),
+            )
+            self._suspend_other_findings(stale, now)
+            self._fresh_epoch_start_sim_ms = None
+            self._reset_recovery_count()
+            self._clear_pending_windows()
+            return
+
+        # Still stale (or awaiting a second recovery report): publish no new claims.
+        if latest is not None:
+            refs = (latest.source_sequence,)
+            compared = dict(stale.compared_values)
+            compared["age_ms"] = max(0, age)
+            compared["last_report_sim_ms"] = latest.source_sim_ms
+            stale = self._touch(stale, now, compared_values=compared, sample_refs=refs)
+            self._store(stale)
+
+    def _suspend_other_findings(self, stale: Finding, now: int) -> None:
+        for code in _RULE_ORDER:
+            if code == "TELEMETRY_STALE":
+                continue
+            other = self._active(code)
+            if other is None or other.status is not FindingStatus.OPEN:
+                continue
+            self._suspend(
+                other,
+                now,
+                reason="TELEMETRY_STALE",
+                compared_values=dict(other.compared_values),
+                sample_refs=other.sample_refs,
+            )
+
+    def _handle_terminal_failure(self, now: int) -> None:
+        latest = self._latest
+        assert latest is not None
+        for code in _RULE_ORDER:
+            finding = self._active(code)
+            if finding is None:
+                continue
+            self._end_unresolved(
+                finding,
+                now,
+                reason="CONFIRMED_FAILURE",
+                compared_values={
+                    "terminal_stage": latest.reported_stage.value,
+                    "failure_code": latest.failure_code,
+                },
+                sample_refs=(latest.source_sequence,),
+            )
+        self._clear_pending_windows()
+        self._reset_recovery_count()
+
+    def _handle_terminal_success(self, now: int) -> None:
+        latest = self._latest
+        assert latest is not None
+        for code in _RULE_ORDER:
+            finding = self._active(code)
+            if finding is None:
+                continue
+            self._recover(
+                finding,
+                now,
+                reason="SYNCHRONIZED_SUCCESSFUL_TERMINAL_REPORT",
+                compared_values={
+                    "terminal_stage": latest.reported_stage.value,
+                    "retained_bytes": latest.retained_bytes,
+                    "displayed_progress_pct": str(latest.displayed_progress_pct),
+                },
+                sample_refs=(latest.source_sequence,),
+                apply_cooldown=False,
+            )
+        self._clear_pending_windows()
+        self._reset_recovery_count()
+
+    def _handle_terminal_cancelled(self, now: int) -> None:
+        latest = self._latest
+        assert latest is not None
+        for code in _RULE_ORDER:
+            finding = self._active(code)
+            if finding is None:
+                continue
+            self._end_unresolved(
+                finding,
+                now,
+                reason="CANCELLED_TERMINAL_REPORT",
+                compared_values={"terminal_stage": latest.reported_stage.value},
+                sample_refs=(latest.source_sequence,),
+            )
+        self._clear_pending_windows()
+        self._reset_recovery_count()
+
+    # --------------------------------------------------------- rule: DOWNLOAD_STALLED
+
+    def _eval_stall(self, now: int) -> None:
+        code = "DOWNLOAD_STALLED"
+        latest = self._latest
+        assert latest is not None
+        active = self._active(code)
+        run = self._download_run(connected_required=True)
+
+        if (
+            latest.reported_stage in _SUCCESS_PATH_AFTER_TRANSFER
+            and latest.retained_bytes >= latest.package_size_bytes
+        ):
+            if active is not None:
+                self._recover(
+                    active,
+                    now,
+                    reason="TRANSFER_COMPLETED",
+                    compared_values={
+                        "retained_bytes": latest.retained_bytes,
+                        "stage": latest.reported_stage.value,
+                    },
+                    sample_refs=(latest.source_sequence,),
+                )
+            self._clear_pending(code)
+            return
+
+        if active is not None and run and self._has_two_successive_increases(run):
+            self._recover(
+                active,
+                now,
+                reason="TWO_SUCCESSIVE_INCREASES",
+                compared_values={
+                    "retained_bytes": latest.retained_bytes,
+                    "stage": latest.reported_stage.value,
+                },
+                sample_refs=self._refs(run[-3:]),
+            )
+            self._clear_pending(code)
+            return
+
+        if active is not None and active.status is FindingStatus.OPEN:
+            if latest.reported_stage is not OtaStage.DOWNLOADING or not latest.connected:
+                reason = (
+                    "NETWORK_DISCONNECTED"
+                    if not latest.connected
+                    else f"STAGE_{latest.reported_stage.value}"
+                )
+                self._suspend(
+                    active,
+                    now,
+                    reason=reason,
+                    compared_values={
+                        "stage": latest.reported_stage.value,
+                        "connected": latest.connected,
+                        "retained_bytes": latest.retained_bytes,
+                    },
+                    sample_refs=(latest.source_sequence,),
+                )
+                self._clear_pending(code)
+                return
+            if run:
+                unchanged = self._unchanged_since(run)
+                self._touch(
+                    active,
+                    now,
+                    compared_values=self._stall_values(latest, now, unchanged),
+                    sample_refs=self._refs(run),
+                )
+                self._store(active)
+                return
+
+        if (
+            active is not None
+            and active.status is FindingStatus.SUSPENDED
+            and not (
+                latest.reported_stage is OtaStage.DOWNLOADING
+                and latest.connected
+                and latest.retained_bytes < latest.package_size_bytes
+            )
+        ):
+            return
+
+        if not (
+            latest.reported_stage is OtaStage.DOWNLOADING
+            and latest.connected
+            and latest.retained_bytes < latest.package_size_bytes
+        ):
+            self._clear_pending(code)
+            return
+        if not run:
+            self._clear_pending(code)
+            return
+
+        unchanged = self._unchanged_since(run)
+        cooldown_until = self._cooldown_until.get(code, 0)
+        effective_start = max(unchanged, cooldown_until)
+        if active is not None and active.status is FindingStatus.SUSPENDED:
+            pending = self._pending_start.get(code)
+            if pending is None or pending < effective_start:
+                self._pending_start[code] = effective_start
+            pending = self._pending_start[code]
+            if now >= cooldown_until and now - pending >= self.policy.download_stalled_after_ms:
+                self._resume(
+                    active,
+                    now,
+                    reason="FRESH_EVIDENCE_FULL_THRESHOLD",
+                    compared_values=self._stall_values(latest, now, pending),
+                    sample_refs=self._refs(run),
+                )
+                self._clear_pending(code)
+            return
+
+        pending = self._pending_start.get(code)
+        if pending is None or pending < effective_start:
+            pending = effective_start
+            self._pending_start[code] = pending
+        if now >= cooldown_until and now - pending >= self.policy.download_stalled_after_ms:
+            finding = self._open_finding(
+                code,
+                first_seen_sim_ms=pending,
+                detected_sim_ms=now,
+                now_sim_ms=now,
+                compared_values=self._stall_values(latest, now, pending),
+                sample_refs=self._refs(run),
+            )
+            self._store(finding)
+            self._clear_pending(code)
+
+    def _stall_values(
+        self, latest: ObservedSnapshot, now: int, unchanged_since: int
+    ) -> dict[str, JsonScalar]:
+        return {
+            "retained_bytes": latest.retained_bytes,
+            "retained_progress_pct": self._dec(latest.retained_progress_pct),
+            "displayed_progress_pct": self._dec(latest.displayed_progress_pct),
+            "unchanged_elapsed_ms": max(0, now - unchanged_since),
+            "throughput_mbps": self._dec(latest.throughput_mbps),
+            "connected": latest.connected,
+            "stage": latest.reported_stage.value,
+        }
+
+    def _unchanged_since(self, run: Sequence[ObservedSnapshot]) -> int:
+        unchanged = run[0].source_sim_ms
+        for previous, current in itertools.pairwise(run):
+            if current.retained_bytes != previous.retained_bytes:
+                unchanged = current.source_sim_ms
+        return unchanged
+
+    @staticmethod
+    def _has_two_successive_increases(run: Sequence[ObservedSnapshot]) -> bool:
+        if len(run) < 3:
+            return False
+        a, b, c = run[-3], run[-2], run[-1]
+        return b.retained_bytes > a.retained_bytes and c.retained_bytes > b.retained_bytes
+
+    # ------------------------------------------------- rule: NETWORK_THROUGHPUT_LOW
+
+    def _eval_low(self, now: int) -> None:
+        code = "NETWORK_THROUGHPUT_LOW"
+        latest = self._latest
+        assert latest is not None
+        active = self._active(code)
+        run = self._download_run(connected_required=True)
+
+        if (
+            latest.reported_stage in _SUCCESS_PATH_AFTER_TRANSFER
+            and latest.retained_bytes >= latest.package_size_bytes
+        ):
+            if active is not None:
+                self._recover(
+                    active,
+                    now,
+                    reason="TRANSFER_COMPLETED",
+                    compared_values={
+                        "retained_bytes": latest.retained_bytes,
+                        "stage": latest.reported_stage.value,
+                    },
+                    sample_refs=(latest.source_sequence,),
+                )
+            self._clear_pending(code)
+            self._low_recovery_start = None
+            return
+
+        if active is not None and not (
+            latest.reported_stage is OtaStage.DOWNLOADING and latest.connected
+        ):
+            if active.status is FindingStatus.OPEN:
+                reason = (
+                    "NETWORK_DISCONNECTED"
+                    if not latest.connected
+                    else f"STAGE_{latest.reported_stage.value}"
+                )
+                self._suspend(
+                    active,
+                    now,
+                    reason=reason,
+                    compared_values={
+                        "stage": latest.reported_stage.value,
+                        "connected": latest.connected,
+                    },
+                    sample_refs=(latest.source_sequence,),
+                )
+            self._clear_pending(code)
+            self._low_recovery_start = None
+            return
+
+        window = self._throughput_window(run)
+        if window is None:
+            self._clear_pending(code)
+            self._low_recovery_start = None
+            return
+
+        mean, refs, all_positive, latest_source = window
+        recovery_threshold = self.policy.throughput_recovery_gte_mbps
+        low_condition = all_positive and mean > 0 and mean < self.policy.throughput_low_lt_mbps
+
+        if active is not None and active.status is FindingStatus.OPEN:
+            self._clear_pending(code)
+            if mean >= recovery_threshold:
+                if self._low_recovery_start is None:
+                    self._low_recovery_start = now
+                if now - self._low_recovery_start >= self.policy.throughput_recovery_sustained_ms:
+                    self._recover(
+                        active,
+                        now,
+                        reason="THROUGHPUT_RECOVERED",
+                        compared_values=self._low_values(mean, refs, latest_source),
+                        sample_refs=self._refs_for_refs(refs),
+                    )
+                    self._low_recovery_start = None
+            else:
+                self._low_recovery_start = None
+                if low_condition:
+                    self._touch(
+                        active,
+                        now,
+                        compared_values=self._low_values(mean, refs, latest_source),
+                        sample_refs=self._refs_for_refs(refs),
+                    )
+                    self._store(active)
+            return
+
+        if low_condition:
+            pending = self._pending_start.get(code)
+            if pending is None:
+                pending = (
+                    now
+                    if active is not None and active.status is FindingStatus.SUSPENDED
+                    else max(now, self._cooldown_until.get(code, 0))
+                )
+                self._pending_start[code] = pending
+            if active is not None and active.status is FindingStatus.SUSPENDED:
+                if now - pending >= self.policy.throughput_low_sustained_ms:
+                    self._resume(
+                        active,
+                        now,
+                        reason="FRESH_EVIDENCE_FULL_THRESHOLD",
+                        compared_values=self._low_values(mean, refs, latest_source),
+                        sample_refs=self._refs_for_refs(refs),
+                    )
+                    self._clear_pending(code)
+                return
+            if (
+                now >= self._cooldown_until.get(code, 0)
+                and now - pending >= self.policy.throughput_low_sustained_ms
+            ):
+                finding = self._open_finding(
+                    code,
+                    first_seen_sim_ms=pending,
+                    detected_sim_ms=now,
+                    now_sim_ms=now,
+                    compared_values=self._low_values(mean, refs, latest_source),
+                    sample_refs=self._refs_for_refs(refs),
+                )
+                self._store(finding)
+                self._clear_pending(code)
+            return
+
+        self._clear_pending(code)
+        if active is not None and active.status is FindingStatus.SUSPENDED:
+            if mean >= recovery_threshold:
+                if self._low_recovery_start is None:
+                    self._low_recovery_start = now
+                if now - self._low_recovery_start >= self.policy.throughput_recovery_sustained_ms:
+                    # Latest window includes both old and fresh evidence; require the
+                    # recovery timer, which starts only after fresh data is available.
+                    self._recover(
+                        active,
+                        now,
+                        reason="THROUGHPUT_RECOVERED",
+                        compared_values=self._low_values(mean, refs, latest_source),
+                        sample_refs=self._refs_for_refs(refs),
+                    )
+                    self._low_recovery_start = None
+            else:
+                self._low_recovery_start = None
+
+    def _throughput_window(
+        self, run: Sequence[ObservedSnapshot]
+    ) -> tuple[Decimal, tuple[int, ...], bool, int] | None:
+        if not run:
+            return None
+        latest = run[-1]
+        window_ms = self.policy.throughput_low_window_ms
+        start_source_ms = latest.source_sim_ms - window_ms
+        if start_source_ms < 0:
+            return None
+        start_index: int | None = None
+        for index, obs in enumerate(run):
+            if obs.source_sim_ms == start_source_ms:
+                start_index = index
+                break
+        if start_index is None:
+            return None
+        segment = run[start_index:]
+        if segment[-1].source_sim_ms - segment[0].source_sim_ms != window_ms:
+            return None
+        deltas = [
+            current.retained_bytes - previous.retained_bytes
+            for previous, current in itertools.pairwise(segment)
+        ]
+        if not deltas:
+            return None
+        total = sum(deltas)
+        mean = (
+            Decimal(total) * Decimal(8) * Decimal(1000) / (Decimal(window_ms) * Decimal(1_000_000))
+        )
+        return (
+            mean,
+            tuple(obs.source_sequence for obs in segment),
+            all(d > 0 for d in deltas),
+            latest.source_sim_ms,
+        )
+
+    def _low_values(
+        self, mean: Decimal, refs: Sequence[int], latest_source_ms: int
+    ) -> dict[str, JsonScalar]:
+        return {
+            "mean_mbps": self._dec(mean, places=3),
+            "window_ms": self.policy.throughput_low_window_ms,
+            "window_end_report_sim_ms": latest_source_ms,
+            "sample_count": len(refs),
+        }
+
+    # ----------------------------------------- rule: PROGRESS_REPORTING_MISMATCH
+
+    def _eval_mismatch(self, now: int) -> None:
+        code = "PROGRESS_REPORTING_MISMATCH"
+        latest = self._latest
+        assert latest is not None
+        active = self._active(code)
+        run = self._download_run(connected_required=False)
+
+        if not run:
+            self._clear_pending(code)
+            self._mismatch_clear_start = None
+            return
+
+        gap = latest.retained_progress_pct - latest.displayed_progress_pct
+        progressing = (
+            latest.throughput_mbps > 0
+            and len(run) >= 2
+            and latest.retained_bytes > run[-2].retained_bytes
+        )
+        qualifies = gap > self.policy.progress_mismatch_gt_pp and progressing
+        clearable = abs(gap) <= self.policy.progress_mismatch_clear_lte_pp
+        compared = self._mismatch_values(gap, latest, now)
+        refs = self._refs(run)
+
+        if active is not None and active.status is FindingStatus.OPEN:
+            self._clear_pending(code)
+            if clearable:
+                if self._mismatch_clear_start is None:
+                    self._mismatch_clear_start = now
+                if (
+                    now - self._mismatch_clear_start
+                    >= self.policy.progress_mismatch_clear_sustained_ms
+                ):
+                    self._recover(
+                        active,
+                        now,
+                        reason="PROGRESS_REPORTING_RECOVERED",
+                        compared_values=compared,
+                        sample_refs=refs,
+                    )
+                    self._mismatch_clear_start = None
+                return
+            self._mismatch_clear_start = None
+            if qualifies:
+                self._touch(active, now, compared_values=compared, sample_refs=refs)
+                self._store(active)
+            return
+
+        if active is not None and active.status is FindingStatus.SUSPENDED:
+            if clearable:
+                if self._mismatch_clear_start is None:
+                    self._mismatch_clear_start = now
+                if (
+                    now - self._mismatch_clear_start
+                    >= self.policy.progress_mismatch_clear_sustained_ms
+                ):
+                    self._recover(
+                        active,
+                        now,
+                        reason="PROGRESS_REPORTING_RECOVERED",
+                        compared_values=compared,
+                        sample_refs=refs,
+                    )
+                    self._mismatch_clear_start = None
+                return
+            self._mismatch_clear_start = None
+            if qualifies:
+                pending = self._pending_start.get(code)
+                if pending is None:
+                    pending = now
+                    self._pending_start[code] = pending
+                if now - pending >= self.policy.progress_mismatch_sustained_ms:
+                    self._resume(
+                        active,
+                        now,
+                        reason="FRESH_EVIDENCE_FULL_THRESHOLD",
+                        compared_values=compared,
+                        sample_refs=refs,
+                    )
+                    self._clear_pending(code)
+            else:
+                self._clear_pending(code)
+            return
+
+        if not qualifies:
+            self._clear_pending(code)
+            self._mismatch_clear_start = None
+            return
+        cooldown_until = self._cooldown_until.get(code, 0)
+        pending = self._pending_start.get(code)
+        if pending is None:
+            pending = max(now, cooldown_until)
+            self._pending_start[code] = pending
+        if now >= cooldown_until and now - pending >= self.policy.progress_mismatch_sustained_ms:
+            finding = self._open_finding(
+                code,
+                first_seen_sim_ms=pending,
+                detected_sim_ms=now,
+                now_sim_ms=now,
+                compared_values=compared,
+                sample_refs=refs,
+            )
+            self._store(finding)
+            self._clear_pending(code)
+
+    def _mismatch_values(
+        self, gap: Decimal, latest: ObservedSnapshot, now: int
+    ) -> dict[str, JsonScalar]:
+        return {
+            "retained_progress_pct": self._dec(latest.retained_progress_pct),
+            "displayed_progress_pct": self._dec(latest.displayed_progress_pct),
+            "gap_pp": self._dec(gap),
+            "throughput_mbps": self._dec(latest.throughput_mbps),
+            "continuing_progress": latest.throughput_mbps > 0,
+            "sim_ms": now,
+        }
+
+    # ---------------------------------------------------------- rule: EXCESSIVE_RETRIES
+
+    def _eval_retries(self, now: int) -> None:
+        code = "EXCESSIVE_RETRIES"
+        latest = self._latest
+        assert latest is not None
+        active = self._active(code)
+        epoch = self._fresh_epoch_start_sim_ms or 0
+        window_start = now - self.policy.excessive_retries_window_ms
+        events = [
+            event_ms
+            for event_ms in self._retry_events
+            if event_ms >= epoch and window_start < event_ms <= now
+        ]
+        over = len(events) > self.policy.excessive_retries_gt
+
+        if active is not None and active.status is FindingStatus.OPEN:
+            last_retry = max((event for event in self._retry_events if event <= now), default=None)
+            quiet = (
+                last_retry is not None
+                and now - last_retry >= self.policy.excessive_retries_clear_quiet_ms
+            )
+            if quiet and (latest.throughput_mbps > 0 or latest.retained_bytes > 0):
+                self._recover(
+                    active,
+                    now,
+                    reason="RETRY_ACTIVITY_QUIET_AND_PROGRESS_RESUMED",
+                    compared_values=self._retry_values(events),
+                    sample_refs=(latest.source_sequence,),
+                )
+            elif over:
+                self._touch(
+                    active,
+                    now,
+                    compared_values=self._retry_values(events),
+                    sample_refs=(latest.source_sequence,),
+                )
+                self._store(active)
+            return
+
+        if active is not None and active.status is FindingStatus.SUSPENDED:
+            if over:
+                self._resume(
+                    active,
+                    now,
+                    reason="FRESH_RETRY_WINDOW",
+                    compared_values=self._retry_values(events),
+                    sample_refs=(latest.source_sequence,),
+                )
+            return
+
+        cooldown_until = self._cooldown_until.get(code, 0)
+        eligible_events = [event_ms for event_ms in events if event_ms > cooldown_until]
+        if len(eligible_events) <= self.policy.excessive_retries_gt:
+            self._clear_pending(code)
+            return
+        finding = self._open_finding(
+            code,
+            first_seen_sim_ms=eligible_events[-1],
+            detected_sim_ms=now,
+            now_sim_ms=now,
+            compared_values=self._retry_values(events),
+            sample_refs=(latest.source_sequence,),
+        )
+        self._store(finding)
+        self._clear_pending(code)
+
+    def _retry_values(self, events: Sequence[int]) -> dict[str, JsonScalar]:
+        return {
+            "retries_in_window": len(events),
+            "window_ms": self.policy.excessive_retries_window_ms,
+            "threshold_gt": self.policy.excessive_retries_gt,
+        }
+
+    # ----------------------------------------------------------- evidence access
+
+    def _download_run(self, *, connected_required: bool) -> list[ObservedSnapshot]:
+        if self._fresh_epoch_start_sim_ms is None:
+            return []
+        epoch = self._fresh_epoch_start_sim_ms
+        run_reversed: list[ObservedSnapshot] = []
+        following: ObservedSnapshot | None = None
+        for obs in reversed(self._accepted):
+            if obs.source_sim_ms < epoch:
+                break
+            if obs.reported_stage is not OtaStage.DOWNLOADING:
+                break
+            if connected_required and not obs.connected:
+                break
+            if (
+                following is not None
+                and following.source_sim_ms - obs.source_sim_ms > self.policy.expected_heartbeat_ms
+            ):
+                break
+            run_reversed.append(obs)
+            following = obs
+        run_reversed.reverse()
+        return run_reversed
+
+    def _refs(self, observations: Sequence[ObservedSnapshot]) -> tuple[int, ...]:
+        seqs = [obs.source_sequence for obs in observations]
+        return self._refs_for_refs(seqs)
+
+    def _refs_for_refs(self, refs: Sequence[int]) -> tuple[int, ...]:
+        limit = self.policy.evidence_sample_limit
+        values = list(refs)
+        if len(values) <= limit:
+            return tuple(values)
+        head = limit // 2
+        return tuple(values[:head] + values[-(limit - head) :])
+
+    @staticmethod
+    def _dec(value: Decimal, places: int = 3) -> str:
+        quant = Decimal(1).scaleb(-places)
+        return str(value.quantize(quant))
+
+    # --------------------------------------------------------------- lifecycle
+
+    def _active(self, code: str) -> Finding | None:
+        occurrence_id = self._active_occurrence.get(code)
+        return self._findings.get(occurrence_id) if occurrence_id is not None else None
+
+    def _store(self, finding: Finding) -> None:
+        self._findings[finding.occurrence_id] = finding
+        if finding.status in {FindingStatus.OPEN, FindingStatus.SUSPENDED}:
+            self._active_occurrence[finding.code] = finding.occurrence_id
+        elif self._active_occurrence.get(finding.code) == finding.occurrence_id:
+            del self._active_occurrence[finding.code]
+
+    def _new_occurrence_id(self, code: str, first_seen_sim_ms: int) -> str:
+        count = self._occurrence_counts.get(code, 0) + 1
+        self._occurrence_counts[code] = count
+        digest = hashlib.sha256(
+            f"{code}|{_SCOPE}|{count}|{first_seen_sim_ms}".encode()
+        ).hexdigest()[:20]
+        return f"occ_{digest}"
+
+    def _threshold_text(self, code: str) -> str:
+        p = self.policy
+        if code == "TELEMETRY_STALE":
+            return (
+                f"no accepted report for >= {p.telemetry_stale_after_ms} ms "
+                f"({p.telemetry_stale_after_heartbeats} expected heartbeat intervals of "
+                f"{p.expected_heartbeat_ms} ms)"
+            )
+        if code == "DOWNLOAD_STALLED":
+            return (
+                f"retained bytes unchanged for >= {p.download_stalled_after_ms} ms while "
+                "fresh, connected and DOWNLOADING"
+            )
+        if code == "NETWORK_THROUGHPUT_LOW":
+            return (
+                f"complete {p.throughput_low_window_ms} ms mean payload rate with "
+                f"0 < mean < {p.throughput_low_lt_mbps} Mbps sustained for >= "
+                f"{p.throughput_low_sustained_ms} ms"
+            )
+        if code == "PROGRESS_REPORTING_MISMATCH":
+            return (
+                f"retained progress minus displayed progress > {p.progress_mismatch_gt_pp} "
+                f"percentage points sustained for >= {p.progress_mismatch_sustained_ms} ms "
+                "with continuing progress"
+            )
+        if code == "EXCESSIVE_RETRIES":
+            return (
+                f"more than {p.excessive_retries_gt} retries in trailing "
+                f"{p.excessive_retries_window_ms} ms"
+            )
+        raise KeyError(code)
+
+    def _open_finding(
+        self,
+        code: str,
+        *,
+        first_seen_sim_ms: int,
+        detected_sim_ms: int,
+        now_sim_ms: int,
+        compared_values: dict[str, JsonScalar],
+        sample_refs: tuple[int, ...],
+    ) -> Finding:
+        definition = self.policy.rule(code)
+        occurrence_id = self._new_occurrence_id(code, first_seen_sim_ms)
+        threshold = self._threshold_text(code)
+        evidence = FindingEvidence(
+            phase=DiagnosticEventType.FINDING_OPENED,
+            sim_ms=detected_sim_ms,
+            sample_refs=sample_refs,
+            compared_values=compared_values,
+            threshold=threshold,
+        )
+        finding = Finding(
+            occurrence_id=occurrence_id,
+            code=code,
+            scope=_SCOPE,
+            classification=definition.classification,
+            severity=definition.severity,
+            evidence_grade=definition.evidence_grade,
+            status=FindingStatus.OPEN,
+            first_seen_sim_ms=first_seen_sim_ms,
+            detected_sim_ms=detected_sim_ms,
+            last_seen_sim_ms=now_sim_ms,
+            sample_refs=sample_refs,
+            compared_values=compared_values,
+            threshold=threshold,
+            suggested_next_check=definition.suggested_next_check,
+            uncertainty=definition.uncertainty,
+            policy_version=self.policy.version,
+            policy_hash=self.policy.policy_hash,
+            evidence_history=(evidence,),
+        )
+        self._store(finding)
+        self._emit(
+            DiagnosticEventType.FINDING_OPENED,
+            finding,
+            now_sim_ms,
+            evidence,
+        )
+        self._pending_start.pop(code, None)
+        return finding
+
+    def _touch(
+        self,
+        finding: Finding,
+        now: int,
+        *,
+        compared_values: dict[str, JsonScalar],
+        sample_refs: tuple[int, ...],
+    ) -> Finding:
+        return finding.model_copy(
+            update={
+                "last_seen_sim_ms": max(finding.last_seen_sim_ms, now),
+                "compared_values": compared_values,
+                "sample_refs": sample_refs,
+            }
+        )
+
+    def _suspend(
+        self,
+        finding: Finding,
+        now: int,
+        *,
+        reason: str,
+        compared_values: dict[str, JsonScalar],
+        sample_refs: tuple[int, ...],
+    ) -> Finding:
+        evidence = FindingEvidence(
+            phase=DiagnosticEventType.FINDING_SUSPENDED,
+            sim_ms=now,
+            sample_refs=sample_refs,
+            compared_values=compared_values,
+            threshold=finding.threshold,
+            reason=reason,
+        )
+        updated = finding.model_copy(
+            update={
+                "status": FindingStatus.SUSPENDED,
+                "status_reason": reason,
+                "sample_refs": sample_refs,
+                "compared_values": compared_values,
+                "evidence_history": (*finding.evidence_history, evidence),
+            }
+        )
+        self._store(updated)
+        self._emit(DiagnosticEventType.FINDING_SUSPENDED, updated, now, evidence)
+        return updated
+
+    def _resume(
+        self,
+        finding: Finding,
+        now: int,
+        *,
+        reason: str,
+        compared_values: dict[str, JsonScalar],
+        sample_refs: tuple[int, ...],
+    ) -> Finding:
+        evidence = FindingEvidence(
+            phase=DiagnosticEventType.FINDING_RESUMED,
+            sim_ms=now,
+            sample_refs=sample_refs,
+            compared_values=compared_values,
+            threshold=finding.threshold,
+            reason=reason,
+        )
+        updated = finding.model_copy(
+            update={
+                "status": FindingStatus.OPEN,
+                "status_reason": None,
+                "last_seen_sim_ms": now,
+                "sample_refs": sample_refs,
+                "compared_values": compared_values,
+                "evidence_history": (*finding.evidence_history, evidence),
+            }
+        )
+        self._store(updated)
+        self._emit(DiagnosticEventType.FINDING_RESUMED, updated, now, evidence)
+        return updated
+
+    def _recover(
+        self,
+        finding: Finding,
+        now: int,
+        *,
+        reason: str,
+        compared_values: dict[str, JsonScalar],
+        sample_refs: tuple[int, ...],
+        apply_cooldown: bool = True,
+    ) -> Finding:
+        evidence = FindingEvidence(
+            phase=DiagnosticEventType.FINDING_RECOVERED,
+            sim_ms=now,
+            sample_refs=sample_refs,
+            compared_values=compared_values,
+            threshold=finding.threshold,
+            reason=reason,
+        )
+        updated = finding.model_copy(
+            update={
+                "status": FindingStatus.RESOLVED,
+                "status_reason": None,
+                "resolved_sim_ms": now,
+                "resolution": Resolution.RECOVERED,
+                "last_seen_sim_ms": max(finding.last_seen_sim_ms, now),
+                "sample_refs": sample_refs,
+                "compared_values": compared_values,
+                "evidence_history": (*finding.evidence_history, evidence),
+            }
+        )
+        self._store(updated)
+        if apply_cooldown:
+            self._cooldown_until[finding.code] = now + self.policy.finding_cooldown_ms
+        self._pending_start.pop(finding.code, None)
+        self._emit(DiagnosticEventType.FINDING_RECOVERED, updated, now, evidence)
+        return updated
+
+    def _end_unresolved(
+        self,
+        finding: Finding,
+        now: int,
+        *,
+        reason: str,
+        compared_values: dict[str, JsonScalar],
+        sample_refs: tuple[int, ...],
+    ) -> Finding:
+        evidence = FindingEvidence(
+            phase=DiagnosticEventType.FINDING_ENDED_UNRESOLVED,
+            sim_ms=now,
+            sample_refs=sample_refs,
+            compared_values=compared_values,
+            threshold=finding.threshold,
+            reason=reason,
+        )
+        updated = finding.model_copy(
+            update={
+                "status": FindingStatus.ENDED_UNRESOLVED,
+                "status_reason": None,
+                "resolved_sim_ms": now,
+                "resolution": Resolution.ENDED_UNRESOLVED,
+                "last_seen_sim_ms": max(finding.last_seen_sim_ms, now),
+                "sample_refs": sample_refs,
+                "compared_values": compared_values,
+                "evidence_history": (*finding.evidence_history, evidence),
+            }
+        )
+        self._store(updated)
+        self._pending_start.pop(finding.code, None)
+        self._emit(DiagnosticEventType.FINDING_ENDED_UNRESOLVED, updated, now, evidence)
+        return updated
+
+    def _emit(
+        self,
+        event_type: DiagnosticEventType,
+        finding: Finding,
+        now: int,
+        evidence: FindingEvidence,
+    ) -> None:
+        self._events.append(
+            DiagnosticEvent(
+                event_index=len(self._events),
+                event_type=event_type,
+                sim_ms=now,
+                code=finding.code,
+                occurrence_id=finding.occurrence_id,
+                status_after=finding.status,
+                evidence=evidence,
+            )
+        )
+
+    # --------------------------------------------------------------- result model
+
+    def _clear_pending(self, code: str) -> None:
+        self._pending_start.pop(code, None)
+
+    def _clear_pending_windows(self) -> None:
+        self._pending_start.clear()
+        self._low_recovery_start = None
+        self._mismatch_clear_start = None
+
+    def _result(self, now: int) -> DiagnosticResult:
+        stale = self._active("TELEMETRY_STALE")
+        latest = self._latest
+        age = now if latest is None else now - latest.source_sim_ms
+        terminal = latest is not None and latest.terminal_report
+        stale_by_age = (not terminal) and age >= self.policy.telemetry_stale_after_ms
+        unavailable = stale is not None or stale_by_age or latest is None
+        open_findings = [
+            finding for finding in self._findings.values() if finding.status is FindingStatus.OPEN
+        ]
+        suspended = [
+            finding
+            for finding in self._findings.values()
+            if finding.status is FindingStatus.SUSPENDED
+        ]
+        if terminal and latest.reported_stage is OtaStage.FAILED:
+            summary = SummaryCode.CONFIRMED_FAILURE
+            detail = "A fresh terminal report reports FAILED."
+        elif unavailable:
+            summary = SummaryCode.INSUFFICIENT_EVIDENCE
+            detail = (
+                "No usable fresh observation is available. Current conditions are unknown."
+                if stale is not None or stale_by_age
+                else "No observation has been received yet."
+            )
+        elif open_findings:
+            summary = SummaryCode.ABNORMAL_OBSERVATION
+            detail = "Supported abnormal observations: " + ", ".join(
+                sorted(finding.code for finding in open_findings)
+            )
+        elif suspended:
+            summary = SummaryCode.INSUFFICIENT_EVIDENCE
+            detail = "Fresh follow-up has not yet confirmed or cleared suspended findings."
+        elif terminal or self._fresh_sample_count() >= 2:
+            summary = SummaryCode.NORMAL_OPERATION
+            detail = "Fresh evidence is sufficient and no supported abnormal observation is active."
+        else:
+            summary = SummaryCode.INSUFFICIENT_EVIDENCE
+            detail = "One fresh sample is not enough to establish normal operation."
+
+        findings = tuple(
+            sorted(
+                self._findings.values(),
+                key=lambda finding: (
+                    finding.first_seen_sim_ms,
+                    finding.detected_sim_ms,
+                    finding.code,
+                    finding.occurrence_id,
+                ),
+            )
+        )
+        return DiagnosticResult(
+            evaluation_sim_ms=now,
+            policy_version=self.policy.version,
+            policy_hash=self.policy.policy_hash,
+            summary=summary,
+            summary_detail=detail,
+            fresh_valid_samples=self._fresh_sample_count(),
+            findings=findings,
+            events=tuple(self._events),
+        )
+
+    def _fresh_sample_count(self) -> int:
+        if self._fresh_epoch_start_sim_ms is None:
+            return 0
+        return sum(
+            1 for obs in self._accepted if obs.source_sim_ms >= self._fresh_epoch_start_sim_ms
+        )
+
+
+def evaluate(
+    observations: Sequence[ObservedSnapshot],
+    policy: DiagnosticPolicy,
+    evaluation_sim_ms: int,
+) -> DiagnosticResult:
+    """Replay fixtures with only observed history, policy and evaluation time.
+
+    This convenience entry point creates a fresh evaluator, advances every
+    virtual second, and returns the result. It accepts no other inputs.
+    """
+
+    engine = DiagnosticEngine(policy)
+    return engine.evaluate(observations, evaluation_sim_ms)
+
+
+def normalize_result(result: DiagnosticResult) -> str:
+    """Canonical text used to compare equivalent diagnostic outputs."""
+
+    return result.model_dump_json()

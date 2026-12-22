@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "policy_id": "ota-diagnostic-policy",
+  "version": "1.0.0",
+  "profile": "default",
+  "expected_heartbeat_ms": 5000,
+  "telemetry_stale_after_heartbeats": 3,
+  "telemetry_recovery_samples": 2,
+  "download_stalled_after_ms": 120000,
+  "throughput_low_window_ms": 30000,
+  "throughput_low_lt_mbps": "2",
+  "throughput_low_sustained_ms": 60000,
+  "throughput_recovery_gte_mbps": "3",
+  "throughput_recovery_sustained_ms": 30000,
+  "progress_mismatch_gt_pp": "10",
+  "progress_mismatch_sustained_ms": 30000,
+  "progress_mismatch_clear_lte_pp": "2",
+  "progress_mismatch_clear_sustained_ms": 15000,
+  "finding_cooldown_ms": 30000,
+  "excessive_retries_window_ms": 600000,
+  "excessive_retries_gt": 5,
+  "excessive_retries_clear_quiet_ms": 600000,
+  "evidence_sample_limit": 16,
+  "rules": {
+    "TELEMETRY_STALE": {
+      "severity": "MEDIUM",
+      "classification": "OBSERVABILITY_GAP",
+      "evidence_grade": "STRONG",
+      "suggested_next_check": "Ask the owner to reconnect the vehicle app, confirm vehicle connectivity, and wait for two fresh reports before drawing a transfer conclusion.",
+      "uncertainty": "Current throughput, connection, progress and time remaining are unknown while telemetry is stale. The last reported values are historical only."
+    },
+    "DOWNLOAD_STALLED": {
+      "severity": "HIGH",
+      "classification": "OBSERVED_SYMPTOM",
+      "evidence_grade": "STRONG",
+      "suggested_next_check": "Confirm fresh telemetry, check the vehicle Wi-Fi signal and local internet link, then observe whether retained bytes advance on the next two reports.",
+      "uncertainty": "This finding describes stalled transfer progress. It does not identify a network, server, vehicle, or regional cause."
+    },
+    "NETWORK_THROUGHPUT_LOW": {
+      "severity": "MEDIUM",
+      "classification": "OBSERVED_SYMPTOM",
+      "evidence_grade": "STRONG",
+      "suggested_next_check": "Run a local connection check near the vehicle and compare a second vehicle or network before attributing the throughput to a shared cause.",
+      "uncertainty": "Throughput is measured from delivered payload deltas over a complete window. A slow local link and radio conditions are not distinguished."
+    },
+    "PROGRESS_REPORTING_MISMATCH": {
+      "severity": "MEDIUM",
+      "classification": "OBSERVED_SYMPTOM",
+      "evidence_grade": "STRONG",
+      "suggested_next_check": "Compare the owner-facing display with progress reconstructed from delivered bytes, keep the report cadence live, and check whether the gap closes.",
+      "uncertainty": "The display and the retained-byte estimate disagree. A presentation delay is not distinguished from a reporting defect or a temporarily frozen client."
+    },
+    "EXCESSIVE_RETRIES": {
+      "severity": "MEDIUM",
+      "classification": "OBSERVED_SYMPTOM",
+      "evidence_grade": "STRONG",
+      "suggested_next_check": "Review recent connection stability and let the retry budget settle before a manual retry; confirm that retained bytes subsequently advance.",
+      "uncertainty": "Retries are counted from delivered cumulative counters. The underlying cause of each interruption is not established."
+    }
+  }
+}
+
