@@ -19,7 +19,8 @@ The repository deliberately pins:
 - Node.js 22.24.0 in `.node-version`, `frontend/.nvmrc`, and `frontend/package.json`.
 - npm 10.9.9 in `frontend/package.json` and `frontend/.npmrc` (`engine-strict=true`).
 - Exact Python dependency and dev-tool versions in `pyproject.toml`; `uv.lock` pins the resolved graph.
-- TypeScript 5.9.2 in `frontend/package.json` and `frontend/package-lock.json`.
+- TypeScript 5.9.2 and `@playwright/test` 1.66.1 in `frontend/package.json` and
+  `frontend/package-lock.json`. No browser tests or running UI exist in M1.
 
 ## Why two requirements are BLOCKED
 
@@ -41,8 +42,10 @@ npm --version
 cd frontend
 npm ci
 npm run typecheck
+npx playwright install chromium
 ```
 
-No Node runtime was changed by this milestone. Docker/PostgreSQL container verification also remains for a
-later assigned container milestone; no database service is needed by the M1 tests.
-
+The last command documents the pinned browser installation step for the later UI milestone. It has not
+been executed because Node 22 and `npm ci` are unavailable. No Node runtime was changed by this
+milestone. Docker/PostgreSQL container verification also remains for a later assigned container
+milestone; no database service is needed by the M1 tests.

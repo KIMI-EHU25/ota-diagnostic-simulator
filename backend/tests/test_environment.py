@@ -21,10 +21,11 @@ def test_env_01_and_02_runtime_pins_and_locks_are_committed():
     package = json.loads((ROOT / "frontend" / "package.json").read_text(encoding="utf-8"))
     assert package["engines"] == {"node": ">=22 <23", "npm": "10.9.9"}
     assert package["packageManager"] == "npm@10.9.9"
-    assert package["devDependencies"] == {"typescript": "5.9.2"}
+    assert package["devDependencies"] == {"@playwright/test": "1.66.1", "typescript": "5.9.2"}
     lock = json.loads((ROOT / "frontend" / "package-lock.json").read_text(encoding="utf-8"))
     assert lock["lockfileVersion"] == 3
     assert lock["packages"]["node_modules/typescript"]["version"] == "5.9.2"
+    assert lock["packages"]["node_modules/@playwright/test"]["version"] == "1.66.1"
     assert (ROOT / "frontend" / ".nvmrc").read_text(encoding="utf-8").strip() == "22.24.0"
     npmrc = (ROOT / "frontend" / ".npmrc").read_text(encoding="utf-8").strip()
     assert npmrc == "engine-strict=true"
@@ -38,6 +39,8 @@ def test_env_01_toolchain_record_names_exact_available_versions_and_missing_depe
         "22.24.0",
         "10.9.9",
         "16.14",
+        "1.66.1",
+        "npx playwright install chromium",
         "Node.js | 22.x | 24.13.0",
         "Docker Compose | v2 | command not found",
         "**missing required major**",
