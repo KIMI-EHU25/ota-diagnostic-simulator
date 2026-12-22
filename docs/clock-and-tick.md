@@ -72,12 +72,19 @@ not age further.
 
 Contiguity is judged from source timestamps. Reports whose source heartbeats are spaced by
 the expected cadence remain one stage run even when delivery latency alternates between
-0 s and 1 s; a heartbeat missing from the source sequence still resets pending windows.
-Rule duration windows use the delivered timestamp of accepted reports (transitions
-included), so a constant delivery latency shifts a finding by that latency rather than
-erasing it. With five-second reports and a constant six-second delivery latency, the same
-stall, low-throughput and mismatch findings appear no later than six seconds after their
-zero-latency times.
+0 s and 1 s. A heartbeat is overdue when the delivered time of the last accepted heartbeat
+is at least one expected interval old and no report was accepted this tick. While overdue,
+the four non-stale rule timers are held: no finding opens, resumes, clears or refreshes.
+TELEMETRY_STALE is not held. A late heartbeat without a source gap continues the timers;
+one with a source gap resets pending windows when accepted; transition reports act at once.
+Before the heartbeat is overdue, a duration may complete on any second.
+
+The 30 s low-throughput window and its mean payload rate use **source** timestamps, while
+sustained and recovery timers use delivered time. Other finding durations use the delivered
+timestamp of accepted reports, so a constant delivery latency shifts a finding by that
+latency rather than erasing it. With five-second reports and a constant six-second delivery
+latency, the same stall, low-throughput and mismatch findings appear no later than six
+seconds after their zero-latency times.
 
 ## Tick phase order
 
@@ -98,8 +105,11 @@ and every `TickRecord` in the tests has exactly this order. Each tick record als
 retained-byte and transferred-byte deltas and the transitions actually committed, so a
 scheduled pause before work is visible as zero byte delta on that tick. Scheduled checks
 and work are applied before transitions and observations; diagnostics never run before
-delivery at the same timestamp. At tick boundaries the implementation first advances work
-and checks completion, then checks limits and timeouts, then builds the due report.
+delivery at the same timestamp. All reports delivered for a tick are accepted in source
+order before staleness is decided; the four non-stale rules then evaluate each accepted
+report in that order, so a report immediately preceding another in the same tick still
+counts. At tick boundaries the implementation first advances work and checks completion,
+then checks limits and timeouts, then builds the due report.
 
 ## Same-tick boundary rules
 
