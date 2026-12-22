@@ -57,6 +57,7 @@ class DiagnosticEngine:
         self._latest_heartbeat: ObservedSnapshot | None = None
         self._last_heartbeat_delivered_sim_ms: int | None = None
         self._heartbeat_gap_sequences: set[int] = set()
+        self._source_gap_sequences: set[int] = set()
         self._stale_generation = 0
         self._last_accepted_stale_generation = 0
         self._accepted: list[ObservedSnapshot] = []
@@ -74,10 +75,9 @@ class DiagnosticEngine:
         self._pending_start: dict[str, int] = {}
         self._low_recovery_start: int | None = None
         self._mismatch_clear_start: int | None = None
+        self._retry_quiet_reset_sim_ms: int | None = None
         self._retry_events: list[int] = []
         self._retry_event_sequences: list[int] = []
-        self._retry_event_baselines: list[int] = []
-        self._last_retry_retained_bytes: int | None = None
         self._events: list[DiagnosticEvent] = []
         self._accepted_observation_count = 0
         self._ignored_delivery_count = 0
@@ -146,16 +146,19 @@ class DiagnosticEngine:
     def _accept(self, obs: ObservedSnapshot, now_sim_ms: int) -> None:
         previous = self._latest
         previous_heartbeat = self._latest_heartbeat
-        stale_spanning = (
-            self._active("TELEMETRY_STALE") is not None
-            or self._stale_generation != self._last_accepted_stale_generation
-        )
+        first_after_stale_opened = self._stale_generation != self._last_accepted_stale_generation
         self._latest = obs
         self._accepted.append(obs)
         self._accepted_observation_count += 1
         self._max_accepted_sequence = obs.source_sequence
         self._max_accepted_source_sim_ms = obs.source_sim_ms
 
+        source_gap = (
+            previous is not None
+            and obs.source_sim_ms - previous.source_sim_ms > self.policy.expected_heartbeat_ms
+        )
+        if source_gap:
+            self._source_gap_sequences.add(obs.source_sequence)
         heartbeat_gap = (
             obs.heartbeat
             and previous_heartbeat is not None
@@ -169,16 +172,14 @@ class DiagnosticEngine:
             self._last_heartbeat_delivered_sim_ms = obs.delivered_sim_ms
 
         # Retry increments are observed on every accepted report. A first report's
-        # cumulative counter is a baseline, not an increment. An increment observed
-        # after a short, non-stale gap is counted at arrival; only an increment that
-        # spans a stale period has unknown timing and is not counted.
+        # cumulative counter is a baseline, not an increment. Only the first report
+        # accepted after TELEMETRY_STALE opened spans the unknown period; every
+        # later increment is counted at arrival time, even while stale is open.
         if previous is not None and obs.retries > previous.retries:
             increment = obs.retries - previous.retries
-            if not stale_spanning:
+            if not first_after_stale_opened:
                 self._retry_events.extend([obs.delivered_sim_ms] * increment)
                 self._retry_event_sequences.extend([obs.source_sequence] * increment)
-                self._retry_event_baselines.extend([obs.retained_bytes] * increment)
-                self._last_retry_retained_bytes = obs.retained_bytes
         self._last_accepted_stale_generation = self._stale_generation
 
         stale = self._active("TELEMETRY_STALE")
@@ -233,6 +234,7 @@ class DiagnosticEngine:
             )
             self._fresh_epoch_start_sim_ms = self._stale_recovery_first_source_ms
             self._heartbeat_gap_sequences.clear()
+            self._source_gap_sequences.clear()
             self._reset_recovery_count()
             self._clear_pending_windows()
 
@@ -246,7 +248,22 @@ class DiagnosticEngine:
     def _evaluate_tick(self, now: int, new_observations: Sequence[ObservedSnapshot] = ()) -> None:
         latest = self._latest
 
+        stale_active = self._active("TELEMETRY_STALE") is not None
+        latest_heartbeat = self._latest_heartbeat
+        age = now if latest_heartbeat is None else now - latest_heartbeat.source_sim_ms
+        stale_by_age = age >= self.policy.telemetry_stale_after_ms
+
         if latest is not None and latest.terminal_report:
+            if not stale_active and not stale_by_age and len(new_observations) > 1:
+                # Reports delivered with a terminal report still count. None of
+                # these earlier reports may complete an elapsed duration because
+                # the terminal report is the last report of this tick.
+                self._evaluate_prefix_reports(
+                    now,
+                    list(new_observations[:-1]),
+                    first_index=len(self._accepted) - len(new_observations),
+                    complete_durations_on_last=False,
+                )
             if latest.reported_stage is OtaStage.FAILED:
                 self._handle_terminal_failure(now)
             elif latest.reported_stage is OtaStage.COMPLETED:
@@ -254,11 +271,6 @@ class DiagnosticEngine:
             else:
                 self._handle_terminal_cancelled(now)
             return
-
-        stale_active = self._active("TELEMETRY_STALE") is not None
-        latest_heartbeat = self._latest_heartbeat
-        age = now if latest_heartbeat is None else now - latest_heartbeat.source_sim_ms
-        stale_by_age = age >= self.policy.telemetry_stale_after_ms
 
         if stale_active or stale_by_age:
             self._handle_unavailable(now, age)
@@ -283,21 +295,39 @@ class DiagnosticEngine:
             self._eval_non_stale(now)
             return
 
+        self._evaluate_prefix_reports(
+            now,
+            list(new_observations),
+            first_index=len(self._accepted) - len(new_observations),
+            complete_durations_on_last=True,
+        )
+
+    def _evaluate_prefix_reports(
+        self,
+        now: int,
+        observations: Sequence[ObservedSnapshot],
+        *,
+        first_index: int,
+        complete_durations_on_last: bool,
+    ) -> None:
         # Every accepted report counts, in source order, even when several arrive in
         # the same tick. Rules see only the accepted prefix ending at that report.
-        first_new = len(self._accepted) - len(new_observations)
+        # Elapsed durations may complete only on the last report of the tick.
         full_accepted = self._accepted
         full_latest = self._latest
         full_latest_heartbeat = self._latest_heartbeat
         full_retry_events = self._retry_events
         full_retry_event_sequences = self._retry_event_sequences
-        full_retry_event_baselines = self._retry_event_baselines
-        full_last_retry_retained = self._last_retry_retained_bytes
-        for offset, obs in enumerate(new_observations):
-            if obs.source_sequence in self._heartbeat_gap_sequences:
+        for offset, obs in enumerate(observations):
+            if (
+                obs.source_sequence in self._heartbeat_gap_sequences
+                or obs.source_sequence in self._source_gap_sequences
+            ):
                 self._heartbeat_gap_sequences.discard(obs.source_sequence)
+                self._source_gap_sequences.discard(obs.source_sequence)
                 self._clear_pending_windows()
-            self._accepted = full_accepted[: first_new + offset + 1]
+                self._retry_quiet_reset_sim_ms = now
+            self._accepted = full_accepted[: first_index + offset + 1]
             self._latest = obs
             self._latest_heartbeat = next(
                 (item for item in reversed(self._accepted) if item.heartbeat), None
@@ -306,23 +336,22 @@ class DiagnosticEngine:
                 1 for sequence in full_retry_event_sequences if sequence <= obs.source_sequence
             )
             self._retry_events = full_retry_events[:visible_events]
-            self._last_retry_retained_bytes = (
-                full_retry_event_baselines[visible_events - 1] if visible_events else None
+            self._retry_event_sequences = full_retry_event_sequences[:visible_events]
+            self._eval_non_stale(
+                now,
+                allow_duration=(complete_durations_on_last and offset == len(observations) - 1),
             )
-            self._eval_non_stale(now)
         self._accepted = full_accepted
         self._latest = full_latest
         self._latest_heartbeat = full_latest_heartbeat
         self._retry_events = full_retry_events
         self._retry_event_sequences = full_retry_event_sequences
-        self._retry_event_baselines = full_retry_event_baselines
-        self._last_retry_retained_bytes = full_last_retry_retained
 
-    def _eval_non_stale(self, now: int) -> None:
-        self._eval_stall(now)
-        self._eval_low(now)
-        self._eval_mismatch(now)
-        self._eval_retries(now)
+    def _eval_non_stale(self, now: int, *, allow_duration: bool = True) -> None:
+        self._eval_stall(now, allow_duration=allow_duration)
+        self._eval_low(now, allow_duration=allow_duration)
+        self._eval_mismatch(now, allow_duration=allow_duration)
+        self._eval_retries(now, allow_duration=allow_duration)
 
     def _handle_unavailable(self, now: int, age: int) -> None:
         latest_heartbeat = self._latest_heartbeat
@@ -476,7 +505,7 @@ class DiagnosticEngine:
 
     # --------------------------------------------------------- rule: DOWNLOAD_STALLED
 
-    def _eval_stall(self, now: int) -> None:
+    def _eval_stall(self, now: int, *, allow_duration: bool = True) -> None:
         code = "DOWNLOAD_STALLED"
         latest = self._latest
         assert latest is not None
@@ -577,7 +606,11 @@ class DiagnosticEngine:
             if pending is None or pending < effective_start:
                 self._pending_start[code] = effective_start
             pending = self._pending_start[code]
-            if now >= cooldown_until and now - pending >= self.policy.download_stalled_after_ms:
+            if (
+                allow_duration
+                and now >= cooldown_until
+                and now - pending >= self.policy.download_stalled_after_ms
+            ):
                 self._resume(
                     active,
                     now,
@@ -592,7 +625,11 @@ class DiagnosticEngine:
         if pending is None or pending < effective_start:
             pending = effective_start
             self._pending_start[code] = pending
-        if now >= cooldown_until and now - pending >= self.policy.download_stalled_after_ms:
+        if (
+            allow_duration
+            and now >= cooldown_until
+            and now - pending >= self.policy.download_stalled_after_ms
+        ):
             finding = self._open_finding(
                 code,
                 first_seen_sim_ms=pending,
@@ -633,7 +670,7 @@ class DiagnosticEngine:
 
     # ------------------------------------------------- rule: NETWORK_THROUGHPUT_LOW
 
-    def _eval_low(self, now: int) -> None:
+    def _eval_low(self, now: int, *, allow_duration: bool = True) -> None:
         code = "NETWORK_THROUGHPUT_LOW"
         latest = self._latest
         assert latest is not None
@@ -697,7 +734,11 @@ class DiagnosticEngine:
             if mean >= recovery_threshold:
                 if self._low_recovery_start is None:
                     self._low_recovery_start = now
-                if now - self._low_recovery_start >= self.policy.throughput_recovery_sustained_ms:
+                if (
+                    allow_duration
+                    and now - self._low_recovery_start
+                    >= self.policy.throughput_recovery_sustained_ms
+                ):
                     self._recover(
                         active,
                         now,
@@ -729,7 +770,7 @@ class DiagnosticEngine:
                 )
                 self._pending_start[code] = pending
             if active is not None and active.status is FindingStatus.SUSPENDED:
-                if now - pending >= self.policy.throughput_low_sustained_ms:
+                if allow_duration and now - pending >= self.policy.throughput_low_sustained_ms:
                     self._resume(
                         active,
                         now,
@@ -740,7 +781,8 @@ class DiagnosticEngine:
                     self._clear_pending(code)
                 return
             if (
-                now >= self._cooldown_until.get(code, 0)
+                allow_duration
+                and now >= self._cooldown_until.get(code, 0)
                 and now - pending >= self.policy.throughput_low_sustained_ms
             ):
                 finding = self._open_finding(
@@ -760,7 +802,11 @@ class DiagnosticEngine:
             if mean >= recovery_threshold:
                 if self._low_recovery_start is None:
                     self._low_recovery_start = now
-                if now - self._low_recovery_start >= self.policy.throughput_recovery_sustained_ms:
+                if (
+                    allow_duration
+                    and now - self._low_recovery_start
+                    >= self.policy.throughput_recovery_sustained_ms
+                ):
                     # Latest window includes both old and fresh evidence; require the
                     # recovery timer, which starts only after fresh data is available.
                     self._recover(
@@ -823,7 +869,7 @@ class DiagnosticEngine:
 
     # ----------------------------------------- rule: PROGRESS_REPORTING_MISMATCH
 
-    def _eval_mismatch(self, now: int) -> None:
+    def _eval_mismatch(self, now: int, *, allow_duration: bool = True) -> None:
         code = "PROGRESS_REPORTING_MISMATCH"
         latest = self._latest
         assert latest is not None
@@ -848,7 +894,8 @@ class DiagnosticEngine:
                 if self._mismatch_clear_start is None:
                     self._mismatch_clear_start = now
                 if (
-                    now - self._mismatch_clear_start
+                    allow_duration
+                    and now - self._mismatch_clear_start
                     >= self.policy.progress_mismatch_clear_sustained_ms
                 ):
                     self._recover(
@@ -867,10 +914,12 @@ class DiagnosticEngine:
 
         if active is not None and active.status is FindingStatus.SUSPENDED:
             if clearable:
+                self._clear_pending(code)
                 if self._mismatch_clear_start is None:
                     self._mismatch_clear_start = now
                 if (
-                    now - self._mismatch_clear_start
+                    allow_duration
+                    and now - self._mismatch_clear_start
                     >= self.policy.progress_mismatch_clear_sustained_ms
                 ):
                     self._recover(
@@ -888,7 +937,7 @@ class DiagnosticEngine:
                 if pending is None:
                     pending = now
                     self._pending_start[code] = pending
-                if now - pending >= self.policy.progress_mismatch_sustained_ms:
+                if allow_duration and now - pending >= self.policy.progress_mismatch_sustained_ms:
                     self._resume(
                         active,
                         now,
@@ -910,7 +959,11 @@ class DiagnosticEngine:
         if pending is None:
             pending = max(now, cooldown_until)
             self._pending_start[code] = pending
-        if now >= cooldown_until and now - pending >= self.policy.progress_mismatch_sustained_ms:
+        if (
+            allow_duration
+            and now >= cooldown_until
+            and now - pending >= self.policy.progress_mismatch_sustained_ms
+        ):
             finding = self._open_finding(
                 code,
                 first_seen_sim_ms=pending,
@@ -936,28 +989,42 @@ class DiagnosticEngine:
 
     # ---------------------------------------------------------- rule: EXCESSIVE_RETRIES
 
-    def _eval_retries(self, now: int) -> None:
+    def _eval_retries(self, now: int, *, allow_duration: bool = True) -> None:
         code = "EXCESSIVE_RETRIES"
         latest = self._latest
         assert latest is not None
         active = self._active(code)
         epoch = self._fresh_epoch_start_sim_ms or 0
         window_start = now - self.policy.excessive_retries_window_ms
+        event_pairs = zip(self._retry_events, self._retry_event_sequences, strict=True)
         events = [
             event_ms
-            for event_ms in self._retry_events
+            for event_ms, _ in event_pairs
             if event_ms >= epoch and window_start < event_ms <= now
         ]
         over = len(events) > self.policy.excessive_retries_gt
-        fresh_events = [
-            event_ms for event_ms in self._retry_events if event_ms >= epoch and event_ms <= now
+        fresh_pairs = [
+            (event_ms, sequence)
+            for event_ms, sequence in zip(
+                self._retry_events, self._retry_event_sequences, strict=True
+            )
+            if event_ms >= epoch and event_ms <= now
         ]
-        last_retry = max(fresh_events, default=None)
-        quiet_anchor = max(epoch, last_retry) if last_retry is not None else epoch
+        last_retry = max((event_ms for event_ms, _ in fresh_pairs), default=None)
+        last_retry_sequence = max(
+            (sequence for sequence in self._retry_event_sequences), default=None
+        )
+        quiet_candidates = [epoch]
+        if last_retry is not None:
+            quiet_candidates.append(last_retry)
+        if self._retry_quiet_reset_sim_ms is not None:
+            quiet_candidates.append(self._retry_quiet_reset_sim_ms)
+        quiet_anchor = max(quiet_candidates)
         quiet = now - quiet_anchor >= self.policy.excessive_retries_clear_quiet_ms
+        progress_resumed = quiet and self._progress_resumed_after(last_retry_sequence)
 
         if active is not None and active.status is FindingStatus.OPEN:
-            if quiet and self._progress_resumed_after(quiet_anchor):
+            if allow_duration and progress_resumed:
                 self._recover(
                     active,
                     now,
@@ -985,7 +1052,7 @@ class DiagnosticEngine:
                     compared_values=self._retry_values(events),
                     sample_refs=(latest.source_sequence,),
                 )
-            elif quiet and self._progress_resumed_after(quiet_anchor):
+            elif allow_duration and progress_resumed:
                 self._recover(
                     active,
                     now,
@@ -1015,14 +1082,15 @@ class DiagnosticEngine:
         self._store(finding)
         self._clear_pending(code)
 
-    def _progress_resumed_after(self, anchor_sim_ms: int) -> bool:
+    def _progress_resumed_after(self, retry_sequence: int | None) -> bool:
         epoch = self._fresh_epoch_start_sim_ms
         if epoch is None:
             return False
         eligible = [
             obs
             for obs in self._accepted
-            if obs.source_sim_ms >= epoch and obs.delivered_sim_ms >= anchor_sim_ms
+            if obs.source_sim_ms >= epoch
+            and (retry_sequence is None or obs.source_sequence >= retry_sequence)
         ]
         return any(
             current.retained_bytes > previous.retained_bytes
