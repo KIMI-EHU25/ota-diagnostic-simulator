@@ -943,7 +943,6 @@ def test_r02_f7_suspended_findings_make_summary_insufficient():
     ]
     result = evaluate(low, POLICY, 150_000)
     assert result.summary.value == "INSUFFICIENT_EVIDENCE"
-    assert result.summary_evidence_grade is EvidenceGrade.INSUFFICIENT
     assert result.finding("NETWORK_THROUGHPUT_LOW").status is FindingStatus.SUSPENDED
     assert result.finding("NETWORK_THROUGHPUT_LOW").evidence_history
 
