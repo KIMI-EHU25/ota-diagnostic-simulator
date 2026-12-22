@@ -79,6 +79,23 @@ TELEMETRY_STALE is not held. A late heartbeat without a source gap continues the
 one with a source gap resets pending windows when accepted; transition reports act at once.
 Before the heartbeat is overdue, a duration may complete on any second.
 
+Within a tick, reports are evaluated in source order using that tick's evaluation time.
+An earlier report may start or reset a timer, suspend, clear a stall by two successive
+increases, or open retries by count. Completion of an elapsed duration — stall or LOW or
+mismatch open/resume, LOW/mismatch clear, or the 600 s retry quiet time — is allowed only
+when the last report of the tick is evaluated. Reports delivered alongside a terminal
+report, when telemetry is not stale, are evaluated first under this rule (none of them is
+last), then the terminal report is handled. Any accepted report — heartbeat or transition
+— whose source time is more than one heartbeat interval after the previous accepted report
+resets pending windows, including recovery/clear timers and the retry quiet clock, before
+it is evaluated; the heartbeat-to-heartbeat reset stays.
+
+For retries, only the first report accepted after TELEMETRY_STALE opened has an unknown
+increment time; its increment is not counted, and every later increment is counted at
+arrival even while stale is open. The "at or after the last counted retry" test for
+progress is in source order: both reports must be the carrier report or later, not merely
+delivered at or after its delivery time. The R04 fresh-epoch condition still applies.
+
 The 30 s low-throughput window and its mean payload rate use **source** timestamps, while
 sustained and recovery timers use delivered time. Other finding durations use the delivered
 timestamp of accepted reports, so a constant delivery latency shifts a finding by that
@@ -107,8 +124,9 @@ scheduled pause before work is visible as zero byte delta on that tick. Schedule
 and work are applied before transitions and observations; diagnostics never run before
 delivery at the same timestamp. All reports delivered for a tick are accepted in source
 order before staleness is decided; the four non-stale rules then evaluate each accepted
-report in that order, so a report immediately preceding another in the same tick still
-counts. At tick boundaries the implementation first advances work and checks completion,
+report in that order, so earlier reports still reset timers and open retries by count,
+subject to the last-report duration rule above. At tick boundaries the implementation first
+advances work and checks completion,
 then checks limits and timeouts, then builds the due report.
 
 ## Same-tick boundary rules

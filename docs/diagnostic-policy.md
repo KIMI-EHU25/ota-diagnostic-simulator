@@ -65,6 +65,13 @@ Sample and rule handling:
   predicted or interpolated into a missing interval. Every accepted report counts in source
   order, even when several arrive in one evaluation tick; staleness is decided only after
   all reports for that tick are accepted.
+- Every report is evaluated with the tick's time, in source order. An earlier report of a
+  tick may start or reset a timer, suspend, clear a stall by two successive increases, or
+  open `EXCESSIVE_RETRIES` by count. An elapsed-duration completion — opening or resuming
+  stall/LOW/mismatch, clearing LOW/mismatch by sustained condition, or clearing retries by
+  the 600 s quiet time — is allowed only when the last report accepted for that tick is
+  evaluated. Earlier same-tick reports still reset timers and can therefore prevent the
+  last report from completing a duration.
 - The heartbeat flag governs `TELEMETRY_STALE` only. Every accepted report — including a
   transition report with `heartbeat=False` — is evidence of stage, connection, retained
   bytes, retry counters and completion for the four non-stale rules.
@@ -75,6 +82,10 @@ Sample and rule handling:
   continues the existing timers; a heartbeat with a source gap resets pending windows when
   it is accepted. Transition reports still act at once. Before the heartbeat is overdue, a
   duration may complete on any second.
+- If telemetry is not stale, reports delivered in the same tick as a terminal report are
+  evaluated first in source order under the same-tick rule; none of them is the last report,
+  so none may complete an elapsed duration. Then the terminal report is handled. If
+  telemetry is stale, the terminal report is handled directly.
 - History is sorted by delivery order with source sequence as the tie-break, duplicates are
   ignored, and a snapshot with a source timestamp older than the latest accepted snapshot
   cannot replace current state or reset freshness. A higher sequence at the same source time
@@ -82,9 +93,13 @@ Sample and rule handling:
 - Stage-specific rules use a contiguous fresh suffix of the relevant stage. Contiguity is
   judged from source timestamps: a source heartbeat cadence at the expected interval stays
   one run when delivery latency varies (for example alternating 0 s and 1 s), while a
-  genuinely missing source heartbeat resets pending windows with the overdue rule above. A
-  stale gap suspends other conclusions and clears their pending windows. A newer report
-  after a gap cannot reuse pre-gap samples to establish a duration.
+  genuinely missing heartbeat is held by the overdue rule above. Any accepted report —
+  heartbeat or transition — whose source time is more than 5 s after the previous accepted
+  report resets pending windows before it is evaluated; the heartbeat-to-heartbeat reset
+  stays. Pending windows include timer starts for stall/LOW/mismatch, low recovery, mismatch
+  clear, and the 600 s retry quiet clock. A stale gap suspends other conclusions and clears
+  their pending windows. A newer report after a gap cannot reuse pre-gap samples to
+  establish a duration.
 - A low-throughput window is the trailing contiguous segment covering at least the
   30,000 ms policy window. If the cadence does not land exactly 30 s back (for example an
   agreed 4 s profile), the shortest segment covering at least 30 s is used. Its endpoints
@@ -102,6 +117,10 @@ Sample and rule handling:
   `last_report_sim_ms`, `last_reported_stage` and sample reference describe the last
   accepted report of any kind, while opening time and `age_ms` come from the last accepted
   heartbeat; the threshold text says "no heartbeat".
+- For `PROGRESS_REPORTING_MISMATCH`, an evaluated report that does not qualify resets the
+  pending open or resume timer, whether the finding is OPEN, SUSPENDED or absent. A
+  synchronized report therefore resets a suspended occurrence's pending resume timer; it
+  does not keep running toward a resume.
 - While stale, only `TELEMETRY_STALE` can open. Previously OPEN findings become SUSPENDED
   with reason `TELEMETRY_STALE`; their earlier evidence remains. No counter is treated as
   zero and no transfer claim is derived from frozen values.
@@ -110,17 +129,20 @@ Sample and rule handling:
   occurrence after full fresh evidence, or remain SUSPENDED as insufficient follow-up. It is
   never closed merely because messages were absent. A confirmed terminal failure closes
   every unresolved finding as `ENDED_UNRESOLVED`; that is not a recovery.
-- A source-heartbeat gap resets pending windows when the next heartbeat is accepted. For a
-  rollback, unchanged-byte timing restarts at the rollback sample. Explicit disconnection
-  suppresses connected-stall claims; new evidence must start after reconnection.
+- For a rollback, unchanged-byte timing restarts at the rollback sample. Explicit
+  disconnection suppresses connected-stall claims; new evidence must start after
+  reconnection.
 - For retries, the first accepted cumulative counter is a baseline, not evidence of
-  increments. Only observed increases count. An increment that arrives after a gap which
-  never became stale did happen and is counted at its arrival time; only an increment that
-  spans a stale period has unknown timing and is not counted. "Progress resumed" means
-  retained bytes rise between two accepted reports that are both inside the current fresh
-  epoch and both at or after the later of the last counted retry and the epoch start. Bytes
-  from before a stale period are never a baseline. A suspended `EXCESSIVE_RETRIES`
-  occurrence clears after 600 s of fresh quiet reports with that kind of progress.
+  increments. Only observed increases count. Only the first report accepted after
+  `TELEMETRY_STALE` opened spans the unknown period: its increment is not counted. Every
+  later increment is counted at its arrival time, also while telemetry is still stale. An
+  increment that arrives after a gap which never became stale was observed and is counted
+  at arrival. "Progress resumed" means retained bytes rise between two accepted reports,
+  both inside the current fresh epoch and both being the report that carried the last
+  counted retry or a later report in **source order** (not delivery time). Bytes from before
+  a stale period are never a baseline. A suspended `EXCESSIVE_RETRIES` occurrence clears
+  after 600 s of fresh quiet reports with that kind of progress; a source gap restarts the
+  quiet clock.
 - A confirmed failure closes unresolved findings with `ENDED_UNRESOLVED`. A terminal
   `COMPLETED` report ends telemetry staleness; it clears a transfer claim only when the
   retained byte count is the full package size, and clears a mismatch only when the
