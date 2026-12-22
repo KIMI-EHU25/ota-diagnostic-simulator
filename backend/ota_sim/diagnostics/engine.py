@@ -55,7 +55,10 @@ class DiagnosticEngine:
         self._last_evaluated_sim_ms: int | None = None
         self._latest: ObservedSnapshot | None = None
         self._latest_heartbeat: ObservedSnapshot | None = None
-        self._missing_heartbeat_detected = False
+        self._last_heartbeat_delivered_sim_ms: int | None = None
+        self._heartbeat_gap_sequences: set[int] = set()
+        self._stale_generation = 0
+        self._last_accepted_stale_generation = 0
         self._accepted: list[ObservedSnapshot] = []
         self._seen_delivery_sequences: set[int] = set()
         self._max_accepted_sequence = 0
@@ -105,16 +108,18 @@ class DiagnosticEngine:
         )
         next_tick = 0 if self._last_evaluated_sim_ms is None else self._last_evaluated_sim_ms + 1000
         while next_tick <= evaluation_sim_ms:
+            before_count = len(self._accepted)
             self._ingest_delivered_at(ordered, next_tick)
-            self._evaluate_tick(next_tick)
+            self._evaluate_tick(next_tick, self._accepted[before_count:])
             self._last_evaluated_sim_ms = next_tick
             next_tick += _EVALUATION_STEP_MS
         if self._last_evaluated_sim_ms is not None and (
             self._last_evaluated_sim_ms < evaluation_sim_ms
         ):
             # Keep non-aligned queries well-defined without pretending another full tick passed.
+            before_count = len(self._accepted)
             self._ingest_delivered_at(ordered, evaluation_sim_ms)
-            self._evaluate_tick(evaluation_sim_ms)
+            self._evaluate_tick(evaluation_sim_ms, self._accepted[before_count:])
             self._last_evaluated_sim_ms = evaluation_sim_ms
         return self._result(evaluation_sim_ms)
 
@@ -139,16 +144,16 @@ class DiagnosticEngine:
     def _accept(self, obs: ObservedSnapshot, now_sim_ms: int) -> None:
         previous = self._latest
         previous_heartbeat = self._latest_heartbeat
+        stale_spanning = (
+            self._active("TELEMETRY_STALE") is not None
+            or self._stale_generation != self._last_accepted_stale_generation
+        )
         self._latest = obs
         self._accepted.append(obs)
         self._accepted_observation_count += 1
         self._max_accepted_sequence = obs.source_sequence
         self._max_accepted_source_sim_ms = obs.source_sim_ms
 
-        source_gap = (
-            previous is not None
-            and obs.source_sim_ms - previous.source_sim_ms > self.policy.expected_heartbeat_ms
-        )
         heartbeat_gap = (
             obs.heartbeat
             and previous_heartbeat is not None
@@ -156,19 +161,21 @@ class DiagnosticEngine:
             > self.policy.expected_heartbeat_ms
         )
         if heartbeat_gap:
-            self._missing_heartbeat_detected = True
+            self._heartbeat_gap_sequences.add(obs.source_sequence)
         if obs.heartbeat:
             self._latest_heartbeat = obs
+            self._last_heartbeat_delivered_sim_ms = obs.delivered_sim_ms
 
         # Retry increments are observed on every accepted report. A first report's
-        # cumulative counter is a baseline, not an increment. A jump that spans a
-        # source/delivery gap cannot be assigned a trustworthy time, so it is not
-        # turned into synthetic retry events.
+        # cumulative counter is a baseline, not an increment. An increment observed
+        # after a short, non-stale gap is counted at arrival; only an increment that
+        # spans a stale period has unknown timing and is not counted.
         if previous is not None and obs.retries > previous.retries:
             increment = obs.retries - previous.retries
-            if not source_gap and not heartbeat_gap:
+            if not stale_spanning:
                 self._retry_events.extend([obs.delivered_sim_ms] * increment)
                 self._last_retry_retained_bytes = obs.retained_bytes
+        self._last_accepted_stale_generation = self._stale_generation
 
         stale = self._active("TELEMETRY_STALE")
         if stale is not None:
@@ -221,7 +228,7 @@ class DiagnosticEngine:
                 apply_cooldown=False,
             )
             self._fresh_epoch_start_sim_ms = self._stale_recovery_first_source_ms
-            self._missing_heartbeat_detected = False
+            self._heartbeat_gap_sequences.clear()
             self._reset_recovery_count()
             self._clear_pending_windows()
 
@@ -232,7 +239,7 @@ class DiagnosticEngine:
 
     # ------------------------------------------------------------ per-second ticks
 
-    def _evaluate_tick(self, now: int) -> None:
+    def _evaluate_tick(self, now: int, new_observations: Sequence[ObservedSnapshot] = ()) -> None:
         latest = self._latest
 
         if latest is not None and latest.terminal_report:
@@ -256,33 +263,66 @@ class DiagnosticEngine:
         if latest is None:
             return
 
-        # Missing heartbeats are detected from source-time gaps on delivery, not from
-        # delivery latency. Clear pending timing windows but continue evaluating this
-        # tick: all accepted reports, transitions included, remain rule evidence.
-        if self._missing_heartbeat_detected:
-            self._missing_heartbeat_detected = False
-            self._clear_pending_windows()
+        # While the next heartbeat is overdue and nothing was accepted this tick,
+        # timers keep their prior state. A late heartbeat with no source gap resumes
+        # them; a source gap resets them when that heartbeat is accepted below.
+        if (
+            not new_observations
+            and self._last_heartbeat_delivered_sim_ms is not None
+            and now - self._last_heartbeat_delivered_sim_ms >= self.policy.expected_heartbeat_ms
+        ):
+            return
         if self._fresh_epoch_start_sim_ms is None:
             self._fresh_epoch_start_sim_ms = latest.source_sim_ms
 
+        if not new_observations:
+            self._eval_non_stale(now)
+            return
+
+        # Every accepted report counts, in source order, even when several arrive in
+        # the same tick. Rules see only the accepted prefix ending at that report.
+        first_new = len(self._accepted) - len(new_observations)
+        full_accepted = self._accepted
+        full_latest = self._latest
+        full_latest_heartbeat = self._latest_heartbeat
+        for offset, obs in enumerate(new_observations):
+            if obs.source_sequence in self._heartbeat_gap_sequences:
+                self._heartbeat_gap_sequences.discard(obs.source_sequence)
+                self._clear_pending_windows()
+            self._accepted = full_accepted[: first_new + offset + 1]
+            self._latest = obs
+            self._latest_heartbeat = next(
+                (item for item in reversed(self._accepted) if item.heartbeat), None
+            )
+            self._eval_non_stale(now)
+        self._accepted = full_accepted
+        self._latest = full_latest
+        self._latest_heartbeat = full_latest_heartbeat
+
+    def _eval_non_stale(self, now: int) -> None:
         self._eval_stall(now)
         self._eval_low(now)
         self._eval_mismatch(now)
         self._eval_retries(now)
 
     def _handle_unavailable(self, now: int, age: int) -> None:
-        latest = self._latest_heartbeat
+        latest_heartbeat = self._latest_heartbeat
+        latest_report = self._latest
         stale = self._active("TELEMETRY_STALE")
         if stale is None:
-            onset = (0 if latest is None else latest.source_sim_ms) + (
+            onset = (0 if latest_heartbeat is None else latest_heartbeat.source_sim_ms) + (
                 self.policy.telemetry_stale_after_ms
             )
             compared: dict[str, JsonScalar] = {
                 "age_ms": max(0, age),
                 "stale_after_ms": self.policy.telemetry_stale_after_ms,
                 "expected_heartbeat_ms": self.policy.expected_heartbeat_ms,
-                "last_report_sim_ms": None if latest is None else latest.source_sim_ms,
-                "last_reported_stage": (None if latest is None else latest.reported_stage.value),
+                "last_report_sim_ms": (
+                    None if latest_report is None else latest_report.source_sim_ms
+                ),
+                "last_reported_stage": (
+                    None if latest_report is None else latest_report.reported_stage.value
+                ),
             }
             stale = self._open_finding(
                 "TELEMETRY_STALE",
@@ -290,20 +330,22 @@ class DiagnosticEngine:
                 detected_sim_ms=now,
                 now_sim_ms=now,
                 compared_values=compared,
-                sample_refs=() if latest is None else (latest.source_sequence,),
+                sample_refs=(() if latest_report is None else (latest_report.source_sequence,)),
             )
             self._suspend_other_findings(stale, now)
+            self._stale_generation += 1
             self._fresh_epoch_start_sim_ms = None
             self._reset_recovery_count()
             self._clear_pending_windows()
             return
 
         # Still stale (or awaiting a second recovery report): publish no new claims.
-        if latest is not None:
-            refs = (latest.source_sequence,)
+        if latest_report is not None:
+            refs = (latest_report.source_sequence,)
             compared = dict(stale.compared_values)
             compared["age_ms"] = max(0, age)
-            compared["last_report_sim_ms"] = latest.source_sim_ms
+            compared["last_report_sim_ms"] = latest_report.source_sim_ms
+            compared["last_reported_stage"] = latest_report.reported_stage.value
             stale = self._touch(stale, now, compared_values=compared, sample_refs=refs)
             self._store(stale)
 
@@ -350,7 +392,7 @@ class DiagnosticEngine:
         terminal_values: dict[str, JsonScalar] = {
             "terminal_stage": latest.reported_stage.value,
             "retained_bytes": latest.retained_bytes,
-            "displayed_progress_pct": str(latest.displayed_progress_pct),
+            "displayed_progress_pct": self._dec(latest.displayed_progress_pct),
         }
         sample_refs = (latest.source_sequence,)
         stale = self._active("TELEMETRY_STALE")
@@ -720,19 +762,19 @@ class DiagnosticEngine:
             return None
         latest = run[-1]
         window_ms = self.policy.throughput_low_window_ms
-        target_ms = latest.delivered_sim_ms - window_ms
+        target_ms = latest.source_sim_ms - window_ms
         if target_ms < 0:
             return None
         start_index: int | None = None
         for index, obs in enumerate(run):
-            if obs.delivered_sim_ms <= target_ms:
+            if obs.source_sim_ms <= target_ms:
                 start_index = index
             else:
                 break
         if start_index is None:
             return None
         segment = run[start_index:]
-        span_ms = segment[-1].delivered_sim_ms - segment[0].delivered_sim_ms
+        span_ms = segment[-1].source_sim_ms - segment[0].source_sim_ms
         if span_ms < window_ms:
             return None
         deltas = [
@@ -955,12 +997,17 @@ class DiagnosticEngine:
         self._clear_pending(code)
 
     def _progress_resumed_after(self, anchor_sim_ms: int) -> bool:
-        if self._last_retry_retained_bytes is None:
+        epoch = self._fresh_epoch_start_sim_ms
+        if epoch is None:
             return False
-        baseline = self._last_retry_retained_bytes
-        return any(
-            obs.delivered_sim_ms > anchor_sim_ms and obs.retained_bytes > baseline
+        eligible = [
+            obs
             for obs in self._accepted
+            if obs.source_sim_ms >= epoch and obs.delivered_sim_ms >= anchor_sim_ms
+        ]
+        return any(
+            current.retained_bytes > previous.retained_bytes
+            for previous, current in itertools.pairwise(eligible)
         )
 
     def _retry_values(self, events: Sequence[int]) -> dict[str, JsonScalar]:
@@ -1046,7 +1093,7 @@ class DiagnosticEngine:
         p = self.policy
         if code == "TELEMETRY_STALE":
             return (
-                f"no accepted report for >= {p.telemetry_stale_after_ms} ms "
+                f"no heartbeat for >= {p.telemetry_stale_after_ms} ms "
                 f"({p.telemetry_stale_after_heartbeats} expected heartbeat intervals of "
                 f"{p.expected_heartbeat_ms} ms)"
             )
