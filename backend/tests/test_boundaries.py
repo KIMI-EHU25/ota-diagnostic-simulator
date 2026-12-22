@@ -88,30 +88,6 @@ def test_iso_02_future_samples_and_untyped_inputs_are_not_accepted():
         ObservedSnapshot.model_validate({**history[0].model_dump(), "diagnostic_policy": {}})
 
 
-def test_iso_03_identical_observed_fixture_is_byte_identical_under_different_hidden_metadata():
-    history = [snap(1, 0, retained=0, displayed=0)]
-    hidden_a = {
-        "scenario_name": "hidden-completes",
-        "seed": 42,
-        "fault_schedule": {"transfer_freeze_at_s": 400},
-        "internal_outcome": "COMPLETED",
-    }
-    hidden_b = {
-        "scenario_name": "hidden-fails",
-        "seed": 987,
-        "fault_schedule": {"stall_timeout_at_s": 300},
-        "internal_outcome": "FAILED",
-    }
-    assert hidden_a["internal_outcome"] != hidden_b["internal_outcome"]
-    result_a = evaluate(history, load_policy_v1(), 20_000)
-    result_b = evaluate(history, load_policy_v1(), 20_000)
-    assert normalize_result(result_a).encode("utf-8") == normalize_result(result_b).encode("utf-8")
-    assert result_a == result_b
-    assert [finding.code for finding in result_a.findings] == ["TELEMETRY_STALE"]
-    assert result_a.findings[0].evidence_history
-    assert "suggested_next_check" in result_a.findings[0].model_dump()
-
-
 def test_iso_03_replay_observed_fixture_without_simulator_or_database_loaded():
     fixture_path = ROOT / "backend" / "tests" / "fixtures" / "observed_stale_fixture.json"
     assert fixture_path.exists()

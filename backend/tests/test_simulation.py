@@ -291,7 +291,9 @@ def test_sim_07_valid_completion_wins_same_tick_watchdog_but_just_before_still_t
     assert timed_out.final_state.stage is OtaStage.FAILED
     assert timed_out.final_state.failure_reason.value == "SIM_TIMEOUT"
     assert timed_out.final_state.sim_ms == 1_094_000
-    assert timed_out.observations[-1].failure_code == "SIM_TIMEOUT"
+    assert timed_out.observed_outcome == "UNCONFIRMED"
+    assert timed_out.observations[-1].terminal_report is False
+    assert timed_out.observations[-1].failure_code is None
 
 
 def test_sim_10_decimal_mbps_800_seconds_and_fractional_carry():

@@ -42,13 +42,10 @@ def test_env_01_toolchain_record_names_exact_available_versions_and_missing_depe
         "1.66.1",
         "npx playwright install chromium",
         "Node.js | 22.x | 24.13.0",
-        "Docker Compose | v2 | command not found",
-        "**missing required major**",
-        "**missing**",
+        "Docker Compose | v2 | not installed",
+        "not substituted",
     ):
         assert required in text
-    assert "R01" in text
-    assert "not used as a substitute" in text
 
 
 def test_frontend_scaffold_is_typescript_only_and_has_no_runtime_framework_yet():

@@ -374,7 +374,7 @@ def test_dia_06_gap_threshold_is_strict_and_continuation_and_absolute_clear_are_
         for f in evaluate(stalled_display, POLICY, 50_000).findings
     )
 
-    terminal_success = [
+    unsynchronized_completion = [
         *mismatch_series(until_ms=40000),
         snap(
             20,
@@ -388,11 +388,11 @@ def test_dia_06_gap_threshold_is_strict_and_continuation_and_absolute_clear_are_
             reported_version="SYN-1.5.0",
         ),
     ]
-    ended = evaluate(terminal_success, POLICY, 40_000)
+    ended = evaluate(unsynchronized_completion, POLICY, 40_000)
     resolved = ended.finding("PROGRESS_REPORTING_MISMATCH")
-    assert resolved.status is FindingStatus.RESOLVED
-    assert resolved.resolved_sim_ms == 40_000
-    assert resolved.resolution.value == "RECOVERED"
+    assert resolved.status is FindingStatus.OPEN
+    assert resolved.resolved_sim_ms is None
+    assert ended.summary.value == "ABNORMAL_OBSERVATION"
 
 
 def test_dia_07_explicit_disconnection_suppresses_new_stall_until_connected_evidence_restarts():
