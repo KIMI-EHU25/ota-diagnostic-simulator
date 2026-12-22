@@ -75,6 +75,8 @@ class DiagnosticEngine:
         self._low_recovery_start: int | None = None
         self._mismatch_clear_start: int | None = None
         self._retry_events: list[int] = []
+        self._retry_event_sequences: list[int] = []
+        self._retry_event_baselines: list[int] = []
         self._last_retry_retained_bytes: int | None = None
         self._events: list[DiagnosticEvent] = []
         self._accepted_observation_count = 0
@@ -174,6 +176,8 @@ class DiagnosticEngine:
             increment = obs.retries - previous.retries
             if not stale_spanning:
                 self._retry_events.extend([obs.delivered_sim_ms] * increment)
+                self._retry_event_sequences.extend([obs.source_sequence] * increment)
+                self._retry_event_baselines.extend([obs.retained_bytes] * increment)
                 self._last_retry_retained_bytes = obs.retained_bytes
         self._last_accepted_stale_generation = self._stale_generation
 
@@ -285,6 +289,10 @@ class DiagnosticEngine:
         full_accepted = self._accepted
         full_latest = self._latest
         full_latest_heartbeat = self._latest_heartbeat
+        full_retry_events = self._retry_events
+        full_retry_event_sequences = self._retry_event_sequences
+        full_retry_event_baselines = self._retry_event_baselines
+        full_last_retry_retained = self._last_retry_retained_bytes
         for offset, obs in enumerate(new_observations):
             if obs.source_sequence in self._heartbeat_gap_sequences:
                 self._heartbeat_gap_sequences.discard(obs.source_sequence)
@@ -294,10 +302,21 @@ class DiagnosticEngine:
             self._latest_heartbeat = next(
                 (item for item in reversed(self._accepted) if item.heartbeat), None
             )
+            visible_events = sum(
+                1 for sequence in full_retry_event_sequences if sequence <= obs.source_sequence
+            )
+            self._retry_events = full_retry_events[:visible_events]
+            self._last_retry_retained_bytes = (
+                full_retry_event_baselines[visible_events - 1] if visible_events else None
+            )
             self._eval_non_stale(now)
         self._accepted = full_accepted
         self._latest = full_latest
         self._latest_heartbeat = full_latest_heartbeat
+        self._retry_events = full_retry_events
+        self._retry_event_sequences = full_retry_event_sequences
+        self._retry_event_baselines = full_retry_event_baselines
+        self._last_retry_retained_bytes = full_last_retry_retained
 
     def _eval_non_stale(self, now: int) -> None:
         self._eval_stall(now)
