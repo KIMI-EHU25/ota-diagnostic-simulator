@@ -55,9 +55,13 @@ same guard succeeds, so invalid transitions have no side effect.
 
 The named failure reasons are `PRECHECK_FAILED`, `STORAGE_INSUFFICIENT`,
 `TRANSFER_TIMEOUT`, `RETRY_EXHAUSTED`, `VERIFICATION_FAILED`, `INSTALLATION_FAILED`,
-`POST_INSTALL_CHECK_FAILED`, and `SIM_TIMEOUT`. M1's simulator emits
-`STORAGE_INSUFFICIENT`, `TRANSFER_TIMEOUT`, and `SIM_TIMEOUT`; the remaining reasons are
-reserved for the later scenario checks, not presented as completed behavior.
+`POST_INSTALL_CHECK_FAILED`, and `SIM_TIMEOUT`. Reportable failure codes are the closed set
+excluding the simulator-only `SIM_TIMEOUT`: a delivered report can carry `PRECHECK_FAILED`,
+`STORAGE_INSUFFICIENT`, `TRANSFER_TIMEOUT`, `RETRY_EXHAUSTED`, `VERIFICATION_FAILED`,
+`INSTALLATION_FAILED`, or `POST_INSTALL_CHECK_FAILED`. The simulator's private verification
+and post-install-check failure inputs end in a failed state with their named reason; they
+never proceed to installation or completion and never change the installed version. A
+watchdog stop (`SIM_TIMEOUT`) is private and does not create a vehicle report.
 
 ## Normal path
 
@@ -92,7 +96,13 @@ only for an explicit checkpoint-loss retry. Neither means the virtual clock is p
 `DOWNLOADING → TRANSFER_PAUSED → CONNECTING → DOWNLOADING` and
 `DOWNLOADING → RETRY_WAIT → CONNECTING → DOWNLOADING` are exercised through the engine's
 network-outage and checkpoint-loss paths respectively. Failure transitions require a
-non-empty known reason; invalid or missing reasons are rejected.
+non-empty known reason; invalid or missing reasons are rejected. The engine's own
+transition path also rejects `DOWNLOADING → VERIFYING` unless `downloaded_bytes` equals
+`package_size_bytes`.
+
+An outage beginning exactly when download begins is applied before that interval's first
+byte: transfer pauses at t=0 with no bytes added for its full duration. An outage beginning
+at 100 s pauses at t=100 and returns to `CONNECTING` at t=120 s.
 
 ## Version commit
 
@@ -101,4 +111,3 @@ inside the transition to `COMPLETED`. Delivered reports carry the target version
 terminal `COMPLETED` report; the observation boundary and the headless result keep reported
 and private installed versions separate. Replay uses the configuration's initial version,
 not an already-upgraded vehicle.
-

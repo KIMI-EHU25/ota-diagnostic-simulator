@@ -15,19 +15,18 @@ is an independent educational project and is not a Tesla product or affiliated w
 This project does not control any vehicle and uses no real credentials, VINs, APIs or
 private data.
 
-## Current milestone: M1 deterministic core
+## Current implementation
 
-M1 provides a pure Python implementation of the vehicle state machine, deterministic virtual
-clock, measurement model, observation allowlist and isolated diagnostic engine. It stops
-before the database, HTTP API and browser UI. Milestone scope and review state are recorded
-separately from the code.
+The repository provides a pure Python implementation of the vehicle state machine,
+deterministic virtual clock, measurement model, observation allowlist and isolated diagnostic
+engine. It does not yet include the database, HTTP API or browser UI.
 
 - Package boundary and input contract: [docs/architecture.md](docs/architecture.md)
 - Complete OTA edge table: [docs/state-machine.md](docs/state-machine.md)
 - Clock, tick order and units: [docs/clock-and-tick.md](docs/clock-and-tick.md)
 - Policy thresholds, recovery and limitations: [docs/diagnostic-policy.md](docs/diagnostic-policy.md)
 - Requirement-to-test map: [docs/test-matrix.md](docs/test-matrix.md)
-- Exact local toolchain status: [docs/toolchain.md](docs/toolchain.md)
+- Local toolchain facts: [docs/toolchain.md](docs/toolchain.md)
 
 ## Reproduce M1
 
@@ -45,17 +44,15 @@ The deterministic fixtures run entirely in memory with no database, server, brow
 network service. The shared tests cover the healthy path and the A/B/C core cases, including
 recovery. Timing examples are in [docs/clock-and-tick.md](docs/clock-and-tick.md).
 
-## Toolchain pin status
+## Local toolchain
 
 Python 3.12.13, uv 0.12.3 and PostgreSQL 16.14 are available on the authoring host. Node
 22.24.0 and Docker Compose v2 were not installed; no system software was installed and Node
-24 was not substituted. Those environment checks are recorded as blocked in the Worker
-ledger rather than claimed as complete. See [docs/toolchain.md](docs/toolchain.md).
+24 was not substituted. See [docs/toolchain.md](docs/toolchain.md) for the exact observed
+versions and host limitations.
 
-## Working rules used in development
+## Design invariants
 
 - Diagnostics receives only delivered observations, a read-only policy and evaluation time.
 - No scenario name, seed, injected fault timing or private simulator state enters it.
 - Findings describe observable symptoms or observability gaps, not invented root causes.
-- Measured results are recorded only after executing the relevant command.
-- Tests are changed as implementation evidence, not weakened to obtain a green run.

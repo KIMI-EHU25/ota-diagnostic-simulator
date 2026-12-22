@@ -27,9 +27,10 @@ flowchart LR
 | `ota_sim.diagnostics` | Versioned thresholds, evidence/finding lifecycle, summary values | Own package, `observation.contracts` | `simulation`, `composition`, database or web packages |
 | `ota_sim.composition` | Joining the three sides, headless tick runner, separate audit journal | All three domain packages | Nothing in this milestone |
 
-`backend/tests/test_boundaries.py` enforces the dependency direction with an AST import test
-and calls the diagnostics module in a clean subprocess that never loads the simulator or a
-database library.
+`backend/tests/test_boundaries.py` scans every diagnostics module with an AST import test
+for forbidden simulator, composition, database and web imports, and calls the diagnostics
+module in a clean subprocess that never loads those modules. That focused test does not
+claim to enforce import direction for the other packages.
 
 ## Three kinds of state
 
@@ -99,4 +100,3 @@ time enters only through the optional `AuditJournal` clock and never flows back 
 The headless runner's `max_ticks` is a composition limit independent of the vehicle
 watchdog. Reaching it stops the batch loop without fabricating a vehicle failure; the
 private state remains non-terminal and the observed outcome remains `PENDING`.
-

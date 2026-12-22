@@ -60,10 +60,21 @@ One `ObservationCandidate` is returned per due tick:
   delivery times equal the terminal tick. If delivery is suppressed at that tick, the
   technician observes no terminal report and the observed outcome remains `UNCONFIRMED`.
 
-Freshness is measured from the last accepted **source** timestamp (a delivered report's
-own age). Runner activity, a chart redraw, an SSE keepalive or another non-observation
-signal cannot refresh it. The diagnostic engine has no parameter through which such a
-signal could enter. An explicitly terminal delivered snapshot does not age further.
+Freshness is measured from the **source** timestamp of the last accepted report with
+`heartbeat=True` (or from expected stream start when no heartbeat has arrived). A
+transition-only report with `heartbeat=False` does not refresh freshness, start recovery or
+count toward the two-report recovery. Two fresh heartbeat reports must be consecutive and
+spaced by the expected heartbeat interval. A terminal report, even with
+`heartbeat=False`, ends staleness. Runner activity, a chart redraw, an SSE keepalive or
+another non-observation signal cannot refresh it. The diagnostic engine has no parameter
+through which such a signal could enter. An explicitly terminal delivered snapshot does
+not age further.
+
+Delivery latency does not create a synthetic heartbeat gap: pending windows are cleared
+when the next expected heartbeat is not delivered on the delivery-time cadence, while
+rule durations use the delivered timestamp of accepted heartbeat samples. With five-second
+reports and a constant six-second delivery latency, the same stall, low-throughput and
+mismatch findings appear no later than six seconds after their zero-latency times.
 
 ## Tick phase order
 
@@ -80,10 +91,12 @@ observation and diagnostic phases. The order on every tick is:
 7. `emit` — add only newly produced lifecycle events to the emitted stream.
 
 The engine's own phase hooks cover steps 1–3. `HeadlessRunner` records the full sequence
-and every `TickRecord` in the tests has exactly this order. Scheduled checks and work are
-applied before transitions and observations; diagnostics never run before delivery at the
-same timestamp. At tick boundaries the implementation first advances work and checks
-completion, then checks limits and timeouts, then builds the due report.
+and every `TickRecord` in the tests has exactly this order. Each tick record also carries the
+retained-byte and transferred-byte deltas and the transitions actually committed, so a
+scheduled pause before work is visible as zero byte delta on that tick. Scheduled checks
+and work are applied before transitions and observations; diagnostics never run before
+delivery at the same timestamp. At tick boundaries the implementation first advances work
+and checks completion, then checks limits and timeouts, then builds the due report.
 
 ## Same-tick boundary rules
 
@@ -93,8 +106,13 @@ completion, then checks limits and timeouts, then builds the due report.
   capped at the package size and the leftover fraction is discarded.
 - **Watchdog**: a run whose `watchdog_ms` equals the healthy completion time (1,095,000 ms)
   completes, because valid completion is committed before the watchdog check. Setting the
-  watchdog one tick earlier produces `FAILED` with `SIM_TIMEOUT`. The default watchdog is
-  14,400,000 simulated ms (4 simulated hours).
+  watchdog one tick earlier ends the private run as `FAILED` with `SIM_TIMEOUT`. A watchdog
+  stop does not create a vehicle report: the last delivered observation is not terminal
+  and the observed outcome remains `UNCONFIRMED`. The default watchdog is 14,400,000
+  simulated ms (4 simulated hours).
+- **Outage zero**: an outage at download t=0 is applied before any bytes: the stage reaches
+  `TRANSFER_PAUSED` at t=0 with zero retained/transferred delta for the full 20 s. An outage
+  at t=100 pauses at t=100 and reaches `CONNECTING` at t=120.
 - **Heartbeat collision**: when a heartbeat is due on a transition tick, there is one
   candidate and it has `heartbeat=True`.
 - **Timeout and heartbeat**: an actual-stall run retains 500,000,000 bytes from t=400,
@@ -134,9 +152,7 @@ failure or emit a terminal vehicle report.
 ## Seed and determinism
 
 The core fixtures use seed 42 and no jitter. The simulator uses arithmetic and fixed
-schedules; it does not draw random numbers in M1. The seed is nevertheless a validated
-config field so the later checkpoint and replay layers have a stable input. Running the same
-configuration from start to finish in two fresh processes produces the same states,
-counters, observations, findings and events. UTC audit values are excluded from that
-comparison by construction.
-
+schedules; it does not draw random numbers. The seed is nevertheless a validated config
+field so the later checkpoint and replay layers have a stable input. Identical input values
+produce identical states, counters, observations, findings and events; UTC audit values
+are excluded from that comparison by construction.

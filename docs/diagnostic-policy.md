@@ -5,7 +5,7 @@ an immutable Pydantic model by `load_policy_v1()`. The policy version is `1.0.0`
 canonical SHA-256 hash is
 `a3f4b7dd72a2d75b883e5e927aa718a581679bce4f6040053d6646df774db472`.
 Every finding records that version and hash. Changing an injected scenario duration does not
-change this file, the loaded policy, or its hash. Tests cover the independence.
+change this file, the loaded policy, or its hash.
 
 All numbers below are proposed synthetic defaults for an educational simulator. They are
 not Tesla thresholds, network-service limits, or claims about real vehicles.
@@ -15,8 +15,8 @@ not Tesla thresholds, network-service limits, or claims about real vehicles.
 | Setting | Default | Meaning |
 |---|---:|---|
 | Expected heartbeat | 5,000 ms | Default report cadence advertised by the policy profile |
-| Telemetry stale after | 3 heartbeat intervals (15,000 ms at default) | Age of the last delivered report |
-| Telemetry recovery | 2 fresh reports, 5,000 ms apart | Required fresh evidence to close stale |
+| Telemetry stale after | 3 heartbeat intervals (15,000 ms at default) | Age of the last delivered heartbeat |
+| Telemetry recovery | 2 fresh heartbeat reports, 5,000 ms apart | Required fresh evidence to close stale |
 | Download stalled after | 120,000 ms | Unchanged retained bytes while connected and DOWNLOADING |
 | Low-throughput window | 30,000 ms | Complete trailing retained-byte delta window |
 | Low-throughput level | strictly less than 2 Mbps, greater than zero | Mean payload rate for low condition |
@@ -42,7 +42,7 @@ to show that stale opens at 3,000 ms rather than silently borrowing the default 
 | `DOWNLOAD_STALLED` | OBSERVED_SYMPTOM | HIGH | STRONG | Fresh connected incomplete DOWNLOADING with unchanged retained bytes for ≥120 s since the last increase or first eligible sample | Two successive increasing retained samples, confirmed transfer completion; `ENDED_UNRESOLVED` on confirmed terminal failure |
 | `NETWORK_THROUGHPUT_LOW` | OBSERVED_SYMPTOM | MEDIUM | STRONG | Complete 30 s mean payload rate with 0 < mean < 2 Mbps, sustained 60 s, connected and progressing | Mean ≥3 Mbps sustained 30 s or transfer completion; no evaluation during verification, installation, retry wait or transfer pause |
 | `PROGRESS_REPORTING_MISMATCH` | OBSERVED_SYMPTOM | MEDIUM | STRONG | Retained progress minus displayed progress >10 points for ≥30 s with continuing progress and fresh reports | Absolute gap ≤2 points for ≥15 s or synchronized successful terminal report |
-| `TELEMETRY_STALE` | OBSERVABILITY_GAP | MEDIUM | STRONG | Age since last delivered report (or expected stream start) ≥3 heartbeat intervals | Two consecutive fresh reports 5 s apart; no cooldown is applied to telemetry loss |
+| `TELEMETRY_STALE` | OBSERVABILITY_GAP | MEDIUM | STRONG | Age since last delivered heartbeat (or expected stream start) ≥3 heartbeat intervals | Two consecutive fresh heartbeat reports 5 s apart; no cooldown is applied to telemetry loss |
 | `EXCESSIVE_RETRIES` | OBSERVED_SYMPTOM | MEDIUM | STRONG | More than 5 retry increments in the trailing 10 minutes | 10 minutes without retries plus resumed progress; retry window spans stages |
 
 The policy only classifies the observations it can support. It does not claim a root cause.
@@ -62,20 +62,26 @@ the boundary timestamp itself is evaluated first, so a threshold is met at equal
 Sample and rule handling:
 
 - Only delivered observations at or before the evaluation time are considered. Nothing is
-  predicted or interpolated into a missing interval.
+  predicted or interpolated into a missing interval. Rule duration windows use the
+  delivered timestamp of accepted heartbeat samples; with a constant delivery latency,
+  findings shift by that latency rather than disappearing.
 - History is sorted by delivery order with source sequence as the tie-break, duplicates are
   ignored, and a snapshot with a source timestamp older than the latest accepted snapshot
   cannot replace current state or reset freshness. A higher sequence at the same source time
   is accepted, because it is not older evidence.
-- Stage-specific rules use a contiguous fresh suffix of the relevant stage. A gap greater
-  than one expected heartbeat resets pending windows for that evaluation. A stale gap
+- Stage-specific rules use a contiguous fresh suffix of the relevant stage. A genuinely
+  missed heartbeat — no heartbeat delivered on the expected cadence — resets pending
+  windows; constant delivery latency with an intact heartbeat cadence does not. A stale gap
   suspends other conclusions and clears their pending windows. A newer report after a gap
   cannot reuse pre-gap samples to establish a duration.
-- A sample is fresh when `now - source_sim_ms < 3 × expected heartbeat`. Freshness is never
+- Freshness and recovery consider reports with `heartbeat=True` only. A heartbeat sample is
+  fresh when `now - source_sim_ms < 3 × expected heartbeat`. A transition-only report with
+  `heartbeat=False` never refreshes freshness or counts toward recovery. Freshness is never
   inferred from runner events, keepalives, repainting, database writes, or receipts without
-  an allowed source timestamp.
+  an allowed source timestamp. A full terminal report ends staleness even when its heartbeat
+  flag is false.
 - `TELEMETRY_STALE` opens at age ≥15 s (default), or at 15 s after expected stream start if
-  no report ever arrived. It clears only after two consecutive accepted fresh reports
+  no heartbeat ever arrived. It clears only after two consecutive accepted fresh heartbeat reports
   spaced by the expected heartbeat. One fresh report is not called recovery.
 - While stale, only `TELEMETRY_STALE` can open. Previously OPEN findings become SUSPENDED
   with reason `TELEMETRY_STALE`; their earlier evidence remains. No counter is treated as
@@ -88,9 +94,11 @@ Sample and rule handling:
 - A gap resets pending windows before a finding opens. For a rollback, unchanged-byte timing
   restarts at the rollback sample. Explicit disconnection suppresses connected-stall claims;
   new evidence must start after reconnection.
-- A confirmed failure closes unresolved findings with `ENDED_UNRESOLVED`. A synchronized
-  successful terminal report clears still-active transfer/progress claims as `RECOVERED` and
-  permits the terminal snapshot to resolve telemetry staleness.
+- A confirmed failure closes unresolved findings with `ENDED_UNRESOLVED`. A terminal
+  `COMPLETED` report ends telemetry staleness; it clears a transfer claim only when the
+  retained byte count is the full package size, and clears a mismatch only when the
+  displayed and retained progress agree within the normal 2-point tolerance. Otherwise
+  those findings remain active and the summary is not normal.
 
 ## Lifecycle, dedupe and cooldown
 
@@ -145,7 +153,10 @@ Session summaries are never findings. Priority is:
 only suspended findings await fresh follow-up, or when no usable observation exists.
 `NORMAL_OPERATION` requires two valid fresh samples unless a valid terminal report exists.
 Source constants `NORMAL_OPERATION` and `INSUFFICIENT_EVIDENCE` are summary values only and
-never appear in persisted findings.
+never appear in persisted findings. `DiagnosticResult.summary_evidence_grade` grades the
+session summary: unknown/insufficient summaries carry `INSUFFICIENT`; normal, confirmed
+failure and supported abnormal summaries carry the strongest applicable evidence grade
+(`STRONG` for the current measured rules).
 
 ## Known limitations at M1
 
@@ -157,4 +168,3 @@ never appear in persisted findings.
   cannot by themselves distinguish Wi-Fi, cellular, server, display-client or measurement
   causes.
 - No human performance, minutes-saved or financial claim is part of this policy.
-
