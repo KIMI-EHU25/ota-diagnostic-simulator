@@ -1,6 +1,6 @@
-"""Named regressions for the F1-F8 edge cases.
+"""Named regressions for telemetry evidence, timing and validation edges.
 
-These tests deliberately exercise the edge cases that the original M1 suite missed.
+These tests exercise the edge cases that the original M1 suite missed.
 """
 
 from __future__ import annotations
@@ -65,10 +65,10 @@ def _retry_history(*, until_ms: int, retry_times: list[int], grow_after_last: bo
     return observations
 
 
-# --------------------------------------------------------------------------- F1
+# ------------------------------------------------------------------- Stale freshness
 
 
-def test_r02_f1_stale_uses_last_heartbeat_not_a_transition_report():
+def test_stale_uses_last_heartbeat_not_a_transition_report():
     config = core_config("healthy").model_copy(
         update={
             "connecting_ms": 17_000,
@@ -84,7 +84,7 @@ def test_r02_f1_stale_uses_last_heartbeat_not_a_transition_report():
     assert result.observations[-1].heartbeat is False
 
 
-def test_r02_f1_non_heartbeat_reports_never_refresh_freshness():
+def test_non_heartbeat_reports_never_refresh_freshness():
     observations = [snap(1, 0, retained=0, displayed=0, throughput=10)]
     for sequence, sim_ms in enumerate(range(7_000, 80_001, 7_000), start=2):
         observations.append(
@@ -105,7 +105,7 @@ def test_r02_f1_non_heartbeat_reports_never_refresh_freshness():
     assert result.summary.value == "INSUFFICIENT_EVIDENCE"
 
 
-def test_r02_f1_resumed_heartbeats_clear_at_910000_after_62s_verification():
+def test_resumed_heartbeats_clear_at_910000_after_62s_verification():
     config = core_config("healthy").model_copy(
         update={
             "verification_ms": 62_000,
@@ -124,7 +124,7 @@ def test_r02_f1_resumed_heartbeats_clear_at_910000_after_62s_verification():
     assert stale.resolution.value == "RECOVERED"
 
 
-def test_r02_f1_extra_non_heartbeat_report_does_not_count_toward_recovery():
+def test_extra_non_heartbeat_report_does_not_count_toward_recovery():
     observations = [
         snap(1, 0, retained=0, displayed=0, throughput=10),
         snap(2, 32_000, retained=100, displayed="0.00001", heartbeat=False),
@@ -140,7 +140,7 @@ def test_r02_f1_extra_non_heartbeat_report_does_not_count_toward_recovery():
     assert stale.resolved_sim_ms == 40_000
 
 
-def test_r02_f1_delivered_terminal_report_ends_staleness_without_heartbeat_flag():
+def test_delivered_terminal_report_ends_staleness_without_heartbeat_flag():
     observations = [
         snap(1, 0, retained=0, displayed=0, throughput=10),
         snap(
@@ -162,10 +162,10 @@ def test_r02_f1_delivered_terminal_report_ends_staleness_without_heartbeat_flag(
     assert stale.resolution.value == "RECOVERED"
 
 
-# --------------------------------------------------------------------------- F2
+# --------------------------------------------------------------- Terminal recovery
 
 
-def test_r02_f2_unsynchronized_terminal_report_does_not_recover_mismatch():
+def test_unsynchronized_terminal_report_does_not_recover_mismatch():
     config = core_config("healthy").model_copy(
         update={
             "faults": Faults(
@@ -187,7 +187,7 @@ def test_r02_f2_unsynchronized_terminal_report_does_not_recover_mismatch():
     assert result.observations[-1].retained_bytes == 1_000_000_000
 
 
-def test_r02_f2_mismatch_can_clear_during_verifying_at_865000():
+def test_mismatch_can_clear_during_verifying_at_865000():
     config = core_config("healthy").model_copy(
         update={
             "faults": Faults(
@@ -206,7 +206,7 @@ def test_r02_f2_mismatch_can_clear_during_verifying_at_865000():
     assert mismatch.resolution.value == "RECOVERED"
 
 
-def test_r02_f2_incomplete_completed_report_does_not_recover_stall():
+def test_incomplete_completed_report_does_not_recover_stall():
     observations = [
         *stall_series(125_000),
         snap(
@@ -227,7 +227,7 @@ def test_r02_f2_incomplete_completed_report_does_not_recover_stall():
     assert result.summary.value == "ABNORMAL_OBSERVATION"
 
 
-def test_r02_f2_synchronized_successful_terminal_report_clears_mismatch():
+def test_synchronized_successful_terminal_report_clears_mismatch():
     observations = [
         *mismatch_series(until_ms=35_000),
         snap(
@@ -248,10 +248,10 @@ def test_r02_f2_synchronized_successful_terminal_report_clears_mismatch():
     assert result.summary.value == "NORMAL_OPERATION"
 
 
-# --------------------------------------------------------------------------- F3
+# ----------------------------------------------------------- Evidence while active
 
 
-def test_r02_f3_stall_evidence_and_last_seen_refresh_at_t650():
+def test_stall_evidence_and_last_seen_refresh_at_t650():
     result = HeadlessRunner(core_config("actual_stall"), max_ticks=690).run()
     stall = result.diagnostics.finding("DOWNLOAD_STALLED")
     assert stall.status is FindingStatus.OPEN
@@ -259,7 +259,7 @@ def test_r02_f3_stall_evidence_and_last_seen_refresh_at_t650():
     assert stall.compared_values["unchanged_elapsed_ms"] == 250_000
 
 
-def test_r02_f3_mismatch_evidence_and_last_seen_refresh_at_t650():
+def test_mismatch_evidence_and_last_seen_refresh_at_t650():
     result = HeadlessRunner(core_config("stale_display"), max_ticks=690).run()
     mismatch = result.diagnostics.finding("PROGRESS_REPORTING_MISMATCH")
     assert mismatch.status is FindingStatus.OPEN
@@ -268,7 +268,7 @@ def test_r02_f3_mismatch_evidence_and_last_seen_refresh_at_t650():
     assert mismatch.compared_values["retained_progress_pct"] == "81.250"
 
 
-def test_r02_f3_low_and_retry_evidence_refresh_while_active():
+def test_low_and_retry_evidence_refresh_while_active():
     low = evaluate(low_series("1", until_ms=120_000), POLICY, 100_000)
     low_finding = low.finding("NETWORK_THROUGHPUT_LOW")
     assert low_finding.status is FindingStatus.OPEN
@@ -283,7 +283,7 @@ def test_r02_f3_low_and_retry_evidence_refresh_while_active():
     assert retry_finding.last_seen_sim_ms == 35_000
 
 
-# --------------------------------------------------------------------------- F4
+# --------------------------------------------- Closed failure codes and strict types
 
 
 def _valid_failed_snapshot() -> ObservedSnapshot:
@@ -299,7 +299,7 @@ def _valid_failed_snapshot() -> ObservedSnapshot:
     )
 
 
-def test_r02_f4_failure_code_is_a_closed_reportable_set():
+def test_failure_code_is_a_closed_reportable_set():
     valid = _valid_failed_snapshot().model_dump()
     with pytest.raises(ValidationError):
         ObservedSnapshot.model_validate(valid | {"failure_code": "scenario=04_A seed=42"})
@@ -310,7 +310,7 @@ def test_r02_f4_failure_code_is_a_closed_reportable_set():
     assert result.findings == ()
 
 
-def test_r02_f4_other_free_text_fields_reject_hidden_clues_and_coercion():
+def test_other_free_text_fields_reject_hidden_clues_and_coercion():
     valid = snap(1, 0, retained=0, displayed=0, throughput=10).model_dump()
     for field in ("vehicle_id", "vehicle_profile", "reported_version", "target_version"):
         with pytest.raises(ValidationError):
@@ -326,10 +326,10 @@ def test_r02_f4_other_free_text_fields_reject_hidden_clues_and_coercion():
             ObservedSnapshot.model_validate(valid | {field: value})
 
 
-# --------------------------------------------------------------------------- F5
+# ------------------------------------ Simulation gates, outages, watchdog and grading
 
 
-def test_r02_f5_verification_failure_stops_before_install():
+def test_verification_failure_stops_before_install():
     result = HeadlessRunner(
         core_config("healthy").model_copy(update={"faults": Faults(verification_failure=True)})
     ).run()
@@ -343,7 +343,7 @@ def test_r02_f5_verification_failure_stops_before_install():
     assert result.diagnostics.findings == ()
 
 
-def test_r02_f5_post_install_check_failure_does_not_complete_or_commit_version():
+def test_post_install_check_failure_does_not_complete_or_commit_version():
     result = HeadlessRunner(
         core_config("healthy").model_copy(
             update={"faults": Faults(post_install_check_failure=True)}
@@ -357,7 +357,7 @@ def test_r02_f5_post_install_check_failure_does_not_complete_or_commit_version()
     assert not any(t.to_stage is OtaStage.COMPLETED for t in result.transitions)
 
 
-def test_r02_f5_engine_guard_rejects_verifying_at_seven_percent():
+def test_engine_guard_rejects_verifying_at_seven_percent():
     engine = SimulationEngine(SimulationConfig())
     engine.initial_candidate()
     for _ in range(1000):
@@ -373,7 +373,7 @@ def test_r02_f5_engine_guard_rejects_verifying_at_seven_percent():
     assert len(engine.transitions) == before
 
 
-def test_r02_f5_outage_at_zero_pauses_before_bytes_for_20_seconds():
+def test_outage_at_zero_pauses_before_bytes_for_20_seconds():
     config = SimulationConfig(
         faults=Faults(network_outages=(NetworkOutage(at_download_ms=0, duration_ms=20_000),))
     )
@@ -398,7 +398,7 @@ def test_r02_f5_outage_at_zero_pauses_before_bytes_for_20_seconds():
     assert sum(record.transferred_bytes_delta for record in paused_ticks) == 0
 
 
-def test_r02_f5_outage_at_100000_pauses_at_100_and_connects_at_120():
+def test_outage_at_100000_pauses_at_100_and_connects_at_120():
     config = SimulationConfig(
         faults=Faults(network_outages=(NetworkOutage(at_download_ms=100_000, duration_ms=20_000),))
     )
@@ -416,7 +416,7 @@ def test_r02_f5_outage_at_100000_pauses_at_100_and_connects_at_120():
     assert (pause.sim_ms, resume.sim_ms) == (140_000, 160_000)
 
 
-def test_r02_f5_tick_work_fields_reflect_real_outage_work():
+def test_tick_work_fields_reflect_real_outage_work():
     config = SimulationConfig(
         faults=Faults(network_outages=(NetworkOutage(at_download_ms=0, duration_ms=20_000),))
     )
@@ -431,7 +431,7 @@ def test_r02_f5_tick_work_fields_reflect_real_outage_work():
     ]
 
 
-def test_r02_f5_watchdog_is_private_and_observed_outcome_unconfirmed():
+def test_watchdog_is_private_and_observed_outcome_unconfirmed():
     config = core_config("healthy").model_copy(
         update={"bandwidth_mbps": Decimal(0), "watchdog_ms": 60_000}
     )
@@ -446,7 +446,7 @@ def test_r02_f5_watchdog_is_private_and_observed_outcome_unconfirmed():
     assert all(obs.failure_code != "SIM_TIMEOUT" for obs in result.observations)
 
 
-def test_r02_f5_insufficient_summary_exposes_insufficient_evidence_grade():
+def test_insufficient_summary_exposes_insufficient_evidence_grade():
     result = evaluate([snap(1, 0, retained=0, displayed=0)], POLICY, 0)
     assert result.summary.value == "INSUFFICIENT_EVIDENCE"
     assert getattr(result, "summary_evidence_grade", None) is EvidenceGrade.INSUFFICIENT
@@ -463,10 +463,10 @@ def test_r02_f5_insufficient_summary_exposes_insufficient_evidence_grade():
     assert normal.summary_evidence_grade is EvidenceGrade.STRONG
 
 
-# --------------------------------------------------------------------------- F6
+# ------------------------------------------------ Delivery latency and rule timing
 
 
-def test_r02_f6_six_second_delivery_latency_preserves_stall_within_latency():
+def test_six_second_delivery_latency_preserves_stall_within_latency():
     baseline = HeadlessRunner(core_config("actual_stall")).run()
     delayed = _shift_delivery(baseline.observations, 6000)
     too_early = evaluate(delayed, POLICY, 560_000)
@@ -479,7 +479,7 @@ def test_r02_f6_six_second_delivery_latency_preserves_stall_within_latency():
     assert result.summary.value == "ABNORMAL_OBSERVATION"
 
 
-def test_r02_f6_two_second_delivery_latency_keeps_low_and_mismatch():
+def test_two_second_delivery_latency_keeps_low_and_mismatch():
     low = _shift_delivery(low_series("1", until_ms=120_000), 2000)
     low_result = evaluate(low, POLICY, 92_000)
     low_finding = low_result.finding("NETWORK_THROUGHPUT_LOW")
@@ -492,7 +492,7 @@ def test_r02_f6_two_second_delivery_latency_keeps_low_and_mismatch():
     assert mismatch_finding.detected_sim_ms == 37_000
 
 
-def test_r02_f6_extra_non_heartbeat_report_does_not_delay_low():
+def test_extra_non_heartbeat_report_does_not_delay_low():
     observations = low_series("1", until_ms=150_000)
     extra = snap(
         16,
@@ -522,7 +522,7 @@ def test_r02_f6_extra_non_heartbeat_report_does_not_delay_low():
     assert finding.detected_sim_ms == 90_000
 
 
-def test_r02_f6_retries_do_not_clear_without_actual_retained_increase():
+def test_retries_do_not_clear_without_actual_retained_increase():
     retry_times = [5_000, 10_000, 15_000, 20_000, 25_000, 30_000]
     history = _retry_history(
         until_ms=700_000,
@@ -535,7 +535,7 @@ def test_r02_f6_retries_do_not_clear_without_actual_retained_increase():
     assert finding.resolved_sim_ms is None
 
 
-def test_r02_f6_retry_clear_at_600s_requires_actual_progress_before_and_after():
+def test_retry_clear_at_600s_requires_actual_progress_before_and_after():
     retry_times = [5_000, 10_000, 15_000, 20_000, 25_000, 30_000]
     history = _retry_history(
         until_ms=650_000,
@@ -551,10 +551,10 @@ def test_r02_f6_retry_clear_at_600s_requires_actual_progress_before_and_after():
     assert after.finding("EXCESSIVE_RETRIES").resolved_sim_ms == 630_000
 
 
-# --------------------------------------------------------------------------- F7
+# ------------------------------------------------------ Boundary mutation guards
 
 
-def test_r02_f7_sim_02_network_outage_resumes_and_retry_wait_is_honored():
+def test_sim_02_network_outage_resumes_and_retry_wait_is_honored():
     network_config = SimulationConfig(
         faults=Faults(network_outages=(NetworkOutage(at_download_ms=100_000, duration_ms=20_000),))
     )
@@ -602,7 +602,7 @@ def test_r02_f7_sim_02_network_outage_resumes_and_retry_wait_is_honored():
     assert engine.state.stage is OtaStage.CONNECTING
 
 
-def test_r02_f7_sim_10_fractional_carry_survives_whole_byte_advance():
+def test_sim_10_fractional_carry_survives_whole_byte_advance():
     config = SimulationConfig(
         package_size_bytes=3,
         bandwidth_mbps=Decimal("0.000006"),
@@ -636,7 +636,7 @@ def test_r02_f7_sim_10_fractional_carry_survives_whole_byte_advance():
     assert engine.state.stage is OtaStage.VERIFYING
 
 
-def test_r02_f7_sim_11_outage_preserves_retained_and_transferred_counters():
+def test_sim_11_outage_preserves_retained_and_transferred_counters():
     config = SimulationConfig(
         faults=Faults(network_outages=(NetworkOutage(at_download_ms=6000, duration_ms=5000),))
     )
@@ -656,7 +656,7 @@ def test_r02_f7_sim_11_outage_preserves_retained_and_transferred_counters():
     assert engine.state.redundant_bytes == 0
 
 
-def test_r02_f7_sim_12_checkpoint_loss_counters_at_each_phase():
+def test_sim_12_checkpoint_loss_counters_at_each_phase():
     config = SimulationConfig(
         package_size_bytes=1000,
         bandwidth_mbps=Decimal("0.0048"),
@@ -697,7 +697,7 @@ def test_r02_f7_sim_12_checkpoint_loss_counters_at_each_phase():
     assert engine.state.redundant_bytes == 100
 
 
-def test_r02_f7_dia_03_recovery_spacing_is_exact_and_resets():
+def test_dia_03_recovery_spacing_is_exact_and_resets():
     reset_history = [
         snap(1, 0, retained=0, displayed=0),
         snap(2, 30_000, retained=100, displayed="0.00001"),
@@ -729,7 +729,7 @@ def test_r02_f7_dia_03_recovery_spacing_is_exact_and_resets():
     )
 
 
-def test_r02_f7_dia_02_heartbeat_gap_resets_stall_low_and_mismatch_windows():
+def test_dia_02_heartbeat_gap_resets_stall_low_and_mismatch_windows():
     stall = [
         snap(index + 1, t, retained=0, displayed=0, throughput=0)
         for index, t in enumerate([*range(0, 55_000, 5000), *range(60_000, 185_000, 5000)])
@@ -765,7 +765,7 @@ def test_r02_f7_dia_02_heartbeat_gap_resets_stall_low_and_mismatch_windows():
     assert mismatch_result.finding("PROGRESS_REPORTING_MISMATCH").detected_sim_ms == 60_000
 
 
-def test_r02_f7_dia_05_low_rejects_window_with_nonpositive_delta():
+def test_dia_05_low_rejects_window_with_nonpositive_delta():
     observations = []
     retained = 0
     for index, sim_ms in enumerate(range(0, 140_001, 5000)):
@@ -789,7 +789,7 @@ def test_r02_f7_dia_05_low_rejects_window_with_nonpositive_delta():
     assert result.finding("NETWORK_THROUGHPUT_LOW").detected_sim_ms == 115_000
 
 
-def test_r02_f7_dia_06_mismatch_requires_byte_progress_and_absolute_clear_gap():
+def test_dia_06_mismatch_requires_byte_progress_and_absolute_clear_gap():
     stalled_display = [
         snap(index + 1, t, retained=500_000_000, displayed="35", throughput="10")
         for index, t in enumerate(range(0, 60_001, 5000))
@@ -887,7 +887,7 @@ def test_r02_f7_dia_06_mismatch_requires_byte_progress_and_absolute_clear_gap():
         ),
     ],
 )
-def test_r02_f7_open_low_or_stall_suspends_on_disconnect_or_stage_change(
+def test_open_low_or_stall_suspends_on_disconnect_or_stage_change(
     code, make_observation, evaluation_ms, reason
 ):
     if code == "DOWNLOAD_STALLED":
@@ -908,7 +908,7 @@ def test_r02_f7_open_low_or_stall_suspends_on_disconnect_or_stage_change(
     assert finding.status_reason == reason
 
 
-def test_r02_f7_suspended_low_and_mismatch_do_not_resume_immediately():
+def test_suspended_low_and_mismatch_do_not_resume_immediately():
     low = [
         observation
         for observation in low_series("1", until_ms=250_000)
@@ -935,7 +935,7 @@ def test_r02_f7_suspended_low_and_mismatch_do_not_resume_immediately():
     assert mismatch_at_115.finding("PROGRESS_REPORTING_MISMATCH").status is FindingStatus.OPEN
 
 
-def test_r02_f7_suspended_findings_make_summary_insufficient():
+def test_suspended_findings_make_summary_insufficient():
     low = [
         observation
         for observation in low_series("1", until_ms=200_000)
@@ -947,7 +947,7 @@ def test_r02_f7_suspended_findings_make_summary_insufficient():
     assert result.finding("NETWORK_THROUGHPUT_LOW").evidence_history
 
 
-def test_r02_f7_dia_13_retry_window_uses_trailing_600s():
+def test_dia_13_retry_window_uses_trailing_600s():
     retry_times = [10_000, 110_000, 210_000, 310_000, 410_000, 620_000]
     history = _retry_history(until_ms=620_000, retry_times=retry_times)
     result = evaluate(history, POLICY, 620_000)
@@ -956,7 +956,7 @@ def test_r02_f7_dia_13_retry_window_uses_trailing_600s():
     assert at_410.finding("EXCESSIVE_RETRIES") is None
 
 
-def test_r02_f7_iso03_real_runs_different_faults_outcomes_with_transfer_finding():
+def test_iso03_real_runs_different_faults_outcomes_with_transfer_finding():
     base = core_config("healthy").model_copy(
         update={
             "package_size_bytes": 100_000_000,
@@ -990,10 +990,10 @@ def test_r02_f7_iso03_real_runs_different_faults_outcomes_with_transfer_finding(
     assert stalled.diagnostics.finding("DOWNLOAD_STALLED").detected_sim_ms == 560_000
 
 
-# --------------------------------------------------------------------------- F8
+# ------------------------------------------------- Repository wording and checked claims
 
 
-def test_r02_f8_public_files_have_no_internal_process_vocabulary():
+def test_public_files_have_no_internal_process_vocabulary():
     files = [
         "README.md",
         "docs/test-matrix.md",
@@ -1008,7 +1008,7 @@ def test_r02_f8_public_files_have_no_internal_process_vocabulary():
         assert match is None, (relative, match.group(0) if match else "")
 
 
-def test_r02_f8_document_claims_match_what_is_actually_checked():
+def test_document_claims_match_what_is_actually_checked():
     architecture = (ROOT / "docs" / "architecture.md").read_text(encoding="utf-8")
     assert "does not\nclaim to enforce import direction for the other packages" in architecture
     assert "enforces the dependency direction with an AST import test" not in architecture
@@ -1023,7 +1023,7 @@ def test_r02_f8_document_claims_match_what_is_actually_checked():
         assert ".handoff" not in text
 
 
-def test_r02_f8_matrix_has_no_status_column_and_lists_requirement_tests():
+def test_matrix_has_no_status_column_and_lists_requirement_tests():
     matrix = (ROOT / "docs" / "test-matrix.md").read_text(encoding="utf-8")
     assert "Worker status" not in matrix
     assert "| ID | Worker status |" not in matrix
