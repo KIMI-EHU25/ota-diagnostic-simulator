@@ -173,7 +173,9 @@ class SimulationEngine:
                 self._transition(OtaStage.DOWNLOADING, TransitionReason.NORMAL.value, now=now)
                 if state.download_started_sim_ms is None:
                     state.download_started_sim_ms = now
-                    self._start_due_outage(download_elapsed_after=0)
+                # An outage can be scheduled on any re-entry to DOWNLOADING, not
+                # only the first. Apply it before this interval's first byte.
+                self._start_due_outage(download_elapsed_after=now - state.download_started_sim_ms)
         elif state.stage is OtaStage.IDLE:
             if state.stage_elapsed_ms >= config.idle_ms:
                 self._transition(OtaStage.UPDATE_AVAILABLE, TransitionReason.NORMAL.value, now=now)
@@ -322,6 +324,16 @@ class SimulationEngine:
     def _start_due_outage(self, *, download_elapsed_after: int) -> bool:
         state = self.state
         outage = self._next_outage()
+        # A scheduled outage whose whole window elapsed while another retry or
+        # pause owned the transfer is missed, not replayed late.
+        while (
+            outage is not None
+            and state.stage is OtaStage.DOWNLOADING
+            and state.download_started_sim_ms is not None
+            and download_elapsed_after >= outage.at_download_ms + outage.duration_ms
+        ):
+            state.network_outage_index += 1
+            outage = self._next_outage()
         if (
             state.stage is not OtaStage.DOWNLOADING
             or state.download_started_sim_ms is None

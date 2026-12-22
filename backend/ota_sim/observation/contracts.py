@@ -40,6 +40,13 @@ class OtaStage(StrEnum):
 
 TERMINAL_STAGES = frozenset({OtaStage.COMPLETED, OtaStage.FAILED, OtaStage.CANCELLED})
 
+MAX_BYTES = 1_000_000_000_000_000
+MAX_THROUGHPUT_MBPS = Decimal("100000")
+MAX_RETRIES = 1_000_000
+MAX_LATENCY_MS = 86_400_000
+MAX_SEQUENCE = 2_147_483_647
+MAX_TIME_MS = 2_147_483_647
+
 Identifier = Annotated[
     str,
     StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"),
@@ -70,14 +77,14 @@ class ObservationPayload(BaseModel):
     vehicle_id: Identifier
     vehicle_profile: Identifier
     reported_stage: OtaStage
-    retained_bytes: StrictInt = Field(ge=0)
-    package_size_bytes: StrictInt = Field(gt=0)
+    retained_bytes: StrictInt = Field(ge=0, le=MAX_BYTES)
+    package_size_bytes: StrictInt = Field(gt=0, le=MAX_BYTES)
     displayed_progress_pct: Decimal = Field(ge=0, le=100)
-    throughput_mbps: Decimal = Field(ge=0)
+    throughput_mbps: Decimal = Field(ge=0, le=MAX_THROUGHPUT_MBPS)
     connected: StrictBool
-    retries: StrictInt = Field(ge=0)
-    storage_available_bytes: StrictInt = Field(ge=0)
-    latency_ms: StrictInt | None = Field(default=None, ge=0)
+    retries: StrictInt = Field(ge=0, le=MAX_RETRIES)
+    storage_available_bytes: StrictInt = Field(ge=0, le=MAX_BYTES)
+    latency_ms: StrictInt | None = Field(default=None, ge=0, le=MAX_LATENCY_MS)
     reported_version: Identifier
     target_version: Identifier
     failure_code: ReportableFailureCode | None = None
@@ -98,9 +105,9 @@ class ObservedSnapshot(ObservationPayload):
 
     model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
-    source_sequence: StrictInt = Field(ge=1)
-    source_sim_ms: StrictInt = Field(ge=0)
-    delivered_sim_ms: StrictInt = Field(ge=0)
+    source_sequence: StrictInt = Field(ge=1, le=MAX_SEQUENCE)
+    source_sim_ms: StrictInt = Field(ge=0, le=MAX_TIME_MS)
+    delivered_sim_ms: StrictInt = Field(ge=0, le=MAX_TIME_MS)
     heartbeat: StrictBool
     terminal_report: StrictBool
 

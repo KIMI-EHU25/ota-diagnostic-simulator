@@ -8,6 +8,15 @@ from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from ota_sim.observation.contracts import (
+    MAX_BYTES,
+    MAX_LATENCY_MS,
+    MAX_SEQUENCE,
+    MAX_THROUGHPUT_MBPS,
+    MAX_TIME_MS,
+    Identifier,
+)
+
 TICK_MS = 1000
 DEFAULT_HEARTBEAT_MS = 5000
 DEFAULT_WATCHDOG_MS = 14_400_000
@@ -21,7 +30,7 @@ def _require_tick_multiple(value: int, name: str) -> None:
 class TransferFreeze(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    at_download_ms: int = Field(ge=0)
+    at_download_ms: int = Field(ge=0, le=MAX_TIME_MS)
     timeout_ms: int = Field(default=300_000, ge=130_000, le=1_800_000)
 
     @model_validator(mode="after")
@@ -34,8 +43,8 @@ class TransferFreeze(BaseModel):
 class DisplayFreeze(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    at_download_ms: int = Field(ge=0)
-    until_download_ms: int = Field(gt=0)
+    at_download_ms: int = Field(ge=0, le=MAX_TIME_MS)
+    until_download_ms: int = Field(gt=0, le=MAX_TIME_MS)
     frozen_pct: Decimal = Field(ge=0, le=100, allow_inf_nan=False)
 
     @model_validator(mode="after")
@@ -50,8 +59,8 @@ class DisplayFreeze(BaseModel):
 class TelemetrySuppression(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    after_download_ms: int = Field(ge=0)
-    resume_at_download_ms: int | None = Field(default=None, gt=0)
+    after_download_ms: int = Field(ge=0, le=MAX_TIME_MS)
+    resume_at_download_ms: int | None = Field(default=None, gt=0, le=MAX_TIME_MS)
 
     @model_validator(mode="after")
     def validate_window(self) -> Self:
@@ -69,8 +78,8 @@ class TelemetrySuppression(BaseModel):
 class NetworkOutage(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    at_download_ms: int = Field(ge=0)
-    duration_ms: int = Field(gt=0)
+    at_download_ms: int = Field(ge=0, le=MAX_TIME_MS)
+    duration_ms: int = Field(gt=0, le=MAX_TIME_MS)
 
     @model_validator(mode="after")
     def validate_ticks(self) -> Self:
@@ -82,9 +91,9 @@ class NetworkOutage(BaseModel):
 class CheckpointLoss(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    at_retained_bytes: int = Field(gt=0)
-    rollback_bytes: int = Field(ge=0)
-    wait_ms: int = Field(ge=0)
+    at_retained_bytes: int = Field(gt=0, le=MAX_BYTES)
+    rollback_bytes: int = Field(ge=0, le=MAX_BYTES)
+    wait_ms: int = Field(ge=0, le=MAX_TIME_MS)
 
     @model_validator(mode="after")
     def validate_loss(self) -> Self:
@@ -129,28 +138,30 @@ class SimulationConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    seed: int = Field(default=42, ge=0)
+    seed: int = Field(default=42, ge=0, le=MAX_SEQUENCE)
     jitter_ms: Literal[0] = 0
-    vehicle_id: str = Field(default="SYN-VEH-001", min_length=1, max_length=64)
-    vehicle_profile: str = Field(default="synthetic-sedan-lr-v1", min_length=1, max_length=64)
-    initial_version: str = Field(default="SYN-1.4.0", min_length=1, max_length=64)
-    target_version: str = Field(default="SYN-1.5.0", min_length=1, max_length=64)
-    package_size_bytes: int = Field(default=1_000_000_000, gt=0)
-    bandwidth_mbps: Decimal = Field(default=Decimal("10"), ge=0, allow_inf_nan=False)
-    heartbeat_ms: int = Field(default=DEFAULT_HEARTBEAT_MS, ge=TICK_MS)
-    storage_available_bytes: int = Field(default=64_000_000_000, ge=0)
-    latency_ms: int = Field(default=35, ge=0)
+    vehicle_id: Identifier = "SYN-VEH-001"
+    vehicle_profile: Identifier = "synthetic-sedan-lr-v1"
+    initial_version: Identifier = "SYN-1.4.0"
+    target_version: Identifier = "SYN-1.5.0"
+    package_size_bytes: int = Field(default=1_000_000_000, gt=0, le=MAX_BYTES)
+    bandwidth_mbps: Decimal = Field(
+        default=Decimal("10"), ge=0, le=MAX_THROUGHPUT_MBPS, allow_inf_nan=False
+    )
+    heartbeat_ms: int = Field(default=DEFAULT_HEARTBEAT_MS, ge=TICK_MS, le=MAX_TIME_MS)
+    storage_available_bytes: int = Field(default=64_000_000_000, ge=0, le=MAX_BYTES)
+    latency_ms: int = Field(default=35, ge=0, le=MAX_LATENCY_MS)
 
-    idle_ms: int = Field(default=1_000, ge=TICK_MS)
-    update_available_ms: int = Field(default=4_000, ge=TICK_MS)
-    precheck_ms: int = Field(default=20_000, ge=TICK_MS)
-    connecting_ms: int = Field(default=15_000, ge=TICK_MS)
-    reconnect_ms: int = Field(default=1_000, ge=TICK_MS)
-    verification_ms: int = Field(default=60_000, ge=TICK_MS)
-    ready_hold_ms: int = Field(default=5_000, ge=TICK_MS)
-    installation_ms: int = Field(default=180_000, ge=TICK_MS)
-    post_install_check_ms: int = Field(default=10_000, ge=TICK_MS)
-    watchdog_ms: int = Field(default=DEFAULT_WATCHDOG_MS, ge=TICK_MS)
+    idle_ms: int = Field(default=1_000, ge=TICK_MS, le=MAX_TIME_MS)
+    update_available_ms: int = Field(default=4_000, ge=TICK_MS, le=MAX_TIME_MS)
+    precheck_ms: int = Field(default=20_000, ge=TICK_MS, le=MAX_TIME_MS)
+    connecting_ms: int = Field(default=15_000, ge=TICK_MS, le=MAX_TIME_MS)
+    reconnect_ms: int = Field(default=1_000, ge=TICK_MS, le=MAX_TIME_MS)
+    verification_ms: int = Field(default=60_000, ge=TICK_MS, le=MAX_TIME_MS)
+    ready_hold_ms: int = Field(default=5_000, ge=TICK_MS, le=MAX_TIME_MS)
+    installation_ms: int = Field(default=180_000, ge=TICK_MS, le=MAX_TIME_MS)
+    post_install_check_ms: int = Field(default=10_000, ge=TICK_MS, le=MAX_TIME_MS)
+    watchdog_ms: int = Field(default=DEFAULT_WATCHDOG_MS, ge=TICK_MS, le=MAX_TIME_MS)
     faults: Faults = Field(default_factory=Faults)
 
     @model_validator(mode="after")
