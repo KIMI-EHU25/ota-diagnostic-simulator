@@ -1,0 +1,42 @@
+[build-system]
+requires = ["hatchling==1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ota-diagnostic-simulator"
+version = "0.1.0"
+description = "Deterministic core for a synthetic OTA update diagnostic simulator."
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+authors = [{ name = "Honghao (Kimi) Hu" }]
+dependencies = ["pydantic==2.14.4"]
+
+[dependency-groups]
+dev = [
+  "pytest==9.2.0",
+  "pytest-cov==7.1.0",
+  "ruff==0.17.8",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["backend/ota_sim"]
+
+[tool.pytest.ini_options]
+testpaths = ["backend/tests"]
+pythonpath = ["backend"]
+addopts = "-q"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["backend"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+ignore = ["RUF012"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["ota_sim"]
+
+[tool.coverage.run]
+source = ["backend/ota_sim"]

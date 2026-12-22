@@ -1,0 +1,30 @@
+# Local acceptance/coordination material (kept outside candidate commits)
+/.handoff/
+/AGENTS.md
+/OTA_Acceptance_v1.txt
+/OTA_Review_Ledger_v1.json
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+.venv/
+*.egg-info/
+dist/
+build/
+
+# Node
+node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Local environment and editor data
+.env
+.DS_Store
+.idea/
+.vscode/
+
