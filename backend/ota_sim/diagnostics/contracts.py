@@ -139,6 +139,7 @@ class DiagnosticResult(BaseModel):
     policy_hash: str
     summary: SummaryCode
     summary_detail: str
+    summary_evidence_grade: EvidenceGrade
     fresh_valid_samples: int = Field(ge=0)
     findings: tuple[Finding, ...]
     events: tuple[DiagnosticEvent, ...]
@@ -146,3 +147,9 @@ class DiagnosticResult(BaseModel):
     def finding(self, code: str) -> Finding | None:
         current = [finding for finding in self.findings if finding.code == code]
         return current[-1] if current else None
+
+    @property
+    def evidence_grade(self) -> EvidenceGrade:
+        """Alias for the session summary's evidence grade."""
+
+        return self.summary_evidence_grade

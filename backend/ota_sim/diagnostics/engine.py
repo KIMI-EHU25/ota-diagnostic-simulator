@@ -11,6 +11,7 @@ from ota_sim.diagnostics.contracts import (
     DiagnosticEvent,
     DiagnosticEventType,
     DiagnosticResult,
+    EvidenceGrade,
     Finding,
     FindingEvidence,
     FindingStatus,
@@ -53,6 +54,8 @@ class DiagnosticEngine:
         self.policy = policy
         self._last_evaluated_sim_ms: int | None = None
         self._latest: ObservedSnapshot | None = None
+        self._latest_heartbeat: ObservedSnapshot | None = None
+        self._last_heartbeat_delivered_sim_ms: int | None = None
         self._accepted: list[ObservedSnapshot] = []
         self._seen_delivery_sequences: set[int] = set()
         self._max_accepted_sequence = 0
@@ -69,6 +72,7 @@ class DiagnosticEngine:
         self._low_recovery_start: int | None = None
         self._mismatch_clear_start: int | None = None
         self._retry_events: list[int] = []
+        self._last_retry_retained_bytes: int | None = None
         self._events: list[DiagnosticEvent] = []
         self._accepted_observation_count = 0
         self._ignored_delivery_count = 0
@@ -133,29 +137,37 @@ class DiagnosticEngine:
             self._accept(obs, now_sim_ms)
 
     def _accept(self, obs: ObservedSnapshot, now_sim_ms: int) -> None:
-        previous_latest = self._latest
+        previous_heartbeat = self._latest_heartbeat
         self._latest = obs
         self._accepted.append(obs)
         self._accepted_observation_count += 1
         self._max_accepted_sequence = obs.source_sequence
         self._max_accepted_source_sim_ms = obs.source_sim_ms
 
-        if previous_latest is not None and obs.retries > previous_latest.retries:
-            self._retry_events.extend([obs.source_sim_ms] * (obs.retries - previous_latest.retries))
+        if obs.heartbeat:
+            previous_retries = previous_heartbeat.retries if previous_heartbeat is not None else 0
+            if obs.retries > previous_retries:
+                self._retry_events.extend([obs.delivered_sim_ms] * (obs.retries - previous_retries))
+                self._last_retry_retained_bytes = obs.retained_bytes
+            self._latest_heartbeat = obs
+            self._last_heartbeat_delivered_sim_ms = obs.delivered_sim_ms
 
         stale = self._active("TELEMETRY_STALE")
         if stale is not None:
+            if obs.terminal_report:
+                return
             age = now_sim_ms - obs.source_sim_ms
-            if obs.terminal_report or age < self.policy.telemetry_stale_after_ms:
+            if obs.heartbeat and age < self.policy.telemetry_stale_after_ms:
                 self._note_recovery_report(obs, now_sim_ms)
-            else:
+            elif obs.heartbeat:
                 self._reset_recovery_count()
             return
 
-        if self._fresh_epoch_start_sim_ms is None:
+        if obs.heartbeat and self._fresh_epoch_start_sim_ms is None:
             self._fresh_epoch_start_sim_ms = obs.source_sim_ms
 
     def _note_recovery_report(self, obs: ObservedSnapshot, now_sim_ms: int) -> None:
+        assert obs.heartbeat
         needed = self.policy.telemetry_recovery_samples
         spacing = self.policy.expected_heartbeat_ms
         if self._stale_recovery_count == 0:
@@ -214,20 +226,24 @@ class DiagnosticEngine:
             return
 
         stale_active = self._active("TELEMETRY_STALE") is not None
-        age = now if latest is None else now - latest.source_sim_ms
+        latest_heartbeat = self._latest_heartbeat
+        age = now if latest_heartbeat is None else now - latest_heartbeat.source_sim_ms
         stale_by_age = age >= self.policy.telemetry_stale_after_ms
 
         if stale_active or stale_by_age:
             self._handle_unavailable(now, age)
             return
 
-        if latest is None:
+        if latest_heartbeat is None:
             return
-        if age > self.policy.expected_heartbeat_ms:
+        if (
+            self._last_heartbeat_delivered_sim_ms is not None
+            and now - self._last_heartbeat_delivered_sim_ms >= self.policy.expected_heartbeat_ms
+        ):
             self._clear_pending_windows()
             return
         if self._fresh_epoch_start_sim_ms is None:
-            self._fresh_epoch_start_sim_ms = latest.source_sim_ms
+            self._fresh_epoch_start_sim_ms = latest_heartbeat.source_sim_ms
 
         self._eval_stall(now)
         self._eval_low(now)
@@ -235,7 +251,7 @@ class DiagnosticEngine:
         self._eval_retries(now)
 
     def _handle_unavailable(self, now: int, age: int) -> None:
-        latest = self._latest
+        latest = self._latest_heartbeat
         stale = self._active("TELEMETRY_STALE")
         if stale is None:
             onset = (0 if latest is None else latest.source_sim_ms) + (
@@ -299,7 +315,9 @@ class DiagnosticEngine:
                 reason="CONFIRMED_FAILURE",
                 compared_values={
                     "terminal_stage": latest.reported_stage.value,
-                    "failure_code": latest.failure_code,
+                    "failure_code": (
+                        latest.failure_code.value if latest.failure_code is not None else None
+                    ),
                 },
                 sample_refs=(latest.source_sequence,),
             )
@@ -309,20 +327,50 @@ class DiagnosticEngine:
     def _handle_terminal_success(self, now: int) -> None:
         latest = self._latest
         assert latest is not None
-        for code in _RULE_ORDER:
-            finding = self._active(code)
-            if finding is None:
-                continue
+        terminal_values: dict[str, JsonScalar] = {
+            "terminal_stage": latest.reported_stage.value,
+            "retained_bytes": latest.retained_bytes,
+            "displayed_progress_pct": str(latest.displayed_progress_pct),
+        }
+        sample_refs = (latest.source_sequence,)
+        stale = self._active("TELEMETRY_STALE")
+        if stale is not None:
             self._recover(
-                finding,
+                stale,
                 now,
-                reason="SYNCHRONIZED_SUCCESSFUL_TERMINAL_REPORT",
-                compared_values={
-                    "terminal_stage": latest.reported_stage.value,
-                    "retained_bytes": latest.retained_bytes,
-                    "displayed_progress_pct": str(latest.displayed_progress_pct),
-                },
-                sample_refs=(latest.source_sequence,),
+                reason="VALID_TERMINAL_REPORT",
+                compared_values=terminal_values,
+                sample_refs=sample_refs,
+                apply_cooldown=False,
+            )
+
+        full_package = latest.retained_bytes >= latest.package_size_bytes
+        if full_package:
+            for code in ("DOWNLOAD_STALLED", "NETWORK_THROUGHPUT_LOW"):
+                finding = self._active(code)
+                if finding is not None:
+                    self._recover(
+                        finding,
+                        now,
+                        reason="CONFIRMED_TRANSFER_COMPLETION",
+                        compared_values=terminal_values,
+                        sample_refs=sample_refs,
+                        apply_cooldown=False,
+                    )
+
+        mismatch = self._active("PROGRESS_REPORTING_MISMATCH")
+        if (
+            full_package
+            and mismatch is not None
+            and abs(latest.retained_progress_pct - latest.displayed_progress_pct)
+            <= self.policy.progress_mismatch_clear_lte_pp
+        ):
+            self._recover(
+                mismatch,
+                now,
+                reason="SYNCHRONIZED_TERMINAL_REPORT",
+                compared_values=terminal_values,
+                sample_refs=sample_refs,
                 apply_cooldown=False,
             )
         self._clear_pending_windows()
@@ -349,7 +397,7 @@ class DiagnosticEngine:
 
     def _eval_stall(self, now: int) -> None:
         code = "DOWNLOAD_STALLED"
-        latest = self._latest
+        latest = self._latest_heartbeat
         assert latest is not None
         active = self._active(code)
         run = self._download_run(connected_required=True)
@@ -408,13 +456,14 @@ class DiagnosticEngine:
                 return
             if run:
                 unchanged = self._unchanged_since(run)
-                self._touch(
-                    active,
-                    now,
-                    compared_values=self._stall_values(latest, now, unchanged),
-                    sample_refs=self._refs(run),
+                self._store(
+                    self._touch(
+                        active,
+                        now,
+                        compared_values=self._stall_values(latest, now, unchanged),
+                        sample_refs=self._refs(run),
+                    )
                 )
-                self._store(active)
                 return
 
         if (
@@ -488,10 +537,10 @@ class DiagnosticEngine:
         }
 
     def _unchanged_since(self, run: Sequence[ObservedSnapshot]) -> int:
-        unchanged = run[0].source_sim_ms
+        unchanged = run[0].delivered_sim_ms
         for previous, current in itertools.pairwise(run):
             if current.retained_bytes != previous.retained_bytes:
-                unchanged = current.source_sim_ms
+                unchanged = current.delivered_sim_ms
         return unchanged
 
     @staticmethod
@@ -505,7 +554,7 @@ class DiagnosticEngine:
 
     def _eval_low(self, now: int) -> None:
         code = "NETWORK_THROUGHPUT_LOW"
-        latest = self._latest
+        latest = self._latest_heartbeat
         assert latest is not None
         active = self._active(code)
         run = self._download_run(connected_required=True)
@@ -579,13 +628,14 @@ class DiagnosticEngine:
             else:
                 self._low_recovery_start = None
                 if low_condition:
-                    self._touch(
-                        active,
-                        now,
-                        compared_values=self._low_values(mean, refs, latest_source),
-                        sample_refs=self._refs_for_refs(refs),
+                    self._store(
+                        self._touch(
+                            active,
+                            now,
+                            compared_values=self._low_values(mean, refs, latest_source),
+                            sample_refs=self._refs_for_refs(refs),
+                        )
                     )
-                    self._store(active)
             return
 
         if low_condition:
@@ -650,18 +700,18 @@ class DiagnosticEngine:
             return None
         latest = run[-1]
         window_ms = self.policy.throughput_low_window_ms
-        start_source_ms = latest.source_sim_ms - window_ms
-        if start_source_ms < 0:
+        start_delivered_ms = latest.delivered_sim_ms - window_ms
+        if start_delivered_ms < 0:
             return None
         start_index: int | None = None
         for index, obs in enumerate(run):
-            if obs.source_sim_ms == start_source_ms:
+            if obs.delivered_sim_ms == start_delivered_ms:
                 start_index = index
                 break
         if start_index is None:
             return None
         segment = run[start_index:]
-        if segment[-1].source_sim_ms - segment[0].source_sim_ms != window_ms:
+        if segment[-1].delivered_sim_ms - segment[0].delivered_sim_ms != window_ms:
             return None
         deltas = [
             current.retained_bytes - previous.retained_bytes
@@ -694,26 +744,22 @@ class DiagnosticEngine:
 
     def _eval_mismatch(self, now: int) -> None:
         code = "PROGRESS_REPORTING_MISMATCH"
-        latest = self._latest
+        latest = self._latest_heartbeat
         assert latest is not None
         active = self._active(code)
         run = self._download_run(connected_required=False)
 
-        if not run:
-            self._clear_pending(code)
-            self._mismatch_clear_start = None
-            return
-
         gap = latest.retained_progress_pct - latest.displayed_progress_pct
-        progressing = (
-            latest.throughput_mbps > 0
+        progressing = bool(
+            run
+            and latest.throughput_mbps > 0
             and len(run) >= 2
             and latest.retained_bytes > run[-2].retained_bytes
         )
-        qualifies = gap > self.policy.progress_mismatch_gt_pp and progressing
+        qualifies = bool(run) and gap > self.policy.progress_mismatch_gt_pp and progressing
         clearable = abs(gap) <= self.policy.progress_mismatch_clear_lte_pp
         compared = self._mismatch_values(gap, latest, now)
-        refs = self._refs(run)
+        refs = self._refs(run) if run else (latest.source_sequence,)
 
         if active is not None and active.status is FindingStatus.OPEN:
             self._clear_pending(code)
@@ -735,8 +781,7 @@ class DiagnosticEngine:
                 return
             self._mismatch_clear_start = None
             if qualifies:
-                self._touch(active, now, compared_values=compared, sample_refs=refs)
-                self._store(active)
+                self._store(self._touch(active, now, compared_values=compared, sample_refs=refs))
             return
 
         if active is not None and active.status is FindingStatus.SUSPENDED:
@@ -812,7 +857,7 @@ class DiagnosticEngine:
 
     def _eval_retries(self, now: int) -> None:
         code = "EXCESSIVE_RETRIES"
-        latest = self._latest
+        latest = self._latest_heartbeat
         assert latest is not None
         active = self._active(code)
         epoch = self._fresh_epoch_start_sim_ms or 0
@@ -825,12 +870,12 @@ class DiagnosticEngine:
         over = len(events) > self.policy.excessive_retries_gt
 
         if active is not None and active.status is FindingStatus.OPEN:
-            last_retry = max((event for event in self._retry_events if event <= now), default=None)
+            last_retry = max(self._retry_events, default=None)
             quiet = (
                 last_retry is not None
                 and now - last_retry >= self.policy.excessive_retries_clear_quiet_ms
             )
-            if quiet and (latest.throughput_mbps > 0 or latest.retained_bytes > 0):
+            if quiet and self._progress_resumed_after_last_retry():
                 self._recover(
                     active,
                     now,
@@ -839,13 +884,14 @@ class DiagnosticEngine:
                     sample_refs=(latest.source_sequence,),
                 )
             elif over:
-                self._touch(
-                    active,
-                    now,
-                    compared_values=self._retry_values(events),
-                    sample_refs=(latest.source_sequence,),
+                self._store(
+                    self._touch(
+                        active,
+                        now,
+                        compared_values=self._retry_values(events),
+                        sample_refs=(latest.source_sequence,),
+                    )
                 )
-                self._store(active)
             return
 
         if active is not None and active.status is FindingStatus.SUSPENDED:
@@ -859,8 +905,12 @@ class DiagnosticEngine:
                 )
             return
 
-        cooldown_until = self._cooldown_until.get(code, 0)
-        eligible_events = [event_ms for event_ms in events if event_ms > cooldown_until]
+        cooldown_until = self._cooldown_until.get(code)
+        eligible_events = (
+            events
+            if cooldown_until is None
+            else [event_ms for event_ms in events if event_ms > cooldown_until]
+        )
         if len(eligible_events) <= self.policy.excessive_retries_gt:
             self._clear_pending(code)
             return
@@ -874,6 +924,16 @@ class DiagnosticEngine:
         )
         self._store(finding)
         self._clear_pending(code)
+
+    def _progress_resumed_after_last_retry(self) -> bool:
+        if not self._retry_events or self._last_retry_retained_bytes is None:
+            return False
+        last_retry = max(self._retry_events)
+        baseline = self._last_retry_retained_bytes
+        return any(
+            obs.heartbeat and obs.delivered_sim_ms > last_retry and obs.retained_bytes > baseline
+            for obs in self._accepted
+        )
 
     def _retry_values(self, events: Sequence[int]) -> dict[str, JsonScalar]:
         return {
@@ -893,13 +953,16 @@ class DiagnosticEngine:
         for obs in reversed(self._accepted):
             if obs.source_sim_ms < epoch:
                 break
+            if not obs.heartbeat:
+                continue
             if obs.reported_stage is not OtaStage.DOWNLOADING:
                 break
             if connected_required and not obs.connected:
                 break
             if (
                 following is not None
-                and following.source_sim_ms - obs.source_sim_ms > self.policy.expected_heartbeat_ms
+                and following.delivered_sim_ms - obs.delivered_sim_ms
+                > self.policy.expected_heartbeat_ms
             ):
                 break
             run_reversed.append(obs)
@@ -1207,7 +1270,8 @@ class DiagnosticEngine:
     def _result(self, now: int) -> DiagnosticResult:
         stale = self._active("TELEMETRY_STALE")
         latest = self._latest
-        age = now if latest is None else now - latest.source_sim_ms
+        latest_heartbeat = self._latest_heartbeat
+        age = now if latest_heartbeat is None else now - latest_heartbeat.source_sim_ms
         terminal = latest is not None and latest.terminal_report
         stale_by_age = (not terminal) and age >= self.policy.telemetry_stale_after_ms
         unavailable = stale is not None or stale_by_age or latest is None
@@ -1255,12 +1319,28 @@ class DiagnosticEngine:
                 ),
             )
         )
+        if summary is SummaryCode.INSUFFICIENT_EVIDENCE:
+            summary_evidence_grade = EvidenceGrade.INSUFFICIENT
+        elif summary is SummaryCode.ABNORMAL_OBSERVATION:
+            ranking = {
+                EvidenceGrade.INSUFFICIENT: 0,
+                EvidenceGrade.LIMITED: 1,
+                EvidenceGrade.MODERATE: 2,
+                EvidenceGrade.STRONG: 3,
+            }
+            summary_evidence_grade = max(
+                (finding.evidence_grade for finding in open_findings),
+                key=ranking.__getitem__,
+            )
+        else:
+            summary_evidence_grade = EvidenceGrade.STRONG
         return DiagnosticResult(
             evaluation_sim_ms=now,
             policy_version=self.policy.version,
             policy_hash=self.policy.policy_hash,
             summary=summary,
             summary_detail=detail,
+            summary_evidence_grade=summary_evidence_grade,
             fresh_valid_samples=self._fresh_sample_count(),
             findings=findings,
             events=tuple(self._events),
@@ -1270,7 +1350,9 @@ class DiagnosticEngine:
         if self._fresh_epoch_start_sim_ms is None:
             return 0
         return sum(
-            1 for obs in self._accepted if obs.source_sim_ms >= self._fresh_epoch_start_sim_ms
+            1
+            for obs in self._accepted
+            if obs.heartbeat and obs.source_sim_ms >= self._fresh_epoch_start_sim_ms
         )
 
 
