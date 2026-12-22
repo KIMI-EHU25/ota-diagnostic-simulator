@@ -226,6 +226,22 @@ def test_constant_delivery_latency_still_finds_stall_low_and_mismatch(latency_ms
     assert mismatch.detected_sim_ms == 35_000 + latency_ms
 
 
+def test_missing_source_heartbeat_resets_windows_even_with_uneven_delivery():
+    observations = _latency(
+        [
+            observation
+            for observation in low_series("1", until_ms=160_000)
+            if observation.source_sim_ms != 50_000
+        ],
+        [0, 1000],
+    )
+    assert evaluate(observations, POLICY, 90_000).finding("NETWORK_THROUGHPUT_LOW") is None
+    result = evaluate(observations, POLICY, 145_000)
+    finding = result.finding("NETWORK_THROUGHPUT_LOW")
+    assert finding is not None
+    assert finding.detected_sim_ms == 145_000
+
+
 def test_four_second_profile_low_opens_with_complete_at_least_30s_window():
     policy = POLICY.model_copy(update={"expected_heartbeat_ms": 4000, "profile": "heartbeat-4000"})
     observations = []
