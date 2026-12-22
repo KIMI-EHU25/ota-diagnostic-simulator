@@ -1,0 +1,142 @@
+# Virtual clock, tick order and measurement model
+
+## Time model
+
+- `sim_ms` is an integer number of milliseconds from session start. It is incremented only
+  by the simulation. It never uses wall time.
+- One tick is always 1000 ms of simulation. `SimulationEngine.step()` advances exactly one
+  tick and rejects a step after a terminal state.
+- The default heartbeat is every 5000 ms of simulation, aligned to the session start. The
+  first `DOWNLOADING` entry is at 40000 ms by default, so its local `t=0` is also a heartbeat
+  boundary. In the tables and tests `t` means `(sim_ms - first_downloading_sim_ms) / 1000`.
+- UTC audit time is stored separately. `AuditJournal.record()` stores a timezone-aware UTC
+  timestamp and a monotonically increasing per-session `session_sequence` for observation,
+  transition and diagnostic events. It is an audit record, never an input to work, freshness,
+  threshold, deduplication or completion calculations. `HeadlessRunner` accepts an optional
+  audit clock so tests can prove that changing it cannot change a result.
+- Wall time does not appear in any diagnostic result, calculation, sample timestamp or state
+  transition.
+
+## Default healthy timeline
+
+The default pre-download stage durations are 1 s `IDLE`, 4 s `UPDATE_AVAILABLE`, 20 s
+`PRECHECK`, and 15 s `CONNECTING`, for a first `DOWNLOADING` entry at `sim_ms=40000`.
+
+| `sim_ms` | Event |
+|---:|---|
+| 0 | Initial IDLE snapshot delivered (sequence 1, heartbeat boundary) |
+| 1,000 | IDLE → UPDATE_AVAILABLE |
+| 5,000 | UPDATE_AVAILABLE → PRECHECK |
+| 25,000 | PRECHECK → CONNECTING (20 s precheck passed) |
+| 40,000 | CONNECTING → DOWNLOADING (t=0) |
+| 440,000 | t=400: 500,000,000 bytes retained, 50% displayed |
+| 840,000 | t=800: download completes; VERIFYING entered |
+| 900,000 | t=860: VERIFYING → READY_TO_INSTALL |
+| 905,000 | t=865: READY_TO_INSTALL → INSTALLING (5 s ready hold) |
+| 1,085,000 | t=1045: INSTALLING → POST_INSTALL_CHECK (180 s install) |
+| 1,095,000 | t=1055: POST_INSTALL_CHECK → COMPLETED |
+
+The first download entry is aligned to a heartbeat. Every subsequent report boundary in the
+core fixtures is also aligned or a transition boundary. A heartbeat/transition collision
+produces one full observation for that tick, not two.
+
+## Heartbeat and observation delivery
+
+One `ObservationCandidate` is returned per due tick:
+
+- a candidate is due when the stage changed, the run is terminal, or
+  `sim_ms % heartbeat_ms == 0`;
+- the candidate contains an `ObservationPayload` (allowlisted fields only), its source time
+  and a heartbeat flag; it is full, not a delta;
+- the initial snapshot at `sim_ms=0` is always full and is flagged as a heartbeat boundary;
+- the `ObservationSequencer` assigns one source sequence per **generated** report. If a
+  delivery is suppressed, the sequence is consumed but no `ObservedSnapshot` reaches the
+  observation history. A later resumed report therefore has a visible sequence gap.
+- suppression is a delivery-layer experiment (`after_download_ms`, optional
+  `resume_at_download_ms`). It is never part of the diagnostic policy or diagnostic input.
+  A report at exactly `t=400` is delivered before suppression takes effect; suppression
+  applies strictly after that boundary and ends at the inclusive resume boundary.
+- A delivered terminal report is full and has `terminal_report=True`. Its source and
+  delivery times equal the terminal tick. If delivery is suppressed at that tick, the
+  technician observes no terminal report and the observed outcome remains `UNCONFIRMED`.
+
+Freshness is measured from the last accepted **source** timestamp (a delivered report's
+own age). Runner activity, a chart redraw, an SSE keepalive or another non-observation
+signal cannot refresh it. The diagnostic engine has no parameter through which such a
+signal could enter. An explicitly terminal delivered snapshot does not age further.
+
+## Tick phase order
+
+The engine exposes phase checkpoints for assertions. The headless composition adds the
+observation and diagnostic phases. The order on every tick is:
+
+1. `apply_scheduled_inputs` — scheduled delivery/fault boundaries associated with this tick;
+2. `advance_work` — increment the clock/work for this 1000 ms tick;
+3. `commit_transitions` — commit any valid state transition and watchdog result;
+4. `deliver_due_observations` — admit/deliver a due full snapshot in sequence order;
+5. `evaluate_rules` — advance diagnostics to this virtual second;
+6. `persist_results` — retain the complete diagnostic result before exposing it (in M1 this
+   is process-local headless retention; durable storage is intentionally out of scope);
+7. `emit` — add only newly produced lifecycle events to the emitted stream.
+
+The engine's own phase hooks cover steps 1–3. `HeadlessRunner` records the full sequence
+and every `TickRecord` in the tests has exactly this order. Scheduled checks and work are
+applied before transitions and observations; diagnostics never run before delivery at the
+same timestamp. At tick boundaries the implementation first advances work and checks
+completion, then checks limits and timeouts, then builds the due report.
+
+## Same-tick boundary rules
+
+- **Final byte**: at 799 s the healthy run is still `DOWNLOADING` at 998,750,000 retained
+  bytes. At 800 s the final byte arrives, the state commits to `VERIFYING`, and the full
+  terminal-stage-boundary observation reflects 1,000,000,000 bytes. A partial final tick is
+  capped at the package size and the leftover fraction is discarded.
+- **Watchdog**: a run whose `watchdog_ms` equals the healthy completion time (1,095,000 ms)
+  completes, because valid completion is committed before the watchdog check. Setting the
+  watchdog one tick earlier produces `FAILED` with `SIM_TIMEOUT`. The default watchdog is
+  14,400,000 simulated ms (4 simulated hours).
+- **Heartbeat collision**: when a heartbeat is due on a transition tick, there is one
+  candidate and it has `heartbeat=True`.
+- **Timeout and heartbeat**: an actual-stall run retains 500,000,000 bytes from t=400,
+  opens `DOWNLOAD_STALLED` at t=520, fails at t=700 with observed `TRANSFER_TIMEOUT`, and
+  ends without a recovery event.
+
+`HeadlessRunner(max_ticks=...)` implements an independent batch tick ceiling. Reaching it
+stops the loop with the state still active (`PENDING` outcome); it does not claim a vehicle
+failure or emit a terminal vehicle report.
+
+## Measurement model
+
+- Package sizes and progress use decimal bytes. `10 Mbps` means 10,000,000 bits per virtual
+  second, i.e. 1,250,000 bytes per 1000 ms tick. Decimal arithmetic is used for capacity and
+  the fractional carry, not binary megabytes.
+- `downloaded_bytes` is retained useful progress in `[0, package_size_bytes]`.
+  `transferred_bytes` is cumulative transmitted payload, including payload later discarded
+  by an explicit checkpoint loss. It is monotonic, at least `downloaded_bytes`; redundant
+  bytes are their difference. The simulator never rolls retained bytes back except at an
+  explicitly configured checkpoint loss.
+- The per-tick byte capacity is
+  `bandwidth_mbps * 1_000_000 / 8 * (tick_ms / 1000)`. Fractional byte carry is a decimal
+  value in the state and is carried to the next tick. At 10 Mbps a 1,000,000,000-byte
+  transfer takes exactly 800 simulated seconds after `DOWNLOADING` entry, with no extra
+  conversion penalty.
+- The checkpoint-loss fixture uses a 1000-byte package and 600 bytes/s: transmit 600 bytes,
+  roll back 100 to 500 retained, wait, retry and deliver 500 more. The final counters are
+  retained 1000, cumulative 1100, redundant 100, one retry. A clean run has cumulative ==
+  retained and never decreases.
+- Displayed progress is clamped to `[0, 100]`. Package size must be positive, bandwidth
+  cannot be negative, non-finite bandwidth and malformed values are rejected, and zero
+  throughput is valid. No ETA is computed or included in the observation schema, so no ETA
+  can be fabricated when throughput is zero.
+- Allowed playback values are 1, 5, 10, 30, 60 and 120 plus `instant`. The M1 core includes
+  a strict validator for this set; actual timed scheduling is a later runner/API concern.
+
+## Seed and determinism
+
+The core fixtures use seed 42 and no jitter. The simulator uses arithmetic and fixed
+schedules; it does not draw random numbers in M1. The seed is nevertheless a validated
+config field so the later checkpoint and replay layers have a stable input. Running the same
+configuration from start to finish in two fresh processes produces the same states,
+counters, observations, findings and events. UTC audit values are excluded from that
+comparison by construction.
+
