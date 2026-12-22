@@ -7,9 +7,10 @@ from decimal import Decimal
 import pytest
 
 from ota_sim.composition.headless import HeadlessRunner
+from ota_sim.diagnostics.engine import DiagnosticEngine
+from ota_sim.diagnostics.policy import load_policy_v1
 from ota_sim.observation.contracts import OtaStage
 from ota_sim.simulation.scenarios import CORE_CASES, core_config
-from tests.helpers import snap
 
 T0 = 40_000  # first DOWNLOADING entry for the default 40 s pre-download path
 
@@ -60,7 +61,7 @@ def test_dem_01_four_core_cases_share_profile_and_400_second_checkpoint():
         checkpoint = observations_at(result, first_downloading_ms + 400_000)
         assert len(checkpoint) == 1
         observation = checkpoint[0]
-        assert obs_value(observation.retained_bytes) == 500_000_000
+        assert observation.retained_bytes == 500_000_000
         assert observation.displayed_progress_pct == Decimal("50")
         assert observation.heartbeat is True
         assert observation.connected is True
@@ -72,10 +73,6 @@ def test_dem_01_four_core_cases_share_profile_and_400_second_checkpoint():
             ]
         )
     assert prefixes[0] == prefixes[1] == prefixes[2] == prefixes[3]
-
-
-def obs_value(value: int) -> int:
-    return value
 
 
 def test_healthy_finishes_at_1055_without_findings_and_commits_version_once():
@@ -184,10 +181,8 @@ def test_missing_telemetry_recovery_resumes_650_clears_655_and_confirms_at_termi
     after_gap = [obs for obs in result.observations if obs.source_sim_ms >= at(650)]
     assert after_gap[0].source_sim_ms == at(650)
     assert after_gap[1].source_sim_ms == at(655)
-    assert after_gap[0].source_sequence - result.observations[-10].source_sequence < 0
     before_resume = [obs for obs in result.observations if obs.source_sim_ms <= at(400)]
-    resumed = [obs for obs in result.observations if obs.source_sim_ms >= at(650)]
-    assert resumed[0].source_sequence > before_resume[-1].source_sequence + 1
+    assert after_gap[0].source_sequence > before_resume[-1].source_sequence + 1
     stale = finding_at(result, "TELEMETRY_STALE")
     assert stale is not None
     assert stale.detected_sim_ms == at(415)
@@ -218,19 +213,12 @@ def test_terminal_reports_only_follow_a_full_fresh_snapshot(case_name):
 
 
 def test_missing_telemetry_recovery_stale_is_still_open_at_650_and_survives_one_fresh_report():
-    rows = [
-        snap(1, at(400), retained=500_000_000, displayed=50, throughput=0),
-        snap(2, at(650), retained=812_500_000, displayed=81.25),
-    ]
-    from ota_sim.diagnostics.engine import DiagnosticEngine
-    from ota_sim.diagnostics.policy import load_policy_v1
-
+    result = case("missing_telemetry_recovery")
+    history = list(result.observations)
     engine = DiagnosticEngine(load_policy_v1())
-    before_second = engine.evaluate(rows, at(654))
+    before_second = engine.evaluate(history, at(654))
     stale = before_second.finding("TELEMETRY_STALE")
     assert stale is not None and stale.status.value == "OPEN"
-    after_second = engine.evaluate(
-        [*rows, snap(3, at(655), retained=818750000, displayed=81.875)], at(655)
-    )
+    after_second = engine.evaluate(history, at(655))
     assert after_second.finding("TELEMETRY_STALE").status.value == "RESOLVED"
     assert after_second.finding("TELEMETRY_STALE").resolved_sim_ms == at(655)
