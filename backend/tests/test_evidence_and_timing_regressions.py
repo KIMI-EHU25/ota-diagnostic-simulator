@@ -44,9 +44,6 @@ def _with_faults(config: SimulationConfig, **faults) -> SimulationConfig:
     return config.model_copy(update={"faults": config.faults.model_copy(update=faults)})
 
 
-# -------------------------------------------------------- G1: transitions are evidence
-
-
 def test_transition_outage_report_suspends_an_open_stall():
     config = _with_faults(
         core_config("actual_stall"),
@@ -169,9 +166,6 @@ def test_disconnect_transition_report_suspends_low_without_refresh():
     assert finding.last_seen_sim_ms == 140_000
 
 
-# -------------------------------------------------------- G2: source-time contiguity
-
-
 @pytest.mark.parametrize(
     "latency_pattern_ms",
     [[0, 1000], [1000, 0, 2000]],
@@ -264,9 +258,6 @@ def test_four_second_profile_low_opens_with_complete_at_least_30s_window():
     assert finding.compared_values["mean_mbps"] == "1.000"
 
 
-# ---------------------------------------------------------- G3: retry history integrity
-
-
 def test_first_report_retry_count_is_baseline_not_excessive_retries():
     observations = [
         snap(index + 1, sim_ms, retained=0, displayed=0, throughput=0, retries=7)
@@ -330,9 +321,6 @@ def test_suspended_retry_finding_resolves_after_fresh_quiet_progress_about_770_t
     assert 770_000 <= finding.resolved_sim_ms <= 775_000
 
 
-# ------------------------------------------------------ G4: outage re-entry scheduling
-
-
 def test_second_scheduled_outage_pauses_at_121000_on_reentry_before_any_bytes():
     config = SimulationConfig(
         faults=Faults(
@@ -379,9 +367,6 @@ def test_expired_outage_is_not_replayed_after_checkpoint_loss_reentry():
     assert all(t.to_stage is not OtaStage.TRANSFER_PAUSED for t in result.transitions)
 
 
-# ------------------------------------------------------- G5: numeric and config bounds
-
-
 def test_observation_numeric_fields_are_bound_before_evaluation():
     valid = snap(1, 0, retained=0, displayed=0).model_dump()
     invalid_values = {
@@ -418,9 +403,6 @@ def test_simulation_config_strings_follow_the_identifier_rule(field, value):
         SimulationConfig(**{field: value})
     valid = SimulationConfig(**{field: value.replace(" ", "-")})
     assert getattr(valid, field) == value.replace(" ", "-")
-
-
-# ----------------------------------------------------- G6: deliberate-break guard tests
 
 
 def test_real_engine_transition_rejects_forbidden_edge_without_side_effects():
