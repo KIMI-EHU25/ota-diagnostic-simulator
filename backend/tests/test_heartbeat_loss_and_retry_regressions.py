@@ -182,6 +182,7 @@ def test_retry_increment_after_short_gap_counts_at_arrival():
     finding = evaluate(observations, POLICY, 70_000).finding("EXCESSIVE_RETRIES")
     assert finding is not None
     assert finding.status is FindingStatus.OPEN
+    assert finding.detected_sim_ms == 65_000
 
 
 def test_retry_clear_after_short_gap_uses_fresh_quiet_progress():
