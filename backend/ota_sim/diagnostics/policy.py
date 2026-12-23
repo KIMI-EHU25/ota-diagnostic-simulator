@@ -52,7 +52,11 @@ class _ReadOnlyRules(Mapping[str, RuleDefinition]):
     __slots__ = ("_rules",)
 
     def __init__(self, rules: Mapping[str, RuleDefinition]) -> None:
-        object.__setattr__(self, "_rules", MappingProxyType(dict(rules)))
+        frozen = {
+            code: rule if isinstance(rule, RuleDefinition) else RuleDefinition.model_validate(rule)
+            for code, rule in rules.items()
+        }
+        object.__setattr__(self, "_rules", MappingProxyType(frozen))
 
     def __getitem__(self, code: str) -> RuleDefinition:
         return self._rules[code]

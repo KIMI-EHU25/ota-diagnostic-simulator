@@ -286,6 +286,16 @@ def test_model_construct_still_freezes_a_supplied_rules_mapping() -> None:
     assert _attempt(put, built) == "refused"
 
 
+def test_model_construct_with_raw_rule_dicts_freezes_the_supplied_payload() -> None:
+    policy = load_policy_v1()
+    raw = copy.deepcopy(policy.model_dump())
+    built = DiagnosticPolicy.model_construct(**raw)
+    raw["rules"][STALL]["severity"] = raw["rules"][STALE]["severity"]
+    assert built.policy_hash == HASH
+    assert built.rules[STALL].severity is Severity.HIGH
+    assert _attempt(put, built) == "refused"
+
+
 def test_model_copy_refuses_a_rules_update_that_drops_a_required_rule() -> None:
     policy = load_policy_v1()
     missing = {code: rule for code, rule in policy.rules.items() if code != STALL}
