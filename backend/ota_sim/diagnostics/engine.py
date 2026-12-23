@@ -74,6 +74,7 @@ class DiagnosticEngine:
         self._active_occurrence: dict[str, str] = {}
         self._occurrence_counts: dict[str, int] = {}
         self._cooldown_until: dict[str, int] = {}
+        self._evidence_reset_sim_ms: dict[str, int] = {}
         self._pending_start: dict[str, int] = {}
         self._low_recovery_start: int | None = None
         self._mismatch_clear_start: int | None = None
@@ -84,6 +85,7 @@ class DiagnosticEngine:
         self._events: list[DiagnosticEvent] = []
         self._accepted_observation_count = 0
         self._ignored_delivery_count = 0
+        self._failure_reason: str | None = None
 
     # ------------------------------------------------------------------ public
 
@@ -94,44 +96,62 @@ class DiagnosticEngine:
     ) -> DiagnosticResult:
         """Advance to ``evaluation_sim_ms``, ingesting only delivered observations."""
 
+        if self._failure_reason is not None:
+            raise RuntimeError(self._failure_reason)
         if isinstance(evaluation_sim_ms, bool) or not isinstance(evaluation_sim_ms, int):
             raise TypeError("evaluation_sim_ms must be an integer")
         if evaluation_sim_ms < 0:
             raise ValueError("evaluation_sim_ms must be non-negative")
-        if self._last_evaluated_sim_ms is not None:
-            if evaluation_sim_ms < self._last_evaluated_sim_ms:
-                raise ValueError("evaluation time must not move backwards")
-            if evaluation_sim_ms == self._last_evaluated_sim_ms:
-                return self._result(evaluation_sim_ms)
+        if (
+            self._last_evaluated_sim_ms is not None
+            and evaluation_sim_ms < self._last_evaluated_sim_ms
+        ):
+            raise ValueError("evaluation time must not move backwards")
         for item in observations:
             if not isinstance(item, ObservedSnapshot):
                 raise TypeError("diagnostic history accepts ObservedSnapshot values only")
 
-        ordered = sorted(
-            observations,
-            key=lambda obs: (obs.delivered_sim_ms, obs.source_sequence, obs.source_sim_ms),
-        )
-        if self._last_evaluated_sim_ms is None:
-            next_tick = 0
-        else:
-            next_tick = (
-                (self._last_evaluated_sim_ms // _EVALUATION_STEP_MS) + 1
-            ) * _EVALUATION_STEP_MS
-        while next_tick <= evaluation_sim_ms:
-            before_count = len(self._accepted)
-            self._ingest_delivered_at(ordered, next_tick)
-            self._evaluate_tick(next_tick, self._accepted[before_count:])
-            self._last_evaluated_sim_ms = next_tick
-            next_tick += _EVALUATION_STEP_MS
-        if self._last_evaluated_sim_ms is not None and (
-            self._last_evaluated_sim_ms < evaluation_sim_ms
-        ):
-            # Keep non-aligned queries well-defined without pretending another full tick passed.
-            before_count = len(self._accepted)
-            self._ingest_delivered_at(ordered, evaluation_sim_ms)
-            self._evaluate_tick(evaluation_sim_ms, self._accepted[before_count:])
-            self._last_evaluated_sim_ms = evaluation_sim_ms
-        return self._result(evaluation_sim_ms)
+        try:
+            if (
+                self._last_evaluated_sim_ms is not None
+                and evaluation_sim_ms == self._last_evaluated_sim_ms
+            ):
+                return self._result(evaluation_sim_ms)
+            ordered = sorted(
+                observations,
+                key=lambda obs: (obs.delivered_sim_ms, obs.source_sequence, obs.source_sim_ms),
+            )
+            if self._last_evaluated_sim_ms is None:
+                next_tick = 0
+            else:
+                next_tick = (
+                    (self._last_evaluated_sim_ms // _EVALUATION_STEP_MS) + 1
+                ) * _EVALUATION_STEP_MS
+            while next_tick <= evaluation_sim_ms:
+                before_count = len(self._accepted)
+                self._ingest_delivered_at(ordered, next_tick)
+                self._evaluate_tick(next_tick, self._accepted[before_count:])
+                self._last_evaluated_sim_ms = next_tick
+                next_tick += _EVALUATION_STEP_MS
+            if self._last_evaluated_sim_ms is not None and (
+                self._last_evaluated_sim_ms < evaluation_sim_ms
+            ):
+                # Keep non-aligned queries well-defined without pretending another full tick
+                # passed.
+                before_count = len(self._accepted)
+                self._ingest_delivered_at(ordered, evaluation_sim_ms)
+                self._evaluate_tick(evaluation_sim_ms, self._accepted[before_count:])
+                self._last_evaluated_sim_ms = evaluation_sim_ms
+            return self._result(evaluation_sim_ms)
+        except Exception as error:
+            # Rule state may be half-applied, so this engine instance never evaluates
+            # again. A new engine starts from clean state. Argument validation above is
+            # outside this block and does not poison the engine.
+            self._failure_reason = (
+                "diagnostic engine is unusable after an unexpected evaluation error "
+                f"({type(error).__name__}: {error}); create a new engine instance"
+            )
+            raise RuntimeError(self._failure_reason) from error
 
     # ------------------------------------------------------------- observation IO
 
@@ -437,11 +457,16 @@ class DiagnosticEngine:
             other = self._active(code)
             if other is None or other.status is not FindingStatus.OPEN:
                 continue
+            compared_values = dict(other.compared_values)
+            if code == "EXCESSIVE_RETRIES":
+                # The suspension describes the window that ends at the suspension time,
+                # not the last window that was still above threshold.
+                compared_values = self._retry_values(self._retry_window_events(now))
             self._suspend(
                 other,
                 now,
                 reason="TELEMETRY_STALE",
-                compared_values=dict(other.compared_values),
+                compared_values=compared_values,
                 sample_refs=other.sample_refs,
             )
 
@@ -486,6 +511,11 @@ class DiagnosticEngine:
                 sample_refs=sample_refs,
                 apply_cooldown=False,
             )
+        if self._fresh_epoch_start_sim_ms is None:
+            # A delivered terminal report is one full fresh snapshot. It starts the new
+            # fresh epoch after a stale period, so it counts as one fresh valid sample.
+            self._fresh_epoch_start_sim_ms = latest.source_sim_ms
+            self._fresh_epoch_start_delivered_sim_ms = latest.delivered_sim_ms
 
         full_package = latest.retained_bytes >= latest.package_size_bytes
         if full_package:
@@ -633,7 +663,9 @@ class DiagnosticEngine:
 
         unchanged = self._unchanged_since(run)
         cooldown_until = self._cooldown_until.get(code, 0)
-        effective_start = max(unchanged, cooldown_until)
+        # Evidence observed during a cooldown is kept: the cooldown only gates opening.
+        # After a recovery the unchanged-bytes window counts only from that recovery.
+        effective_start = max(unchanged, self._evidence_reset_sim_ms.get(code, 0))
         if active is not None and active.status is FindingStatus.SUSPENDED:
             pending = self._pending_start.get(code)
             if pending is None or pending < effective_start:
@@ -709,6 +741,11 @@ class DiagnosticEngine:
         assert latest is not None
         active = self._active(code)
         run = self._download_run(connected_required=True)
+        evidence_reset = self._evidence_reset_sim_ms.get(code)
+        if evidence_reset is not None:
+            # A recovered occurrence starts a new evidence window. A complete trailing
+            # window for the next occurrence may use only reports at or after recovery.
+            run = [obs for obs in run if obs.source_sim_ms >= evidence_reset]
 
         if (
             latest.reported_stage in _SUCCESS_PATH_AFTER_TRANSFER
@@ -802,7 +839,7 @@ class DiagnosticEngine:
                 pending = (
                     now
                     if active is not None and active.status is FindingStatus.SUSPENDED
-                    else max(now, self._cooldown_until.get(code, 0))
+                    else max(now, self._evidence_reset_sim_ms.get(code, 0))
                 )
                 self._pending_start[code] = pending
             if active is not None and active.status is FindingStatus.SUSPENDED:
@@ -988,7 +1025,7 @@ class DiagnosticEngine:
         cooldown_until = self._cooldown_until.get(code, 0)
         pending = self._pending_start.get(code)
         if pending is None:
-            pending = max(now, cooldown_until)
+            pending = max(now, self._evidence_reset_sim_ms.get(code, 0))
             self._pending_start[code] = pending
         if (
             allow_duration
@@ -1031,21 +1068,7 @@ class DiagnosticEngine:
         assert latest is not None
         active = self._active(code)
         epoch = self._fresh_epoch_start_sim_ms or 0
-        window_start = now - self.policy.excessive_retries_window_ms
-        # Freshness after a recovery compares the retry carrier's SOURCE time
-        # with the source time of the first recovery heartbeat. Event/window
-        # times and the quiet interval still use delivery/evaluation time.
-        event_triples = zip(
-            self._retry_events,
-            self._retry_event_sequences,
-            self._retry_event_source_sims,
-            strict=True,
-        )
-        events = [
-            event_ms
-            for event_ms, _, source_ms in event_triples
-            if source_ms >= epoch and window_start < event_ms <= now
-        ]
+        events = self._retry_window_events(now)
         over = len(events) > self.policy.excessive_retries_gt
         fresh_pairs = [
             (event_ms, sequence)
@@ -1055,7 +1078,9 @@ class DiagnosticEngine:
                 self._retry_event_source_sims,
                 strict=True,
             )
-            if source_ms >= epoch and event_ms <= now
+            if source_ms >= epoch
+            and event_ms >= self._evidence_reset_sim_ms.get(code, 0)
+            and event_ms <= now
         ]
         last_retry = max((event_ms for event_ms, _ in fresh_pairs), default=None)
         last_retry_sequence = max((sequence for _, sequence in fresh_pairs), default=None)
@@ -1107,18 +1132,15 @@ class DiagnosticEngine:
                 )
             return
 
-        cooldown_until = self._cooldown_until.get(code)
-        eligible_events = (
-            events
-            if cooldown_until is None
-            else [event_ms for event_ms in events if event_ms > cooldown_until]
-        )
-        if len(eligible_events) <= self.policy.excessive_retries_gt:
+        cooldown_until = self._cooldown_until.get(code, 0)
+        if now < cooldown_until or not over:
             self._clear_pending(code)
             return
+        # The sixth retry after the recovery is the start of the supporting evidence.
+        first_seen_sim_ms = events[self.policy.excessive_retries_gt]
         finding = self._open_finding(
             code,
-            first_seen_sim_ms=eligible_events[-1],
+            first_seen_sim_ms=first_seen_sim_ms,
             detected_sim_ms=now,
             now_sim_ms=now,
             compared_values=self._retry_values(events),
@@ -1126,6 +1148,26 @@ class DiagnosticEngine:
         )
         self._store(finding)
         self._clear_pending(code)
+
+    def _retry_window_events(self, now: int) -> list[int]:
+        """Counted retry delivery times inside the trailing window at ``now``.
+
+        Freshness after a stale recovery compares the retry carrier's SOURCE time with
+        the source time of the first recovery heartbeat. Event/window times and the
+        quiet interval still use delivery/evaluation time. A recovered occurrence
+        starts a new evidence window at its recovery time.
+        """
+
+        epoch = self._fresh_epoch_start_sim_ms or 0
+        floor = self._evidence_reset_sim_ms.get("EXCESSIVE_RETRIES", 0)
+        window_start = now - self.policy.excessive_retries_window_ms
+        return [
+            event_ms
+            for event_ms, source_ms in zip(
+                self._retry_events, self._retry_event_source_sims, strict=True
+            )
+            if source_ms >= epoch and event_ms >= floor and window_start < event_ms <= now
+        ]
 
     def _progress_resumed_after(self, retry_sequence: int | None) -> bool:
         epoch = self._fresh_epoch_start_sim_ms
@@ -1413,6 +1455,8 @@ class DiagnosticEngine:
         self._store(updated)
         if apply_cooldown:
             self._cooldown_until[finding.code] = now + self.policy.finding_cooldown_ms
+            # Evidence for the next occurrence counts only from this recovery time.
+            self._evidence_reset_sim_ms[finding.code] = now
         self._pending_start.pop(finding.code, None)
         self._emit(DiagnosticEventType.FINDING_RECOVERED, updated, now, evidence)
         return updated

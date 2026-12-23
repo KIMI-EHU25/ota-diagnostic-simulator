@@ -243,7 +243,7 @@ def test_dia_13_excessive_retries_threshold_five_six_and_retry_windows_span_stag
     assert found.severity.value == "MEDIUM"
 
 
-def test_dia_13_recovery_cooldown_30_seconds_delays_a_new_mismatch_occurrence():
+def test_dia_13_recovered_mismatch_reopens_at_cooldown_end_with_evidence_since_recovery():
     observations = []
     for index, t in enumerate(range(0, 120_001, 5000)):
         retained = 500_000_000 + index * 1_000_000
@@ -265,21 +265,21 @@ def test_dia_13_recovery_cooldown_30_seconds_delays_a_new_mismatch_occurrence():
                 throughput="10",
             )
         )
-    before = evaluate(observations, POLICY, 114_000)
+    before = evaluate(observations, POLICY, 89_000)
     resolved = before.finding("PROGRESS_REPORTING_MISMATCH")
     assert resolved.status is FindingStatus.RESOLVED
     assert resolved.resolved_sim_ms == 55_000
-    at_114 = [
+    at_89 = [
         finding for finding in before.findings if finding.code == "PROGRESS_REPORTING_MISMATCH"
     ]
-    assert len(at_114) == 1
-    at_115 = evaluate(observations, POLICY, 115_000)
+    assert len(at_89) == 1
+    at_90 = evaluate(observations, POLICY, 90_000)
     reopened = [
-        finding for finding in at_115.findings if finding.code == "PROGRESS_REPORTING_MISMATCH"
+        finding for finding in at_90.findings if finding.code == "PROGRESS_REPORTING_MISMATCH"
     ]
     assert len(reopened) == 2
     new = reopened[-1]
     assert new.occurrence_id != resolved.occurrence_id
-    assert new.first_seen_sim_ms == 85_000
-    assert new.detected_sim_ms == 115_000
+    assert new.first_seen_sim_ms == 60_000
+    assert new.detected_sim_ms == 90_000
     assert new.status is FindingStatus.OPEN

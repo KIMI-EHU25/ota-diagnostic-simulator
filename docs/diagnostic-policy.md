@@ -25,7 +25,7 @@ not Tesla thresholds, network-service limits, or claims about real vehicles.
 | Display mismatch | strictly greater than 10 percentage points | Retained progress minus displayed progress |
 | Display mismatch sustain | 30,000 ms | With continuing progress (rising retained bytes) and fresh reports |
 | Display mismatch clear | absolute gap at most 2 points for 15,000 ms | Or a synchronized successful terminal report |
-| Finding cooldown | 30,000 ms | After recovery; plus full new evidence before reopening |
+| Finding cooldown | 30,000 ms | Gates reopening after recovery at R (earliest R+30,000 ms); evidence is counted only from R |
 | Excessive retries | more than 5 in trailing 600,000 ms | Sixth counted retry opens; retry window spans stages |
 | Retry clear | 600,000 ms without retries plus resumed progress | Clear after quiet retry activity |
 | Evidence sample limit | 16 | First half and last half retained as references |
@@ -156,7 +156,11 @@ Sample and rule handling:
   pending resume timer; it does not keep running toward a resume.
 - While stale, only `TELEMETRY_STALE` can open. Previously OPEN findings become SUSPENDED
   with reason `TELEMETRY_STALE`; their earlier evidence remains. No counter is treated as
-  zero and no transfer claim is derived from frozen values.
+  zero and no transfer claim is derived from frozen values. The suspension evidence reports
+  the state at the suspension time: for `EXCESSIVE_RETRIES`, both the finding and the
+  `FINDING_SUSPENDED` event carry the retry count in the trailing window that ends at the
+  suspension, even when that count is no longer above threshold. `last_seen_sim_ms` does not
+  advance on suspension.
 - When fresh data returns, the suspended rules run again from the fresh epoch only. A rule
   can verify recovery (clear condition satisfied by fresh evidence), resume the same
   occurrence after full fresh evidence, or remain SUSPENDED as insufficient follow-up. It is
@@ -170,15 +174,20 @@ Sample and rule handling:
   the first one accepted after `TELEMETRY_STALE` opened, or when its source time is more
   than 15 s (`telemetry_stale_after_ms`) after the previous accepted report; every other
   increment counts at its delivery time, including while telemetry is stale. After a
-  recovery, a counted increment requires its carrier report to have a source time at or
-  after the first recovery heartbeat. The trailing 600 s window and all retry event times
-  use delivery time, and the 600 s quiet clock after a recovery starts at the delivery time
-  of that first recovery heartbeat, not its source time. "Progress resumed" means retained
-  bytes rise between two accepted reports, both inside the current fresh epoch and both
-  being the report that carried the last counted retry or a later report in **source order**
-  (not delivery time). Bytes from before a stale period are never a baseline. A suspended
-  `EXCESSIVE_RETRIES` occurrence clears after 600 s of fresh quiet reports with that kind of
-  progress; a source gap restarts the quiet clock.
+  telemetry-stale recovery, a counted increment requires its carrier report to have a
+  source time at or after the first recovery heartbeat. The trailing 600 s window and all
+  retry event times use delivery time, and the 600 s quiet clock after a telemetry-stale
+  recovery starts at the delivery time of that first recovery heartbeat, not its source
+  time. "Progress resumed" means retained bytes rise between two accepted reports, both
+  inside the current fresh epoch and both being the report that carried the last counted
+  retry or a later report in **source order** (not delivery time). Bytes from before a
+  stale period are never a baseline. After any finding recovers at R, retry evidence is
+  counted only from R: only increments delivered at or after R enter the trailing 600 s
+  window for the next occurrence, and increments
+  delivered during the cooldown are kept. Reopening requires both `now >= R + 30 s` and more
+  than 5 such retries in the window; the new occurrence's `first_seen_sim_ms` is the time of
+  the sixth retry after R. A suspended `EXCESSIVE_RETRIES` occurrence clears after 600 s of
+  fresh quiet reports with that kind of progress; a source gap restarts the quiet clock.
 - A confirmed `FAILED` report closes unresolved findings with `ENDED_UNRESOLVED`; a
   delivered `CANCELLED` report closes them the same way with reason
   `CANCELLED_TERMINAL_REPORT`, and is neither a recovery nor a confirmed failure. A terminal
@@ -188,7 +197,20 @@ Sample and rule handling:
   retained progress agree within the normal 2-point tolerance. An `EXCESSIVE_RETRIES`
   finding opened by a terminal report's retry increments is not recovered by `COMPLETED`:
   it stays OPEN and the summary is abnormal. Otherwise findings that are not cleared remain
-  active and the summary is not normal.
+  active and the summary is not normal. A delivered `COMPLETED` terminal report carries a
+  full fresh snapshot: when it ends a stale period it starts the new fresh epoch itself, so
+  `fresh_valid_samples` counts that terminal report as one sample rather than zero.
+
+### Unexpected evaluation errors
+
+If an unexpected exception escapes inside `evaluate` after its arguments were accepted, the
+call fails with a `RuntimeError` that names the original error, and that engine instance is
+permanently refused: every later `evaluate` call, including one with otherwise valid
+arguments, raises `RuntimeError` with the same "unusable" message, and a new engine instance
+is needed. The failed call is not rolled back, so no result from a half-applied tick is ever
+returned. Input validation errors are not engine failures: a wrong argument type, a negative
+evaluation time, a time that moves backwards, or an element that is not an `ObservedSnapshot`
+raises `TypeError` or `ValueError` without poisoning the engine.
 
 ## Lifecycle, dedupe and cooldown
 
@@ -199,8 +221,17 @@ SUSPENDED occurrence exists for a code/scope. An occurrence keeps a deterministi
 
 Statuses are `OPEN`, `SUSPENDED`, `RESOLVED` and `ENDED_UNRESOLVED`. `RESOLVED` always means
 `RECOVERED`; `ENDED_UNRESOLVED` is distinct. Recovery is a lifecycle event, not a finding
-code. After recovery, a 30 s cooldown and fresh full-threshold evidence are required before
-the next occurrence. Telemetry loss and explicit terminal failures do not get this cooldown.
+code. After a finding recovers at R, that rule's evidence window resets to R: the next
+occurrence requires both a 30 s cooldown (`now >= R + 30 s`) and the rule's full evidence
+counted only from R. The cooldown gates opening only; evidence observed during it is kept,
+not discarded. The new occurrence's `first_seen_sim_ms` is the start of that evidence — for
+`EXCESSIVE_RETRIES`, the time of the sixth retry after R. For `DOWNLOAD_STALLED` the
+unchanged-byte window starts at the last increase or R, whichever is later; for
+`PROGRESS_REPORTING_MISMATCH` and `NETWORK_THROUGHPUT_LOW` the sustained timer starts at the
+first qualifying evaluation after R, and a LOW window may use only post-recovery samples.
+Suspended findings resume without a cooldown and keep their existing evidence; telemetry
+loss has no cooldown, and a recovered `TELEMETRY_STALE` finding starts no evidence window.
+Explicit terminal failures do not get this cooldown either.
 
 Each lifecycle change creates a `DiagnosticEvent` with an `event_index`, event type, virtual
 time, code, occurrence ID, status after and the evidence snapshot. Earlier evidence entries
@@ -225,6 +256,12 @@ compared values; threshold text; virtual detection time; first-seen and last-see
 status; policy version and hash; a concrete suggested next check; and a bounded uncertainty
 statement. Compared values use strings for non-integer decimals and contain no fabricated
 confidence or percent score.
+
+Returned results are read-only snapshots. `compared_values` on findings, evidence history and
+events is a read-only dict (`FrozenValues`): assignment, deletion, `update`, `pop`, `clear`,
+`setdefault` and `|=` raise `TypeError`, including after `model_copy`, `copy.deepcopy` and
+pickle. `model_dump` in both modes still emits plain dicts, so the serialized core results do
+not change.
 
 Examples of compared values are:
 
