@@ -108,6 +108,9 @@ test('opens at the 600 s barrier paused with three conclusions and the required 
   const captions = await page.locator('figure.trace figcaption').allTextContents();
   expect(captions).toHaveLength(3);
   expect(captions.find((text) => text.includes(stale))).toContain('unknown');
+  // The unknown period is a hatched shape, not only a word or a colour.
+  await expect(page.locator(`[data-vehicle="${stale}"] .trace-hatch`)).toHaveCount(1);
+  await expect(page.locator(`[data-vehicle="${stall}"] .trace-hatch`)).toHaveCount(0);
   expect(consoleErrors).toEqual([]);
 });
 
@@ -297,6 +300,14 @@ test('every visible control works: theme, play/pause, speed, checkpoints, rules 
   await expect(table).toContainText('Which rule was met?');
   await expect(page.locator('[data-row="rule"]')).toHaveCount(3);
   await expect(page.locator('[data-row="evidence"]')).toHaveCount(3);
+  // Evidence values are the engine's compared_values, under their own labels.
+  const mismatchEvidence = cell(page, mismatch, 'evidence');
+  await expect(mismatchEvidence).toContainText(/Received share\s*75 %/);
+  await expect(mismatchEvidence).toContainText(/Owner display\s*50 %/);
+  await expect(mismatchEvidence).toContainText('Gap');
+  await expect(mismatchEvidence).toContainText('25 percentage points');
+  await expect(mismatchEvidence).toContainText('Throughput');
+  await expect(mismatchEvidence).toContainText('10 Mbps');
   await expect(page.locator('[data-row="history"]')).toHaveCount(3);
   await expect(page.locator('[data-row="uncertainty"]')).toHaveCount(3);
   await expect(page.locator('[data-row="summary"]')).toHaveCount(3);
