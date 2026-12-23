@@ -74,7 +74,10 @@ def _quote_password(value: str) -> str:
     """
 
     tag = "ota_password"
-    while f"${tag}$" in value:
+    # A closing delimiter is the tag surrounded by dollar signs. If the value ends
+    # with "$<tag>" the first "$" of the closing delimiter would complete it early,
+    # so that ending is refused as well as a complete "$<tag>$" inside the value.
+    while f"${tag}$" in value or value.endswith(f"${tag}"):
         tag += "_"
     return f"${tag}${value}${tag}$"
 

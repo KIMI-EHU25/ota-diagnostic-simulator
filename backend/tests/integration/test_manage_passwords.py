@@ -41,6 +41,11 @@ SPECIAL_PASSWORDS = (
     ("double-quote", 'dou"ble'),
     ("non-ascii", "pässwörd"),
     ("all-specials", "it's : % \\ $ \" ü"),
+    ("tag-suffix", "x$ota_password"),
+    ("tag-part-suffix", "x$ota_pass"),
+    ("tag-underscore-suffix", "x$ota_password_"),
+    ("dollar-suffix", "ends_with_dollar$"),
+    ("tag-inside-and-suffix", "x$ota_password$y$ota_password_"),
 )
 PASSWORD_IDS = [tag for tag, _ in SPECIAL_PASSWORDS]
 PASSWORD_VALUES = [password for _, password in SPECIAL_PASSWORDS]
