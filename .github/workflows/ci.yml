@@ -1,0 +1,140 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16.14
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      OTA_BOOTSTRAP_DATABASE_URL: postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/postgres
+      OTA_MIGRATION_DATABASE_URL: postgresql+asyncpg://ota_owner:pw_ota_owner@127.0.0.1:5432/ota_ci_test
+      OTA_DATABASE_URL: postgresql+asyncpg://ota_app:pw_ota_app@127.0.0.1:5432/ota_ci_test
+      OTA_TECHNICIAN_DATABASE_URL: postgresql+asyncpg://ota_technician:pw_ota_technician@127.0.0.1:5432/ota_ci_test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install uv
+        run: pip install uv==0.12.3
+      - name: Check lockfile
+        run: uv lock --check
+      - name: Sync frozen dependencies
+        run: uv sync --frozen
+      - name: Ruff check
+        run: uv run --frozen ruff check backend scripts
+      - name: Ruff format check
+        run: uv run --frozen ruff format --check backend scripts
+      - name: Full test suite with PostgreSQL 16.14 and coverage
+        run: uv run --frozen pytest --cov=ota_sim --cov-report=term-missing
+
+  migration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16.14
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      OTA_BOOTSTRAP_DATABASE_URL: postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/postgres
+      OTA_MIGRATION_DATABASE_URL: postgresql+asyncpg://ota_owner:pw_ota_owner@127.0.0.1:5432/ota_migration_ci_test
+      OTA_DATABASE_URL: postgresql+asyncpg://ota_app:pw_ota_app@127.0.0.1:5432/ota_migration_ci_test
+      OTA_TECHNICIAN_DATABASE_URL: postgresql+asyncpg://ota_technician:pw_ota_technician@127.0.0.1:5432/ota_migration_ci_test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install uv
+        run: pip install uv==0.12.3
+      - name: Sync frozen dependencies
+        run: uv sync --frozen
+      - name: Bootstrap an empty database and migrate to head twice
+        run: |
+          uv run --frozen python -m ota_sim.manage bootstrap
+          uv run --frozen python -m ota_sim.manage migrate
+          uv run --frozen python -m ota_sim.manage migrate
+      - name: Seed twice and preserve one user-created row
+        run: |
+          uv run --frozen python -m ota_sim.manage seed
+          uv run --frozen python - <<'PY'
+          import asyncio, os, asyncpg
+
+          async def keep_after_seed():
+              url = os.environ["OTA_MIGRATION_DATABASE_URL"].replace("postgresql+asyncpg://", "postgresql://")
+              connection = await asyncpg.connect(url)
+              try:
+                  await connection.execute(
+                      "insert into observed.vehicles (synthetic_code, profile, last_confirmed_version) "
+                      "values ('SYN-MIGRATE-KEEP', 'synthetic-sedan-lr-v1', 'SYN-1.4.0')"
+                  )
+              finally:
+                  await connection.close()
+
+          asyncio.run(keep_after_seed())
+          PY
+          uv run --frozen python -m ota_sim.manage migrate
+          uv run --frozen python -m ota_sim.manage seed
+      - name: Verify schema revision, single seed set and preserved user row
+        run: |
+          uv run --frozen python - <<'PY'
+          import asyncio, os, asyncpg
+
+          async def verify():
+              url = os.environ["OTA_MIGRATION_DATABASE_URL"].replace("postgresql+asyncpg://", "postgresql://")
+              connection = await asyncpg.connect(url)
+              try:
+                  revision = await connection.fetchval("select version_num from runner.alembic_version")
+                  presets = await connection.fetchval("select count(*) from private.scenario_presets where version = 1")
+                  vehicles = await connection.fetchval("select count(*) from observed.vehicles")
+                  kept = await connection.fetchval(
+                      "select count(*) from observed.vehicles where synthetic_code = 'SYN-MIGRATE-KEEP'"
+                  )
+                  assert revision == "0001_initial", revision
+                  assert presets == 5, presets
+                  assert vehicles == 2, vehicles
+                  assert kept == 1, kept
+                  print(f"revision={revision} presets={presets} vehicles={vehicles} preserved={kept}")
+              finally:
+                  await connection.close()
+
+          asyncio.run(verify())
+          PY
+
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.24.0
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+      - name: Typecheck frontend
+        working-directory: frontend
+        run: npm run typecheck
