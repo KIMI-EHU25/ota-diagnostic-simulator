@@ -1344,7 +1344,10 @@ FOR EACH ROW EXECUTE FUNCTION private.ota_test_fail_restart_event(
         )
         failed_match = failed_pattern.match(failed_lines[0])
         assert failed_match is not None, f"unexpected takeover log line: {failed_lines[0]!r}"
-        assert int(failed_match.group(1)) == running_sim_ms, failed_lines[0]
+        failed_sim_ms = int(failed_match.group(1))
+        # One tick may have committed between reading the row and the SIGKILL; the
+        # failed takeover logs the last committed second it actually saw.
+        assert failed_sim_ms >= running_sim_ms, failed_lines[0]
         assert failed_match.group(2) not in {"none", "None"}, failed_lines[0]
         assert "Error" in failed_match.group(2) or "Exception" in failed_match.group(2), (
             failed_lines[0]
@@ -1360,7 +1363,7 @@ FOR EACH ROW EXECUTE FUNCTION private.ota_test_fail_restart_event(
         takeover_state = _state(urls, running_id)["runner"]
         assert takeover_state["runner_state"] == "RESTART_PAUSED"
         assert takeover_state["pause_reason"] == "BACKEND_RESTART"
-        assert takeover_state["sim_ms"] == running_sim_ms
+        assert takeover_state["sim_ms"] == failed_sim_ms
         pause_after_takeover = _wait_log_lines(
             second_log,
             lambda line: (
@@ -1487,3 +1490,138 @@ def test_an_old_epoch_tick_is_rejected_after_the_new_owner_resumed_at_the_same_s
             )
 
     _run(scenario())
+
+
+# --------------------------------------------------------------------------------------
+# A connection cut before the tick's runner-row update (inside the tick transaction)
+# --------------------------------------------------------------------------------------
+
+PRECOMMIT_CUT_DDL = """
+CREATE TABLE IF NOT EXISTS private.ota_test_precommit_delay (
+    session_id uuid PRIMARY KEY
+);
+GRANT SELECT ON private.ota_test_precommit_delay TO ota_app;
+CREATE OR REPLACE FUNCTION private.ota_test_precommit_delay_insert() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.source_sequence > 1 AND EXISTS (
+        SELECT 1 FROM private.ota_test_precommit_delay WHERE session_id = NEW.session_id
+    ) THEN
+        PERFORM pg_sleep(30);
+    END IF;
+    RETURN NEW;
+END $$;
+DROP TRIGGER IF EXISTS ota_test_precommit_delay ON observed.telemetry_samples;
+CREATE TRIGGER ota_test_precommit_delay
+BEFORE INSERT ON observed.telemetry_samples
+FOR EACH ROW EXECUTE FUNCTION private.ota_test_precommit_delay_insert();
+"""
+
+DROP_PRECOMMIT_CUT_DDL = """
+DROP TRIGGER IF EXISTS ota_test_precommit_delay ON observed.telemetry_samples;
+DROP FUNCTION IF EXISTS private.ota_test_precommit_delay_insert();
+DROP TABLE IF EXISTS private.ota_test_precommit_delay;
+"""
+
+
+async def _wait_sleeping_telemetry_insert(urls: DatabaseUrls, *, timeout: float = 25.0) -> int:
+    """The pid of an application backend sleeping inside the telemetry INSERT."""
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        async with connected(urls.admin_dsn) as conn:
+            row = await conn.fetchrow(
+                "SELECT pid FROM pg_stat_activity WHERE datname = current_database() "
+                "AND usename = 'ota_app' AND state = 'active' AND wait_event = 'PgSleep' "
+                "AND ltrim(query) ILIKE 'INSERT INTO observed.telemetry_samples%'"
+            )
+        if row is not None:
+            return int(row["pid"])
+        await asyncio.sleep(0.01)
+    raise AssertionError("no application backend slept inside the telemetry INSERT")
+
+
+def test_a_cut_query_before_the_tick_update_is_not_a_session_error(
+    correction_urls: DatabaseUrls, tmp_path: Path
+) -> None:
+    """A broken connection before the runner-row update must go on, not count twice.
+
+    The in-flight COMMIT cut of point 1 has already advanced the in-memory cursor, so
+    its read-back resets the retry counter even if the connection-state test is
+    removed. Here the connection dies while a query inside the tick transaction
+    sleeps: the in-memory cursor is still the previous second, so treating the broken
+    connection as an ordinary error would count the same second twice and pause with
+    SESSION_ERROR. This is the case that makes an always-false connection_invalidated
+    removal fail.
+    """
+
+    urls = correction_urls
+    log_path = tmp_path / "precommit-cut.log"
+    server = support.start_api_server(urls, log_path)
+    client = httpx.Client(base_url=server.api_url, timeout=30.0)
+    installed = False
+    try:
+        _execute(urls, PRECOMMIT_CUT_DDL)
+        installed = True
+        vehicle, session = _create_case_session(client, "healthy", code="SYN-LOSS-PRECOMMIT")
+        session_id = UUID(session["id"])
+        reference_id = support.create_session(
+            client,
+            vehicle["id"],
+            support.scenario_id_by_slug(client, "healthy"),
+            speed=SPEED,
+        )["id"]
+        _execute(
+            urls,
+            "INSERT INTO private.ota_test_precommit_delay (session_id) VALUES ($1)",
+            session_id,
+        )
+        response = client.post(f"/sessions/{session_id}/start")
+        assert response.status_code == 200, response.text
+        _wait_for_running(urls, [session_id], minimum_events=3)
+
+        first_pid = _run(_wait_sleeping_telemetry_insert(urls))
+        first_sim = _state(urls, session_id)["runner"]["sim_ms"]
+        assert _terminate(urls, first_pid) is True
+        _run(_wait_backend_gone(urls, first_pid))
+
+        second_pid = _run(_wait_sleeping_telemetry_insert(urls))
+        assert second_pid != first_pid
+        assert _state(urls, session_id)["runner"]["sim_ms"] == first_sim
+        assert _terminate(urls, second_pid) is True
+        _run(_wait_backend_gone(urls, second_pid))
+
+        _execute(
+            urls,
+            "DELETE FROM private.ota_test_precommit_delay WHERE session_id = $1",
+            session_id,
+        )
+        continued = _state(urls, session_id)["runner"]
+        assert continued["runner_state"] == "RUNNING", continued
+        _wait_for_runner_progress(
+            urls,
+            session_id,
+            first_sim,
+            timeout=20.0,
+            context="after a telemetry query was cut twice at one simulated second",
+        )
+        finished = _wait_for_all_finished(
+            urls, [session_id], timeout=60.0, context="after a pre-update connection cut"
+        )
+        assert finished[session_id]["summary"]["observed_outcome"] == "COMPLETED"
+        kinds = [event["event_type"] for event in _events_of(urls, session_id)]
+        assert "RESTART_PAUSED" not in kinds
+        assert "runner: paused" not in log_path.read_text(encoding="utf-8", errors="replace")
+
+        server.stop()
+        _run(_run_references(urls, [UUID(reference_id)]))
+        assert _semantic(urls, session_id) == _semantic(urls, UUID(reference_id))
+        log = log_path.read_text(encoding="utf-8", errors="replace")
+        assert "Task exception was never retrieved" not in log
+        assert "runner: task failed" not in log
+    finally:
+        client.close()
+        server.stop()
+        if installed:
+            with contextlib.suppress(Exception):
+                _execute(urls, DROP_PRECOMMIT_CUT_DDL)
