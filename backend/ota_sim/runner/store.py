@@ -33,6 +33,11 @@ from ota_sim.persistence.events import (
 )
 from ota_sim.persistence.pools import ApplicationPool
 from ota_sim.runner.config import CHECKPOINT_SCHEMA_VERSION, CONFIG_SCHEMA_VERSION
+from ota_sim.runner.db import (
+    app_transaction,
+    emit_runner_log,
+    event_log_fits,
+)
 from ota_sim.runner.state import RunnerState, RunnerStatus
 from ota_sim.simulation.config import SimulationConfig
 from ota_sim.simulation.edges import StageTransition
@@ -812,6 +817,33 @@ async def resume_session_transaction(
             return state
         if state.state not in {RunnerStatus.OPERATOR_PAUSED, RunnerStatus.RESTART_PAUSED}:
             raise SessionConflict()
+        from ota_sim.persistence.events import SessionResumedPayload, append_event
+
+        if not await event_log_fits(conn, session_id, int(row["last_event_id"])):
+            # The event log cannot accept a SESSION_RESUMED id. Accept the resume
+            # call, but leave the session taken out with the unreadable reason and
+            # write no event into a log whose numbers do not fit.
+            await conn.execute(
+                text(
+                    "UPDATE runner.runner_states SET runner_state = 'RESTART_PAUSED', "
+                    "pause_reason = 'STATE_UNREADABLE' WHERE session_id = :session_id"
+                ),
+                {"session_id": session_id},
+            )
+            if state.state is not RunnerStatus.RESTART_PAUSED:
+                emit_runner_log(
+                    "paused",
+                    session_id=session_id,
+                    sim_ms=state.sim_ms,
+                    reason=RestartReason.STATE_UNREADABLE.value,
+                    error=StateUnreadable("event cursor mismatch"),
+                )
+            return state.model_copy(
+                update={
+                    "state": RunnerStatus.RESTART_PAUSED,
+                    "pause_reason": RestartReason.STATE_UNREADABLE.value,
+                }
+            )
         await conn.execute(
             text(
                 "UPDATE runner.runner_states SET runner_state = 'RUNNING', "
@@ -819,8 +851,6 @@ async def resume_session_transaction(
             ),
             {"session_id": session_id, "epoch": owner_epoch},
         )
-        from ota_sim.persistence.events import SessionResumedPayload, append_event
-
         await append_event(
             conn,
             session_id,
@@ -925,7 +955,7 @@ async def load_runtime(
     unreadable and the caller should pause with STATE_UNREADABLE.
     """
 
-    async with pool.begin() as conn:
+    async with app_transaction(pool) as conn:
         row = (
             (
                 await conn.execute(
@@ -1105,6 +1135,8 @@ async def load_runtime(
                 reports=accepted_reports,
             )
             sequencer = ObservationSequencer.restore(checkpoint["delivery_state"])
+            if len(accepted_reports) != sequencer.delivered_count:
+                raise StateUnreadable("accepted report count differs from the delivery memory")
             # The live engine only ever ingested accepted reports. Late audit rows that
             # are stored without reaching it must not change its write-only counters on
             # restore; restore itself still applies the same acceptance rule for every
@@ -1191,7 +1223,7 @@ async def commit_next_tick(pool: ApplicationPool, runtime: SessionRuntime) -> Wr
     """Advance one tick, reserve its event range and commit it atomically."""
 
     plan = plan_next_tick(runtime)
-    async with pool.begin() as conn:
+    async with app_transaction(pool) as conn:
         reserved = await _reserve(
             conn,
             runtime.session_id,
@@ -1209,10 +1241,11 @@ async def mark_restart_paused(
     session_id: UUID,
     owner_epoch: int,
     reason: RestartReason,
+    error: BaseException | None = None,
 ) -> bool:
     """Pause a still-RUNNING session owned by this epoch with one reason event."""
 
-    async with pool.begin() as conn:
+    async with app_transaction(pool) as conn:
         owner = (
             await conn.execute(text("SELECT epoch FROM runner.runner_ownership FOR SHARE"))
         ).scalar_one_or_none()
@@ -1222,7 +1255,7 @@ async def mark_restart_paused(
             (
                 await conn.execute(
                     text(
-                        "SELECT session_id, runner_state, sim_ms, owner_epoch "
+                        "SELECT session_id, runner_state, sim_ms, owner_epoch, last_event_id "
                         "FROM runner.runner_states WHERE session_id = :session_id FOR UPDATE"
                     ),
                     {"session_id": session_id},
@@ -1239,19 +1272,43 @@ async def mark_restart_paused(
             return False
         from ota_sim.persistence.events import RestartPausedPayload, append_event
 
-        await append_event(
-            conn,
-            session_id,
-            RestartPausedPayload(reason=reason),
-            sim_ms=int(row["sim_ms"]),
-        )
-        await conn.execute(
-            text(
-                "UPDATE runner.runner_states SET runner_state = 'RESTART_PAUSED', "
-                "pause_reason = :reason WHERE session_id = :session_id"
-            ),
-            {"session_id": session_id, "reason": reason.value},
-        )
+        sim_ms = int(row["sim_ms"])
+        if await event_log_fits(conn, session_id, int(row["last_event_id"])):
+            await append_event(
+                conn,
+                session_id,
+                RestartPausedPayload(reason=reason),
+                sim_ms=sim_ms,
+            )
+            paused_reason = reason.value
+            await conn.execute(
+                text(
+                    "UPDATE runner.runner_states SET runner_state = 'RESTART_PAUSED', "
+                    "pause_reason = :reason WHERE session_id = :session_id"
+                ),
+                {"session_id": session_id, "reason": paused_reason},
+            )
+        else:
+            # The event cursor does not fit this log. The session is still taken
+            # out, with the unreadable reason and without writing an event number
+            # into a log it does not match; the rest of its rows stay unchanged.
+            paused_reason = RestartReason.STATE_UNREADABLE.value
+            await conn.execute(
+                text(
+                    "UPDATE runner.runner_states SET runner_state = 'RESTART_PAUSED', "
+                    "pause_reason = :reason WHERE session_id = :session_id"
+                ),
+                {"session_id": session_id, "reason": paused_reason},
+            )
+            if error is None:
+                error = StateUnreadable("event cursor mismatch")
+    emit_runner_log(
+        "paused",
+        session_id=session_id,
+        sim_ms=sim_ms,
+        reason=paused_reason,
+        error=error,
+    )
     return True
 
 

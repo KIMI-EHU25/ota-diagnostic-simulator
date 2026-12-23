@@ -174,10 +174,13 @@ refuse a database whose name does not end in `_test` and fail (not skip) when un
 `./scripts/check-m1.sh` runs the no-database suite; `./scripts/check.sh` runs the static
 checks and all tests with the disposable database. The long real-process kill/restart and
 database-crash tests are marked `runner_process`; `./scripts/check.sh` includes them, while
-the normal CI backend job excludes them with `-m "not runner_process"` and a dedicated
-`runner-process` job runs them against PostgreSQL 16.14. The GitHub Actions workflow also
-runs the migration/seed sequence twice and all frontend checks; the hosted result is not
-visible from this environment.
+the normal CI backend job excludes them with `-m "not runner_process"`. The dedicated
+`runner-process` job pins `ubuntu-24.04` (whose PostgreSQL 16 programs are in
+`/usr/lib/postgresql/16/bin`), adds that directory to `PATH`, and uses
+`scripts/test-db.sh` rather than a service container, because the crash test must run
+`pg_ctl` against the same local data directory. The GitHub Actions workflow also runs the
+migration/seed sequence twice and all frontend checks; the hosted result is not visible
+from this environment.
 
 ## API boundary
 

@@ -18,6 +18,12 @@ from ota_sim.runner.config import (
     OWNERSHIP_BUSY_TIMEOUT_SECONDS,
     OWNERSHIP_LOCK_KEY,
 )
+from ota_sim.runner.db import (
+    TakeoverFailure,
+    emit_runner_log,
+    event_log_fits,
+)
+from ota_sim.runner.store import StateUnreadable
 
 
 class OwnershipBusy(RuntimeError):
@@ -31,6 +37,7 @@ async def take_over(pool: ApplicationPool, reason: RestartReason) -> int:
     session, and no checkpoint of a non-RUNNING session, is touched.
     """
 
+    paused_lines: list[tuple[object, int, str, BaseException | None]] = []
     async with pool.begin() as conn:
         epoch_row = (
             await conn.execute(text("SELECT epoch FROM runner.runner_ownership FOR UPDATE"))
@@ -46,7 +53,7 @@ async def take_over(pool: ApplicationPool, reason: RestartReason) -> int:
             (
                 await conn.execute(
                     text(
-                        "SELECT session_id, sim_ms FROM runner.runner_states "
+                        "SELECT session_id, sim_ms, last_event_id FROM runner.runner_states "
                         "WHERE runner_state = 'RUNNING' ORDER BY session_id FOR UPDATE"
                     )
                 )
@@ -56,20 +63,52 @@ async def take_over(pool: ApplicationPool, reason: RestartReason) -> int:
         )
         for row in rows:
             session_id = row["session_id"]
-            await append_event(
-                conn,
-                session_id,
-                RestartPausedPayload(reason=reason),
-                sim_ms=int(row["sim_ms"]),
-            )
-            await conn.execute(
-                text(
-                    "UPDATE runner.runner_states SET runner_state = 'RESTART_PAUSED', "
-                    "pause_reason = :reason, owner_epoch = :epoch "
-                    "WHERE session_id = :session_id"
-                ),
-                {"session_id": session_id, "reason": reason.value, "epoch": new_epoch},
-            )
+            sim_ms = int(row["sim_ms"])
+            if not await event_log_fits(conn, session_id, int(row["last_event_id"])):
+                # This one session is unreadable; do not append an event number to a
+                # log it cannot fit. Only the runner state and pause reason change.
+                await conn.execute(
+                    text(
+                        "UPDATE runner.runner_states SET runner_state = 'RESTART_PAUSED', "
+                        "pause_reason = 'STATE_UNREADABLE' WHERE session_id = :session_id"
+                    ),
+                    {"session_id": session_id},
+                )
+                paused_lines.append(
+                    (
+                        session_id,
+                        sim_ms,
+                        "STATE_UNREADABLE",
+                        StateUnreadable("event cursor mismatch"),
+                    )
+                )
+                continue
+            try:
+                await append_event(
+                    conn,
+                    session_id,
+                    RestartPausedPayload(reason=reason),
+                    sim_ms=sim_ms,
+                )
+                await conn.execute(
+                    text(
+                        "UPDATE runner.runner_states SET runner_state = 'RESTART_PAUSED', "
+                        "pause_reason = :reason, owner_epoch = :epoch "
+                        "WHERE session_id = :session_id"
+                    ),
+                    {"session_id": session_id, "reason": reason.value, "epoch": new_epoch},
+                )
+            except Exception as error:
+                raise TakeoverFailure(session_id, sim_ms, error) from error
+            paused_lines.append((session_id, sim_ms, reason.value, None))
+    for session_id, sim_ms, pause_reason, error in paused_lines:
+        emit_runner_log(
+            "paused",
+            session_id=session_id,
+            sim_ms=sim_ms,
+            reason=pause_reason,
+            error=error,
+        )
     return new_epoch
 
 

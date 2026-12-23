@@ -62,12 +62,40 @@ reason `STATE_UNREADABLE`.
 
 ## One session fails while others continue
 
-- A connection whose SQLAlchemy state reports `connection_invalidated` is treated as an
-  unusable connection: read back, pause briefly, continue; the lock watcher decides when
+- Failures are classified by **where** they happened: no connection could be obtained
+  (opening the transaction, including "too many connections" or a pool timeout), or the
+  connection was found unusable (`connection_invalidated` during the operation or COMMIT).
+  Neither ever counts as a session error, in load, tick, read-back or pause. While the
+  ownership lock connection lives, the task reads back and retries after a short pause;
+  the session continues by itself for any outage length. The lock watcher decides when
   ownership is lost.
 - Any other tick error is read back once and the same second is attempted again. If it
   fails again at the same second, only that session becomes `RESTART_PAUSED` with reason
   `SESSION_ERROR`; other sessions continue and the process stays alive.
+- A damaged checkpoint or log takes out only that session: a RUNNING session whose
+  `last_event_id` does not name the exact contiguous event log is paused by takeover as
+  `RESTART_PAUSED` / `STATE_UNREADABLE` without writing an event whose number does not fit
+  and with its other rows unchanged; other RUNNING sessions are taken over normally. A
+  resume answers 200 and leaves such a session in that state. Deleting an accepted report
+  row (the accepted report count no longer equals the delivery memory's `delivered_count`)
+  is also `STATE_UNREADABLE`; late and repeated audit rows are not accepted reports and do
+  not trigger it.
+
+## Operator log lines
+
+Every pause by the runner and every failed takeover writes one safe stderr line containing
+only identity, second, reason, error kind and SQLSTATE — never SQL, a bind parameter, a
+driver message, a trigger message, a URL, seed or hidden state:
+
+```
+runner: paused session_id=<uuid> sim_ms=<int> reason=<BACKEND_RESTART|DATABASE_LOST|SESSION_ERROR|STATE_UNREADABLE> error=<ClassName|none> sqlstate=<5 chars|none>
+runner: takeover failed session_id=<uuid|none> sim_ms=<int|none> reason=<...> error=<ClassName> sqlstate=<...>
+```
+
+The normal takeover records one `paused` line per paused session after its transaction
+commits. A `SESSION_ERROR` line carries the error kind and SQLSTATE of the failing
+operation (for example a raising trigger is `RaiseError` / `P0001`); it carries no trigger
+message. A task must never end with an unretrieved asyncio exception.
 
 ## Full-check commands
 
@@ -79,5 +107,9 @@ Use only a disposable `_test` database (never port 5432):
 ./scripts/test-db.sh uv run --frozen pytest -m runner_process -o addopts=""
 ```
 
-The normal backend CI job excludes the long process tests; the dedicated
-`runner-process` CI job runs them against a disposable PostgreSQL 16.14 service.
+The normal backend CI job excludes the long process tests. The dedicated
+`runner-process` CI job has no PostgreSQL service container: it pins `ubuntu-24.04`,
+puts the runner image's PostgreSQL 16 programs (`/usr/lib/postgresql/16/bin`) on `PATH`,
+and runs `scripts/test-db.sh` so the database crash test can stop and restart the same
+local cluster. The job was exercised as a normal user in an Ubuntu 24.04 container with
+PostgreSQL 16.16; the hosted machine itself has not been run from here.

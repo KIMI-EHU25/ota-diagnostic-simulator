@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import logging
 import time
 from uuid import UUID
 
@@ -15,6 +14,11 @@ from ota_sim.persistence.pools import ApplicationPool, TechnicianPool
 from ota_sim.runner.config import (
     LOCK_CHECK_INTERVAL_SECONDS,
     TASK_SWEEP_INTERVAL_SECONDS,
+)
+from ota_sim.runner.db import (
+    ConnectionLayerError,
+    TakeoverFailure,
+    emit_runner_log,
 )
 from ota_sim.runner.ownership import OwnershipLock, take_over
 from ota_sim.runner.state import RunnerState
@@ -29,8 +33,6 @@ from ota_sim.runner.store import (
     resume_session_transaction,
     start_session_transaction,
 )
-
-logger = logging.getLogger("ota_sim.runner")
 
 
 class RunnerUnavailable(RuntimeError):
@@ -120,8 +122,25 @@ class RunnerSupervisor:
                     epoch = await take_over(self.app_pool, pending_reason)
                 except asyncio.CancelledError:
                     raise
+                except TakeoverFailure as error:
+                    emit_runner_log(
+                        "takeover failed",
+                        session_id=error.session_id,
+                        sim_ms=error.sim_ms,
+                        reason=pending_reason.value,
+                        error=error.cause,
+                    )
+                    await self._lock.release()
+                    await self._wait(1.0)
+                    continue
                 except Exception as error:
-                    logger.warning("runner takeover failed: %s", type(error).__name__)
+                    emit_runner_log(
+                        "takeover failed",
+                        session_id=None,
+                        sim_ms=None,
+                        reason=pending_reason.value,
+                        error=error,
+                    )
                     await self._lock.release()
                     await self._wait(1.0)
                     continue
@@ -191,6 +210,17 @@ class RunnerSupervisor:
         def _finished(done: asyncio.Task[None], sid: UUID = session_id) -> None:
             if self._tasks.get(sid) is done:
                 self._tasks.pop(sid, None)
+            if not done.cancelled():
+                with contextlib.suppress(BaseException):
+                    uncaught = done.exception()
+                    if uncaught is not None:
+                        emit_runner_log(
+                            "task failed",
+                            session_id=sid,
+                            sim_ms=None,
+                            reason="TASK_ERROR",
+                            error=uncaught,
+                        )
 
         task.add_done_callback(_finished)
 
@@ -209,23 +239,63 @@ class RunnerSupervisor:
                 timeout=2.0,
             )
 
+    @staticmethod
+    def _connection_failure(error: BaseException) -> bool:
+        """A failure to obtain a connection, or a connection the server invalidated.
+
+        Decided by the stage of the operation and the connection state, never by a
+        class-name list: the transaction helper reports acquisition separately.
+        """
+
+        return isinstance(error, ConnectionLayerError) or _connection_invalidated(error)
+
+    async def _pause_session(
+        self,
+        session_id: UUID,
+        epoch: int,
+        reason: RestartReason,
+        error: BaseException | None = None,
+    ) -> None:
+        """Try to pause this session; a connection failure never becomes a session error."""
+
+        try:
+            await mark_restart_paused(
+                self.app_pool,
+                session_id=session_id,
+                owner_epoch=epoch,
+                reason=reason,
+                error=error,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as pause_error:
+            if self._connection_failure(pause_error):
+                await self._wait(0.2)
+            else:
+                emit_runner_log(
+                    "task failed",
+                    session_id=session_id,
+                    sim_ms=None,
+                    reason="PAUSE_ERROR",
+                    error=pause_error,
+                )
+                await self._wait(0.1)
+
     async def _run_session(self, session_id: UUID) -> None:
         runtime = None
         failed_at: int | None = None
         retried_after_failure = False
         load_failures = 0
+        last_error: BaseException | None = None
         epoch = self.epoch
         try:
             while not self._stop.is_set() and self.ready:
                 if runtime is None:
                     try:
                         loaded = await load_runtime(self.app_pool, session_id, expected_epoch=epoch)
-                    except StateUnreadable:
-                        await mark_restart_paused(
-                            self.app_pool,
-                            session_id=session_id,
-                            owner_epoch=epoch,
-                            reason=RestartReason.STATE_UNREADABLE,
+                    except StateUnreadable as error:
+                        await self._pause_session(
+                            session_id, epoch, RestartReason.STATE_UNREADABLE, error
                         )
                         return
                     except SessionNotFound:
@@ -233,16 +303,14 @@ class RunnerSupervisor:
                     except asyncio.CancelledError:
                         raise
                     except Exception as error:
-                        if _connection_invalidated(error):
+                        if self._connection_failure(error):
                             await self._wait(0.2)
                             continue
                         load_failures += 1
+                        last_error = error
                         if load_failures >= 2:
-                            await mark_restart_paused(
-                                self.app_pool,
-                                session_id=session_id,
-                                owner_epoch=epoch,
-                                reason=RestartReason.SESSION_ERROR,
+                            await self._pause_session(
+                                session_id, epoch, RestartReason.SESSION_ERROR, error
                             )
                             return
                         await self._wait(0.1)
@@ -254,11 +322,8 @@ class RunnerSupervisor:
                     if failed_at is not None:
                         if runtime.sim_ms == failed_at:
                             if retried_after_failure:
-                                await mark_restart_paused(
-                                    self.app_pool,
-                                    session_id=session_id,
-                                    owner_epoch=epoch,
-                                    reason=RestartReason.SESSION_ERROR,
+                                await self._pause_session(
+                                    session_id, epoch, RestartReason.SESSION_ERROR, last_error
                                 )
                                 return
                             retried_after_failure = True
@@ -282,31 +347,27 @@ class RunnerSupervisor:
                 except Exception as error:
                     failed_sim = runtime.sim_ms
                     runtime = None
-                    if _connection_invalidated(error):
+                    last_error = error
+                    if self._connection_failure(error):
                         await self._wait(0.2)
                         continue
                     try:
                         loaded = await load_runtime(self.app_pool, session_id, expected_epoch=epoch)
                     except asyncio.CancelledError:
                         raise
-                    except StateUnreadable:
-                        await mark_restart_paused(
-                            self.app_pool,
-                            session_id=session_id,
-                            owner_epoch=epoch,
-                            reason=RestartReason.STATE_UNREADABLE,
+                    except StateUnreadable as read_unreadable:
+                        await self._pause_session(
+                            session_id, epoch, RestartReason.STATE_UNREADABLE, read_unreadable
                         )
                         return
                     except Exception as read_error:
-                        if _connection_invalidated(read_error):
+                        if self._connection_failure(read_error):
                             await self._wait(0.2)
                             continue
+                        last_error = read_error
                         if retried_after_failure:
-                            await mark_restart_paused(
-                                self.app_pool,
-                                session_id=session_id,
-                                owner_epoch=epoch,
-                                reason=RestartReason.SESSION_ERROR,
+                            await self._pause_session(
+                                session_id, epoch, RestartReason.SESSION_ERROR, read_error
                             )
                             return
                         retried_after_failure = True
@@ -318,11 +379,8 @@ class RunnerSupervisor:
                     runtime = loaded.runtime
                     if runtime.sim_ms == failed_sim:
                         if retried_after_failure:
-                            await mark_restart_paused(
-                                self.app_pool,
-                                session_id=session_id,
-                                owner_epoch=epoch,
-                                reason=RestartReason.SESSION_ERROR,
+                            await self._pause_session(
+                                session_id, epoch, RestartReason.SESSION_ERROR, error
                             )
                             return
                         retried_after_failure = True
@@ -341,6 +399,22 @@ class RunnerSupervisor:
             runtime = None
             await self._best_effort_readback(session_id)
             raise
+        except Exception as error:
+            runtime = None
+            emit_runner_log(
+                "task failed",
+                session_id=session_id,
+                sim_ms=None,
+                reason="TASK_ERROR",
+                error=error,
+            )
+
+    async def confirm_ownership(self) -> bool:
+        """Confirm the ownership lock right now; a readiness 200 must have this true."""
+
+        if not self.ready or self._lock is None:
+            return False
+        return await self._lock.ping()
 
     # ------------------------------------------------------------------ API operations
 

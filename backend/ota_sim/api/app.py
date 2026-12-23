@@ -31,6 +31,7 @@ from ota_sim.runner.store import (
     SessionConflict,
     SessionNotFound,
     StaleOwner,
+    StateUnreadable,
 )
 
 _ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
@@ -148,6 +149,11 @@ def create_app(app_pool: ApplicationPool, technician_pool: TechnicianPool) -> Fa
         if not runner.ready:
             raise ApiError(503, "DATABASE_UNAVAILABLE")
         await readiness.check_ready(app_pool, technician_pool)
+        # The lock connection may have died since runner.ready was last refreshed
+        # (the supervisor checks every 250 ms). A 200 must mean ownership is true
+        # at the time of the answer, so confirm it now as the final check.
+        if not await runner.confirm_ownership():
+            raise ApiError(503, "DATABASE_UNAVAILABLE")
         return schemas.ReadyOut(status="ready")
 
     @app.get(
@@ -308,6 +314,12 @@ def create_app(app_pool: ApplicationPool, technician_pool: TechnicianPool) -> Fa
             await runner.start_session(session_id)
         except SessionNotFound:
             raise ApiError.not_found() from None
+        except StateUnreadable:
+            raise ApiError(
+                409,
+                "CONFLICT",
+                message="The session cannot be started because its stored state cannot be read.",
+            ) from None
         except (SessionConflict, StaleOwner):
             raise ApiError(409, "CONFLICT") from None
         except RunnerUnavailable:

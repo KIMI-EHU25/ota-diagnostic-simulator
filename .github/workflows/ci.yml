@@ -48,26 +48,17 @@ jobs:
       - name: Full test suite with PostgreSQL 16.14 and coverage
         run: uv run --frozen pytest -m "not runner_process" --cov=ota_sim --cov-report=term-missing
 
+  # The database-crash test stops the temporary cluster with pg_ctl and starts it again
+  # on the same data directory, so PostgreSQL must run on the runner itself, not in a
+  # service container.  A service container cannot be stopped or inspected by pg_ctl.
+  # ubuntu-24.04 is pinned because that runner image ships PostgreSQL 16 in
+  # /usr/lib/postgresql/16/bin (service disabled by default); ubuntu-latest is Ubuntu
+  # 26.04 and ships PostgreSQL 18 instead.
+  # scripts/test-db.sh starts its own disposable cluster from those programs on a free
+  # loopback port (never 5432) and exports the OTA_* URLs for the test command.
   runner-process:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
-    services:
-      postgres:
-        image: postgres:16.14@sha256:95206741a5b214807675e14165369d05b93a9cf692223b616d07cca227e74b0b
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-    env:
-      OTA_BOOTSTRAP_DATABASE_URL: postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/postgres
-      OTA_MIGRATION_DATABASE_URL: postgresql+asyncpg://ota_owner:pw_ota_owner@127.0.0.1:5432/ota_runner_ci_test
-      OTA_DATABASE_URL: postgresql+asyncpg://ota_app:pw_ota_app@127.0.0.1:5432/ota_runner_ci_test
-      OTA_TECHNICIAN_DATABASE_URL: postgresql+asyncpg://ota_technician:pw_ota_technician@127.0.0.1:5432/ota_runner_ci_test
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -76,8 +67,16 @@ jobs:
         run: pip install uv==0.12.3
       - name: Sync frozen dependencies
         run: uv sync --frozen
+      - name: Put the runner image's PostgreSQL 16 programs on PATH
+        run: |
+          test -x /usr/lib/postgresql/16/bin/pg_ctl
+          /usr/lib/postgresql/16/bin/pg_ctl --version | grep -E '\(PostgreSQL\) 16\.'
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
       - name: Real-process kill, restart and database-crash recovery tests
-        run: uv run --frozen pytest -m runner_process -o addopts=""
+        run: |
+          test "$(command -v pg_ctl)" = /usr/lib/postgresql/16/bin/pg_ctl
+          pg_ctl --version
+          ./scripts/test-db.sh uv run --frozen pytest -m runner_process -o addopts=""
 
   migration:
     runs-on: ubuntu-latest
