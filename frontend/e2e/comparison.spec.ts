@@ -1,0 +1,478 @@
+import { expect, test } from '@playwright/test';
+import {
+  activeName,
+  cell,
+  codesAtBarrier,
+  columnSnapshot,
+  conclusions,
+  dockTop,
+  endOutcomes,
+  endTitle,
+  gotoReady,
+  headerCodes,
+  nextCheckFor,
+  thresholdTextFor,
+  trackConsole,
+  tabUntil,
+  trackRequests,
+  uncertaintyFor,
+  waitForPlaying,
+} from './support/ui';
+
+const BARRIER_HEADING = 'All three owners last saw 50 %, under three different conditions';
+const END_HEADING = 'One failed, one completed and one unconfirmed';
+const AT_400_HEADING = 'All three owners report 50 %, and no finding is open.';
+
+function outcomeCode(outcome: string): string {
+  const found = Object.entries(endOutcomes()).find(([, value]) => value === outcome);
+  if (!found) throw new Error(`no vehicle ended ${outcome}`);
+  return found[0];
+}
+
+test('opens at the 600 s barrier paused with three conclusions and the required numbers', async ({
+  page,
+}) => {
+  const consoleErrors = trackConsole(page);
+  await gotoReady(page);
+
+  await expect(page.locator('h1')).toHaveText(BARRIER_HEADING);
+  await expect(page.locator('main')).toHaveAttribute('data-playback', 'paused');
+  const codes = codesAtBarrier();
+  const stall = codes.DOWNLOAD_STALLED;
+  const mismatch = codes.PROGRESS_REPORTING_MISMATCH;
+  const stale = codes.TELEMETRY_STALE;
+
+  await expect(page.locator('thead th.vehicle-head[data-vehicle]')).toHaveCount(3);
+  expect(await conclusions(page)).toEqual({
+    [stall]: 'Download stalled',
+    [mismatch]: 'Display behind the download',
+    [stale]: 'No current reports',
+  });
+
+  // The stalled vehicle: fresh reports, zero throughput, no retained-byte progress.
+  await expect(cell(page, stall, 'conclusion')).toContainText(
+    'No new bytes for 200 s, while reports keep arriving.',
+  );
+  await expect(cell(page, stall, 'conclusion')).toContainText('High severity, since t = 400 s');
+  await expect(cell(page, stall, 'owner')).toContainText('50 %');
+  await expect(cell(page, stall, 'received')).toContainText('50 %');
+  await expect(cell(page, stall, 'received')).toContainText('500 of 1,000 MB');
+  await expect(cell(page, stall, 'moving')).toContainText('0 Mbps');
+  await expect(cell(page, stall, 'moving')).toContainText('No time estimate');
+  await expect(cell(page, stall, 'age')).toContainText('0 s');
+  await expect(cell(page, stall, 'last')).toContainText('Downloading');
+  await expect(cell(page, stall, 'last')).toContainText('Connected');
+  await expect(cell(page, stall, 'moving')).toHaveAttribute('data-key-evidence', 'true');
+  await expect(cell(page, stall, 'moving')).not.toHaveClass(/is-unknown/);
+
+  // The display-mismatch vehicle: the two progresses have different numbers and bars.
+  await expect(cell(page, mismatch, 'conclusion')).toContainText(
+    '75 % received, 50 % displayed, still downloading.',
+  );
+  await expect(cell(page, mismatch, 'conclusion')).toContainText(
+    'Medium severity, since t = 485 s',
+  );
+  await expect(cell(page, mismatch, 'owner')).toContainText('50 %');
+  await expect(cell(page, mismatch, 'received')).toContainText('75 %');
+  await expect(cell(page, mismatch, 'received')).toContainText('750 of 1,000 MB');
+  await expect(cell(page, mismatch, 'moving')).toContainText('10 Mbps');
+  await expect(cell(page, mismatch, 'moving')).toContainText('About 200 s of download left');
+  await expect(cell(page, mismatch, 'received')).toHaveAttribute('data-key-evidence', 'true');
+  await expect(cell(page, mismatch, 'received')).toContainText('Key evidence');
+
+  // The missing-telemetry vehicle: nothing current may look like zero or like a measurement.
+  await expect(cell(page, stale, 'conclusion')).toContainText(
+    'Last report 200 s old. Present state unknown.',
+  );
+  await expect(cell(page, stale, 'conclusion')).toContainText('Medium severity, since t = 415 s');
+  await expect(cell(page, stale, 'owner')).toContainText('Unknown now');
+  await expect(cell(page, stale, 'owner')).toContainText('was 50 % at t = 400 s');
+  await expect(cell(page, stale, 'received')).toContainText('Unknown now');
+  await expect(cell(page, stale, 'received')).toContainText('was 50 %, 500 MB at t = 400 s');
+  await expect(cell(page, stale, 'moving')).toContainText('Unknown now');
+  await expect(cell(page, stale, 'moving')).toContainText('was 10 Mbps at t = 400 s');
+  await expect(cell(page, stale, 'moving')).not.toContainText(/\b0 Mbps/);
+  await expect(cell(page, stale, 'moving')).not.toContainText('—');
+  await expect(cell(page, stale, 'age')).toContainText('200 s');
+  await expect(cell(page, stale, 'age')).toContainText('Received at t = 400 s');
+  await expect(cell(page, stale, 'last')).toContainText('Unknown now');
+  await expect(cell(page, stale, 'last')).toContainText('was Downloading at t = 400 s');
+  await expect(cell(page, stale, 'age')).toHaveAttribute('data-key-evidence', 'true');
+  for (const row of ['owner', 'received', 'moving', 'age', 'last']) {
+    await expect(cell(page, stale, row)).toHaveClass(/is-unknown/);
+  }
+
+  // Exactly one key-evidence cell per vehicle column, on the row the code chooses.
+  await expect(page.locator('[data-key-evidence="true"]')).toHaveCount(3);
+
+  const captions = await page.locator('figure.trace figcaption').allTextContents();
+  expect(captions).toHaveLength(3);
+  expect(captions.find((text) => text.includes(stale))).toContain('unknown');
+  expect(consoleErrors).toEqual([]);
+});
+
+test('at 400 s all three report the same values and no finding is open', async ({ page }) => {
+  await gotoReady(page);
+  await page.getByRole('button', { name: '400 s', exact: true }).click();
+  await expect(page.locator('h1')).toHaveText(AT_400_HEADING);
+  await expect(page.locator('main')).toHaveAttribute('data-playback', 'paused');
+
+  const codes = await headerCodes(page);
+  expect(codes).toHaveLength(3);
+  expect(await conclusions(page)).toEqual(
+    Object.fromEntries(codes.map((code) => [code, 'No abnormal observation'])),
+  );
+  for (const code of codes) {
+    await expect(cell(page, code, 'owner')).toContainText('50 %');
+    await expect(cell(page, code, 'received')).toContainText('50 %');
+    await expect(cell(page, code, 'received')).toContainText('500 of 1,000 MB');
+    await expect(cell(page, code, 'moving')).toContainText('10 Mbps');
+    await expect(cell(page, code, 'age')).toContainText('0 s');
+    await expect(cell(page, code, 'last')).toContainText('Downloading');
+    await expect(cell(page, code, 'conclusion')).toContainText(
+      'Fresh reports, and no rule is met.',
+    );
+  }
+  await expect(page.locator('[data-key-evidence="true"]')).toHaveCount(0);
+  const tableText = await page.locator('table.matrix').innerText();
+  for (const title of ['Download stalled', 'Display behind the download', 'No current reports']) {
+    expect(tableText).not.toContain(title);
+  }
+  await expect(page.locator('thead th.vehicle-head')).toHaveCount(3);
+});
+
+test('nothing after 600 s is shown or requested; end and going back hide it again', async ({
+  page,
+  context,
+}) => {
+  const requests = trackRequests(page);
+  await gotoReady(page);
+  expect(requests.some((url) => url.includes('/recording/part-2.json'))).toBe(false);
+  const beforeEnd = await page.locator('body').innerText();
+  for (const future of [
+    'Unconfirmed',
+    'Completed, confirmed',
+    'Failed, confirmed',
+    'TRANSFER_TIMEOUT',
+    '1055',
+    '1,055',
+  ]) {
+    expect(beforeEnd).not.toContain(future);
+  }
+  expect(await page.locator('[data-row="trace"] svg').count()).toBe(3);
+
+  await page.getByRole('button', { name: 'End', exact: true }).click();
+  await expect(page.locator('h1')).toHaveText(END_HEADING);
+  expect(requests.some((url) => url.includes('/recording/part-2.json'))).toBe(true);
+  await expect(page.locator('main')).toHaveAttribute('data-playback', 'ended');
+
+  const outcomes = endOutcomes();
+  const actual = await conclusions(page);
+  for (const [code, outcome] of Object.entries(outcomes)) {
+    expect(actual[code]).toBe(endTitle(outcome));
+  }
+  const failed = outcomeCode('FAILED');
+  const completed = outcomeCode('COMPLETED');
+  const unconfirmed = outcomeCode('UNCONFIRMED');
+  await expect(cell(page, failed, 'conclusion')).toContainText('TRANSFER_TIMEOUT');
+  await expect(cell(page, failed, 'conclusion')).toContainText('at t = 700 s');
+  await expect(cell(page, failed, 'last')).toContainText('Failed');
+  await expect(cell(page, failed, 'last')).toContainText('TRANSFER_TIMEOUT');
+  await expect(cell(page, failed, 'last')).toHaveAttribute('data-key-evidence', 'true');
+  await expect(cell(page, completed, 'conclusion')).toContainText('version SYN-1.5.0');
+  await expect(cell(page, completed, 'conclusion')).toContainText('at t = 1055 s');
+  await expect(cell(page, completed, 'last')).toContainText('Completed');
+  await expect(cell(page, completed, 'last')).toHaveAttribute('data-key-evidence', 'true');
+  await expect(cell(page, unconfirmed, 'conclusion')).toContainText(
+    'The run ended without a confirming report. This is neither success nor failure.',
+  );
+  await expect(cell(page, unconfirmed, 'owner')).toContainText('Unknown now');
+  await expect(cell(page, unconfirmed, 'moving')).toContainText('Unknown now');
+  await expect(cell(page, unconfirmed, 'age')).toContainText('655 s');
+  await expect(cell(page, unconfirmed, 'age')).toContainText('Received at t = 400 s');
+  await expect(cell(page, unconfirmed, 'age')).toHaveAttribute('data-key-evidence', 'true');
+
+  await page.getByRole('button', { name: '600 s', exact: true }).click();
+  await expect(page.locator('h1')).toHaveText(BARRIER_HEADING);
+  const backAt600 = await page.locator('body').innerText();
+  expect(backAt600).not.toContain('Unconfirmed');
+  expect(backAt600).not.toContain('Completed, confirmed');
+  expect(backAt600).not.toContain('TRANSFER_TIMEOUT');
+  const tableBack600 = await page.locator('table.matrix').innerText();
+
+  const fresh = await context.newPage();
+  const freshRequests = trackRequests(fresh);
+  await gotoReady(fresh);
+  const tableFresh600 = await fresh.locator('table.matrix').innerText();
+  expect(tableBack600).toBe(tableFresh600);
+  expect(freshRequests.some((url) => url.includes('/recording/part-2.json'))).toBe(false);
+
+  await page.getByRole('button', { name: '400 s', exact: true }).click();
+  await expect(page.locator('h1')).toHaveText(AT_400_HEADING);
+  const tableBack400 = await page.locator('table.matrix').innerText();
+  await fresh.getByRole('button', { name: '400 s', exact: true }).click();
+  await expect(fresh.locator('h1')).toHaveText(AT_400_HEADING);
+  expect(tableBack400).toBe(await fresh.locator('table.matrix').innerText());
+  await fresh.close();
+});
+
+test('all six vehicle orders keep each vehicle intact and label the right column', async ({
+  page,
+}) => {
+  await gotoReady(page);
+  const codes = await headerCodes(page);
+  const baseline = Object.fromEntries(
+    await Promise.all(codes.map(async (code) => [code, await columnSnapshot(page, code)])),
+  );
+  const seenOrders: string[] = [];
+  for (let step = 0; step < 6; step += 1) {
+    const order = await headerCodes(page);
+    seenOrders.push(order.join(','));
+    for (const code of codes) {
+      expect(await columnSnapshot(page, code)).toEqual(baseline[code]);
+    }
+    await page.getByRole('button', { name: /^Change order/ }).click();
+  }
+  expect(new Set(seenOrders).size).toBe(6);
+  expect(await headerCodes(page)).toEqual(codes);
+  const titles = await conclusions(page);
+  expect(titles[codesAtBarrier().DOWNLOAD_STALLED]).toBe('Download stalled');
+  expect(titles[codesAtBarrier().PROGRESS_REPORTING_MISMATCH]).toBe('Display behind the download');
+  expect(titles[codesAtBarrier().TELEMETRY_STALE]).toBe('No current reports');
+});
+
+test('every visible control works: theme, play/pause, speed, checkpoints, rules and replay', async ({
+  page,
+}) => {
+  await gotoReady(page);
+  const html = page.locator('html');
+  const themeButton = page.getByRole('button', { name: 'Switch to dark theme' });
+  await themeButton.click();
+  await expect(html).toHaveAttribute('data-theme', 'dark');
+  await page.getByRole('button', { name: 'Switch to light theme' }).click();
+  await expect(html).toHaveAttribute('data-theme', 'light');
+
+  const speed10 = page.getByRole('button', { name: '10x', exact: true });
+  await expect(page.getByRole('button', { name: '60x', exact: true })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
+  await speed10.click();
+  await expect(speed10).toHaveAttribute('aria-pressed', 'true');
+
+  const dockStatus = page.locator('.dock-state');
+  await page.getByRole('button', { name: 'Play', exact: true }).click();
+  await waitForPlaying(page);
+  await expect(dockStatus).toContainText('Playing');
+  await page.waitForTimeout(250);
+  await page.getByRole('button', { name: 'Pause', exact: true }).click();
+  await expect(page.locator('main')).toHaveAttribute('data-playback', 'paused');
+  const pausedAt = await dockStatus.innerText();
+  await page.waitForTimeout(250);
+  expect(await dockStatus.innerText()).toBe(pausedAt);
+  expect(Number(pausedAt.match(/t = (\d+(?:\.\d+)?) s/)?.[1] ?? 0)).toBeGreaterThan(600);
+
+  await page.getByRole('button', { name: '400 s', exact: true }).click();
+  await expect(page.locator('h1')).toHaveText(AT_400_HEADING);
+  await page.getByRole('button', { name: '600 s', exact: true }).click();
+  await expect(page.locator('h1')).toHaveText(BARRIER_HEADING);
+
+  const mismatch = codesAtBarrier().PROGRESS_REPORTING_MISMATCH;
+  const threshold = thresholdTextFor('PROGRESS_REPORTING_MISMATCH');
+  const uncertainty = uncertaintyFor('PROGRESS_REPORTING_MISMATCH');
+  const nextCheck = nextCheckFor('PROGRESS_REPORTING_MISMATCH');
+  await expect(cell(page, mismatch, 'next')).toContainText(nextCheck);
+
+  const openRules = page.getByRole('button', { name: 'Show rules and limits' });
+  await openRules.click();
+  await expect(page.getByRole('button', { name: 'Hide rules and limits' })).toBeVisible();
+  const table = page.locator('table.matrix');
+  await expect(table).toContainText('Which rule was met?');
+  await expect(table).toContainText(threshold);
+  await expect(table).toContainText(uncertainty);
+  await expect(table).toContainText('Which rule was met?');
+  await expect(page.locator('[data-row="rule"]')).toHaveCount(3);
+  await expect(page.locator('[data-row="evidence"]')).toHaveCount(3);
+  await expect(page.locator('[data-row="history"]')).toHaveCount(3);
+  await expect(page.locator('[data-row="uncertainty"]')).toHaveCount(3);
+  await expect(page.locator('[data-row="summary"]')).toHaveCount(3);
+  await page.getByRole('button', { name: 'Hide rules and limits' }).click();
+  await expect(page.locator('[data-row="rule"]')).toHaveCount(0);
+
+  await page.getByRole('button', { name: 'End', exact: true }).click();
+  await expect(page.locator('h1')).toHaveText(END_HEADING);
+  await page.getByRole('button', { name: 'Replay from start' }).click();
+  await expect(page.locator('h1')).toHaveText(
+    'All three owners report 0 %, and no finding is open.',
+  );
+  await expect(page.locator('main')).toHaveAttribute('data-playback', 'paused');
+  await expect(page.getByRole('button', { name: 'Play', exact: true })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Replay from start' })).toHaveCount(0);
+});
+
+test('playing from the barrier reaches the end in one uninterrupted run without errors', async ({
+  page,
+  baseURL,
+}) => {
+  const consoleErrors = trackConsole(page);
+  const requests = trackRequests(page);
+  await gotoReady(page);
+  await page.getByRole('button', { name: 'Play', exact: true }).click();
+  await waitForPlaying(page);
+  await expect(page.locator('h1')).toHaveText(END_HEADING, { timeout: 20_000 });
+  await expect(page.locator('main')).toHaveAttribute('data-playback', 'ended');
+  await expect(page.locator('.dock-state')).toContainText('Ended');
+  await expect(page.locator('.dock-state')).toContainText('t = 1055 s');
+  expect(requests.some((url) => url.includes('/recording/part-2.json'))).toBe(true);
+  expect(consoleErrors).toEqual([]);
+  const origin = new URL(baseURL ?? 'http://127.0.0.1:4173/ota-demo/').origin;
+  for (const url of requests) expect(new URL(url).origin).toBe(origin);
+});
+
+test('loading is visible and an initial load error has a working Try again', async ({ page }) => {
+  let fail = true;
+  await page.route('**/recording/part-1.json', async (route) => {
+    if (fail) {
+      await route.fulfill({
+        status: 503,
+        contentType: 'text/plain',
+        body: 'temporarily unavailable',
+      });
+    } else {
+      await route.continue();
+    }
+  });
+  await page.goto('./');
+  await expect(page.locator('h1')).toHaveText('The comparison could not be loaded');
+  await expect(page.getByRole('button', { name: 'Try again' })).toBeVisible();
+  fail = false;
+  await page.getByRole('button', { name: 'Try again' }).click();
+  await expect(page.locator('main[data-source-status="ready"]')).toBeVisible();
+  await expect(page.locator('h1')).toHaveText(BARRIER_HEADING);
+});
+
+test('a failed second part keeps the barrier table on screen and Try again recovers', async ({
+  page,
+}) => {
+  let fail = true;
+  await page.route('**/recording/part-2.json', async (route) => {
+    if (fail) {
+      await route.fulfill({
+        status: 503,
+        contentType: 'text/plain',
+        body: 'temporarily unavailable',
+      });
+    } else {
+      await route.continue();
+    }
+  });
+  await gotoReady(page);
+  const before = await page.locator('table.matrix').innerText();
+  await page.getByRole('button', { name: 'End', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Try again' })).toBeVisible();
+  await expect(page.locator('h1')).toHaveText(BARRIER_HEADING);
+  expect(await page.locator('table.matrix').innerText()).toBe(before);
+  await expect(page.locator('main')).toHaveAttribute('data-source-status', 'error');
+  fail = false;
+  await page.getByRole('button', { name: 'Try again' }).click();
+  await expect(page.locator('h1')).toHaveText(END_HEADING);
+  await expect(page.locator('main[data-source-status="ready"]')).toBeVisible();
+  await expect(page.locator('main')).toHaveAttribute('data-playback', 'ended');
+});
+
+test('keyboard alone can toggle theme, open rules, play, pause, change speed and seek', async ({
+  page,
+}) => {
+  await gotoReady(page);
+  await page.keyboard.press('Tab');
+  expect(await activeName(page)).toBe('Skip to the comparison');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#comparison')).toBeFocused();
+  await page.keyboard.press('Shift+Tab');
+  expect(await activeName(page)).toBe('Switch to dark theme');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+  expect(await page.locator(':focus-visible').count()).toBeGreaterThan(0);
+
+  await page.keyboard.press('Tab');
+  await tabUntil(page, /^Show rules and limits$/);
+  await page.keyboard.press('Enter');
+  await expect(page.locator('[data-row="rule"]').first()).toBeVisible();
+
+  await tabUntil(page, /^Play$/);
+  await page.keyboard.press('Enter');
+  await waitForPlaying(page);
+  await tabUntil(page, /^Pause$/);
+  await page.keyboard.press('Enter');
+  await expect(page.locator('main')).toHaveAttribute('data-playback', 'paused');
+
+  await tabUntil(page, /^30x$/);
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('button', { name: '30x', exact: true })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
+  await tabUntil(page, '400 s');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('h1')).toHaveText(AT_400_HEADING);
+  await expect(page.locator('main')).toHaveAttribute('data-playback', 'paused');
+});
+
+test.describe('responsive geometry', () => {
+  test.describe('desktop 1440x900', () => {
+    test.use({ viewport: { width: 1440, height: 900 } });
+
+    test('everything up to How did it get here? is visible without scrolling', async ({ page }) => {
+      await gotoReady(page);
+      const top = await dockTop(page);
+      expect(await page.evaluate(() => window.scrollY)).toBe(0);
+      const traceCells = page.locator('[data-row="trace"]');
+      await expect(traceCells).toHaveCount(3);
+      for (let i = 0; i < 3; i += 1) {
+        const box = await traceCells.nth(i).boundingBox();
+        expect(box).not.toBeNull();
+        expect(box!.y + box!.height).toBeLessThanOrEqual(top);
+      }
+      const overflow = await page.evaluate(
+        () => document.documentElement.scrollWidth > window.innerWidth,
+      );
+      expect(overflow).toBe(false);
+    });
+  });
+
+  test.describe('phone 390x844', () => {
+    test.use({
+      viewport: { width: 390, height: 844 },
+      deviceScaleFactor: 2,
+      isMobile: true,
+      hasTouch: true,
+    });
+
+    test('all three vehicles show conclusion, owner display and received progress before the dock', async ({
+      page,
+    }) => {
+      await gotoReady(page);
+      const top = await dockTop(page);
+      const codes = await headerCodes(page);
+      expect(codes).toHaveLength(3);
+      const lefts: number[] = [];
+      for (const code of codes) {
+        for (const row of ['conclusion', 'owner', 'received']) {
+          const box = await cell(page, code, row).boundingBox();
+          expect(box, `${code} ${row}`).not.toBeNull();
+          expect(box!.y).toBeGreaterThanOrEqual(0);
+          expect(box!.y + box!.height).toBeLessThanOrEqual(top + 0.5);
+          expect(box!.x + box!.width).toBeLessThanOrEqual(390.5);
+          if (row === 'conclusion') lefts.push(box!.x);
+        }
+      }
+      expect([...lefts].sort((a, b) => a - b)).toEqual(lefts);
+      expect(new Set(lefts).size).toBe(3);
+      const overflow = await page.evaluate(
+        () => document.documentElement.scrollWidth > window.innerWidth,
+      );
+      expect(overflow).toBe(false);
+      expect(await page.evaluate(() => window.scrollY)).toBe(0);
+    });
+  });
+});

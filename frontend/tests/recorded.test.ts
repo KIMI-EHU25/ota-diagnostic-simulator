@@ -1,0 +1,84 @@
+import { describe, expect, it } from 'vitest';
+import rawPart1 from '../public/recording/part-1.json';
+import rawPart2 from '../public/recording/part-2.json';
+import type { RecordingPart } from '@/contracts';
+import { projectRecording } from '@/source/recorded';
+
+const part1 = rawPart1 as unknown as RecordingPart;
+const part2 = rawPart2 as unknown as RecordingPart;
+const T0 = part1.t0_sim_ms;
+
+describe('recorded release projection', () => {
+  it('part 1 stops at t = 600 and contains no outcome or later step', () => {
+    expect(part1.to_t).toBe(600);
+    expect(part1.end).toBeUndefined();
+    expect(part1.steps.every((step) => step.t <= 600)).toBe(true);
+    expect(part1.reports.every((report) => report.delivered_sim_ms <= T0 + 600_000)).toBe(true);
+    expect(part1.events.every((event) => event.sim_ms <= T0 + 600_000)).toBe(true);
+    const raw = JSON.stringify(part1);
+    expect(raw).not.toContain('observed_outcome');
+    expect(raw).not.toContain('"UNCONFIRMED"');
+    expect(raw).not.toContain('"COMPLETED"');
+    expect(raw).not.toContain('"TRANSFER_TIMEOUT"');
+  });
+
+  it('at 600 s sees reports through 600 only and never reveals the end', () => {
+    const projection = projectRecording(part1, undefined, 600_000);
+    expect(projection.axisMaxMs).toBe(600_000);
+    expect(projection.ended).toBe(false);
+    expect(projection.endPositionMs).toBeNull();
+    for (const vehicle of projection.vehicles) {
+      expect(vehicle.observed_outcome).toBeNull();
+      expect(vehicle.reports.every((report) => report.delivered_sim_ms <= T0 + 600_000)).toBe(true);
+    }
+  });
+
+  it('passing 600 can reveal the longer axis, but going back hides the cached part again', () => {
+    const atBarrier = projectRecording(part1, part2, 600_000);
+    const freshBarrier = projectRecording(part1, undefined, 600_000);
+    expect(JSON.stringify(atBarrier)).toBe(JSON.stringify(freshBarrier));
+    expect(atBarrier.axisMaxMs).toBe(600_000);
+    expect(atBarrier.ended).toBe(false);
+
+    const justPast = projectRecording(part1, part2, 600_001);
+    expect(justPast.axisMaxMs).toBe(1_055_000);
+    expect(justPast.ended).toBe(false);
+    for (const vehicle of justPast.vehicles) expect(vehicle.observed_outcome).toBeNull();
+
+    const backAt400 = projectRecording(part1, part2, 400_000);
+    expect(backAt400.axisMaxMs).toBe(600_000);
+    expect(JSON.stringify(backAt400)).toBe(
+      JSON.stringify(projectRecording(part1, undefined, 400_000)),
+    );
+  });
+
+  it('reveals the three observed outcomes only at the recorded end', () => {
+    const end = projectRecording(part1, part2, 1_055_000);
+    expect(end.ended).toBe(true);
+    expect(end.axisMaxMs).toBe(1_055_000);
+    expect(
+      Object.fromEntries(
+        end.vehicles.map((vehicle) => [vehicle.vehicle.synthetic_code, vehicle.observed_outcome]),
+      ),
+    ).toEqual({
+      'SYN-VEH-101': 'COMPLETED',
+      'SYN-VEH-102': 'FAILED',
+      'SYN-VEH-103': 'UNCONFIRMED',
+    });
+    const unconfirmed = end.vehicles.find((vehicle) => vehicle.observed_outcome === 'UNCONFIRMED')!;
+    expect(unconfirmed.latest_report?.delivered_sim_ms).toBe(T0 + 400_000);
+  });
+
+  it('the 400 s step has no finding and all three results are the same normal summary', () => {
+    const projection = projectRecording(part1, undefined, 400_000);
+    for (const vehicle of projection.vehicles) {
+      expect(vehicle.latest_report?.retained_bytes).toBe(500_000_000);
+      expect(vehicle.latest_report?.displayed_progress_pct).toBe('50.000');
+      expect(vehicle.latest_report?.throughput_mbps).toBe('10.000');
+      expect(vehicle.result?.summary).toBe('NORMAL_OPERATION');
+      expect(vehicle.result?.findings).toEqual([]);
+      expect(vehicle.findings).toEqual([]);
+    }
+    expect(projection.vehicles).toHaveLength(3);
+  });
+});
