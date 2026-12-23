@@ -14,7 +14,7 @@ jobs:
     timeout-minutes: 25
     services:
       postgres:
-        image: postgres:16.14
+        image: postgres:16.14@sha256:95206741a5b214807675e14165369d05b93a9cf692223b616d07cca227e74b0b
         env:
           POSTGRES_PASSWORD: postgres
         ports:
@@ -31,12 +31,16 @@ jobs:
       OTA_TECHNICIAN_DATABASE_URL: postgresql+asyncpg://ota_technician:pw_ota_technician@127.0.0.1:5432/ota_ci_test
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install uv
         run: pip install uv==0.12.3
       - name: Check lockfile
         run: uv lock --check
       - name: Sync frozen dependencies
         run: uv sync --frozen
+      - name: Check the recorded comparison export is byte-reproducible
+        run: uv run --frozen python scripts/export_demo.py --check
       - name: Ruff check
         run: uv run --frozen ruff check backend scripts
       - name: Ruff format check
@@ -49,7 +53,7 @@ jobs:
     timeout-minutes: 15
     services:
       postgres:
-        image: postgres:16.14
+        image: postgres:16.14@sha256:95206741a5b214807675e14165369d05b93a9cf692223b616d07cca227e74b0b
         env:
           POSTGRES_PASSWORD: postgres
         ports:
@@ -66,6 +70,8 @@ jobs:
       OTA_TECHNICIAN_DATABASE_URL: postgresql+asyncpg://ota_technician:pw_ota_technician@127.0.0.1:5432/ota_migration_ci_test
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install uv
         run: pip install uv==0.12.3
       - name: Sync frozen dependencies
@@ -111,7 +117,7 @@ jobs:
                   kept = await connection.fetchval(
                       "select count(*) from observed.vehicles where synthetic_code = 'SYN-MIGRATE-KEEP'"
                   )
-                  assert revision == "0001_initial", revision
+                  assert revision == "0002_function_defaults", revision
                   assert presets == 5, presets
                   assert vehicles == 2, vehicles
                   assert kept == 1, kept
@@ -124,9 +130,11 @@ jobs:
 
   frontend:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22.24.0
@@ -135,6 +143,24 @@ jobs:
       - name: Install frontend dependencies
         working-directory: frontend
         run: npm ci
-      - name: Typecheck frontend
+      - name: ESLint (including folder boundaries)
+        working-directory: frontend
+        run: npm run lint
+      - name: Prettier check
+        working-directory: frontend
+        run: npm run format:check
+      - name: Type check
         working-directory: frontend
         run: npm run typecheck
+      - name: Unit tests
+        working-directory: frontend
+        run: npm test
+      - name: Build the recorded comparison page
+        working-directory: frontend
+        run: npm run build
+      - name: Install Playwright Chromium
+        working-directory: frontend
+        run: npx playwright install --with-deps chromium
+      - name: Browser tests against the built files
+        working-directory: frontend
+        run: npm run playwright
