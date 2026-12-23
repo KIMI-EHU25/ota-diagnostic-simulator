@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 from pydantic import ValidationError
+from pydantic.warnings import PydanticDeprecatedSince20
 
 from ota_sim.composition.headless import HeadlessRunner
 from ota_sim.diagnostics.contracts import Severity
@@ -311,3 +312,44 @@ def test_deep_model_copy_with_a_rules_update_still_copies_the_given_dict() -> No
     given[STALL] = given[STALE]
     assert copied.policy_hash == HASH
     assert _attempt(put, copied) == "refused"
+
+
+@pytest.mark.parametrize("deep", [False, True], ids=["shallow", "deep"])
+def test_copy_with_replaced_rules_is_read_only_and_does_not_alias_its_input(deep: bool) -> None:
+    policy = load_policy_v1()
+    given = dict(policy.rules)
+    with pytest.warns(PydanticDeprecatedSince20):
+        copied = policy.copy(update={"rules": given}, deep=deep)
+    given[STALL] = given[STALE]
+    assert copied.policy_hash == HASH
+    assert copied.rules[STALL].severity is Severity.HIGH
+    assert _attempt(put, copied) == "refused"
+    assert policy.policy_hash == HASH
+
+
+def test_copy_with_replaced_rules_refuses_a_missing_rule() -> None:
+    policy = load_policy_v1()
+    missing = {code: rule for code, rule in policy.rules.items() if code != STALL}
+    with pytest.raises(ValidationError, match=f"missing rule metadata for {STALL}"):
+        policy.copy(update={"rules": missing})
+    assert policy.policy_hash == HASH
+
+
+def test_copy_with_include_or_exclude_still_freezes_replaced_rules() -> None:
+    policy = load_policy_v1()
+    for options in ({"include": {"rules"}}, {"exclude": {"rules"}}):
+        given = dict(policy.rules)
+        with pytest.warns(PydanticDeprecatedSince20):
+            copied = policy.copy(**options, update={"rules": given})
+        given[STALL] = given[STALE]
+        assert copied.rules[STALL].severity is Severity.HIGH
+        assert _attempt(put, copied) == "refused"
+    assert policy.policy_hash == HASH
+
+
+def test_copy_with_include_keeps_the_deprecated_field_selection() -> None:
+    policy = load_policy_v1()
+    with pytest.warns(PydanticDeprecatedSince20):
+        partial = policy.copy(include={"profile"})
+    assert partial.profile == policy.profile
+    assert "rules" not in partial.__dict__

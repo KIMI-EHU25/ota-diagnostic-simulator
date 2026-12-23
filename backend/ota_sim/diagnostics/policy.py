@@ -168,6 +168,25 @@ class DiagnosticPolicy(BaseModel):
             return type(self).model_validate({**self.__dict__, **update})
         return super().model_copy(update=update, deep=deep)
 
+    def copy(
+        self,
+        *,
+        include: set[str] | Mapping[str, Any] | None = None,
+        exclude: set[str] | Mapping[str, Any] | None = None,
+        update: dict[str, Any] | None = None,
+        deep: bool = False,
+    ) -> Self:
+        """Deprecated Pydantic copy that validates and freezes replaced rules.
+
+        ``copy(update={"rules": ...})`` re-validates the replacement exactly like
+        ``model_copy(update={"rules": ...})``. Copies that do not replace ``rules`` keep
+        Pydantic's deprecated ``include``, ``exclude`` and ``deep`` behaviour.
+        """
+        if update is not None and "rules" in update:
+            validated = self.model_copy(update=update)
+            update = {**update, "rules": validated.rules}
+        return super().copy(include=include, exclude=exclude, update=update, deep=deep)
+
     @classmethod
     def model_construct(cls, _fields_set: set[str] | None = None, **values: Any) -> Self:
         """Construct without validation while still freezing any rules mapping."""
