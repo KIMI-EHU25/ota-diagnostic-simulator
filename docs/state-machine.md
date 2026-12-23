@@ -112,7 +112,11 @@ not replayed late.
 ## Version commit
 
 `SimulationState.installed_version` starts at the initial version. It changes exactly once,
-inside the transition to `COMPLETED`. Delivered reports carry the target version only in a
-terminal `COMPLETED` report; the observation boundary and the headless result keep reported
-and private installed versions separate. Replay uses the configuration's initial version,
-not an already-upgraded vehicle.
+inside the transition to `COMPLETED`. Every report — the initial snapshot and every
+subsequent report, including `FAILED` and `CANCELLED` — carries `target_version`, the
+configured target, alongside `reported_version`. `reported_version` is the currently
+installed version: it equals the configuration's initial version in every non-`COMPLETED`
+report, and only the `COMPLETED` report changes it to `target_version`. No other report or
+transition changes `reported_version` or the private installed version. The observation
+boundary and the headless result keep reported and private installed versions separate.
+Replay uses the configuration's initial version, not an already-upgraded vehicle.

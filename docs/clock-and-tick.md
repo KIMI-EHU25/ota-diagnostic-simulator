@@ -64,11 +64,13 @@ Freshness is measured from the **source** timestamp of the last accepted report 
 `heartbeat=True` (or from expected stream start when no heartbeat has arrived). A
 transition-only report with `heartbeat=False` does not refresh freshness, start recovery or
 count toward the two-report recovery. Two fresh heartbeat reports must be consecutive and
-spaced by the expected heartbeat interval. A terminal report, even with
-`heartbeat=False`, ends staleness. Runner activity, a chart redraw, an SSE keepalive or
-another non-observation signal cannot refresh it. The diagnostic engine has no parameter
-through which such a signal could enter. An explicitly terminal delivered snapshot does
-not age further.
+spaced by the expected heartbeat interval; while stale, a heartbeat closer than that
+interval to the previous recovery heartbeat becomes the new first one. A delivered
+COMPLETED report, even with `heartbeat=False`, clears staleness; FAILED and CANCELLED
+terminal reports end it as ENDED_UNRESOLVED. Runner activity, a chart redraw, an SSE
+keepalive or another non-observation signal cannot refresh it. The diagnostic engine has
+no parameter through which such a signal could enter. An explicitly terminal delivered
+snapshot does not age further.
 
 Contiguity is judged from source timestamps. Reports whose source heartbeats are spaced by
 the expected cadence remain one stage run even when delivery latency alternates between
@@ -85,23 +87,37 @@ increases, or open retries by count. Completion of an elapsed duration — stall
 mismatch open/resume, LOW/mismatch clear, or the 600 s retry quiet time — is allowed only
 when the last report of the tick is evaluated. Reports delivered alongside a terminal
 report, when telemetry is not stale, are evaluated first under this rule (none of them is
-last), then the terminal report is handled. Any accepted report — heartbeat or transition
-— whose source time is more than one heartbeat interval after the previous accepted report
-resets pending windows, including recovery/clear timers and the retry quiet clock, before
-it is evaluated; the heartbeat-to-heartbeat reset stays.
+last), and the retry count rule is then applied to the terminal report itself before the
+terminal stage is handled: increments it carries can open or resume EXCESSIVE_RETRIES, but
+no duration may complete on it and no other rule is evaluated on it. Any accepted report —
+heartbeat or transition — whose source time is more than one heartbeat interval after the
+previous accepted report resets pending windows, including recovery/clear timers and the
+retry quiet clock, before it is evaluated. A gap of more than one expected interval
+between consecutive accepted heartbeats resets the same pending windows even when
+transition reports fill the interval (the heartbeat-gap reset). After a gap the new run
+starts at the first report accepted after it: a stall timer begins at that report's
+delivered time, and a LOW window can use only post-gap samples (it still needs a complete
+30 s span).
 
-For retries, only the first report accepted after TELEMETRY_STALE opened has an unknown
-increment time; its increment is not counted, and every later increment is counted at
-arrival even while stale is open. The "at or after the last counted retry" test for
-progress is in source order: both reports must be the carrier report or later, not merely
-delivered at or after its delivery time. The R04 fresh-epoch condition still applies.
+For retries, an increment is not counted when its report is the first one accepted after
+TELEMETRY_STALE opened, or when its source time is more than `telemetry_stale_after_ms`
+(15 s by default) after that of the previous accepted report. Every other increment counts
+at its delivery time, including increments that arrive while TELEMETRY_STALE is open.
+After a recovery, a counted retry must be carried by a report whose source time is at or
+after the first recovery heartbeat; the trailing 600 s window and every retry event time
+still use delivery time, and the 600 s quiet clock starts at the delivery time of that
+first recovery heartbeat. The "at or after the last counted retry" test for progress is in
+source order: both reports must be the carrier report or later, not merely delivered at or
+after its delivery time.
 
 The 30 s low-throughput window and its mean payload rate use **source** timestamps, while
 sustained and recovery timers use delivered time. Other finding durations use the delivered
 timestamp of accepted reports, so a constant delivery latency shifts a finding by that
-latency rather than erasing it. With five-second reports and a constant six-second delivery
-latency, the same stall, low-throughput and mismatch findings appear no later than six
-seconds after their zero-latency times.
+latency only while telemetry stays fresh. With five-second reports and a constant six-second
+delivery latency, the same stall, low-throughput and mismatch findings appear no later than
+six seconds after their zero-latency times. From 11 s of constant latency, reports are
+already old enough for TELEMETRY_STALE to open before the shifted finding completes, so
+telemetry goes stale instead of the finding opening.
 
 ## Tick phase order
 
