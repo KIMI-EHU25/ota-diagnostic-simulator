@@ -75,7 +75,7 @@ Use only a disposable `_test` database (never port 5432):
 
 ```bash
 ./scripts/check-m1.sh                       # no database
-./scripts/check.sh                          # static checks + all tests except the long process job
+./scripts/check.sh                          # static checks + all tests, including the long process tests
 ./scripts/test-db.sh uv run --frozen pytest -m runner_process -o addopts=""
 ```
 
