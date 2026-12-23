@@ -2,8 +2,9 @@
 
 Usage: ``python -m ota_sim.manage {bootstrap,migrate,seed}``
 
-Every command prints one clear line on success or failure, never prints a password or
-connection URL, and exits non-zero on failure.
+Every command prints one clear line on success or failure and exits non-zero on failure.
+A database failure names only the error kind and its SQLSTATE: never a statement, a bind
+parameter, a driver message, a password or a connection URL.
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import sys
 import uuid
 from pathlib import Path
@@ -62,8 +64,70 @@ def _quote_literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+def _quote_password(value: str) -> str:
+    """Quote a role password as a PostgreSQL string literal with no escaping at all.
+
+    A dollar-quoted literal treats quotes, backslashes, percent signs, colons, dollar
+    signs and non-ASCII letters as plain data. The tag is chosen so that it cannot
+    occur inside the value. Passing the literal to ``exec_driver_sql`` also keeps
+    SQLAlchemy from reading a ``:name`` or a ``%`` in a password as a parameter.
+    """
+
+    tag = "ota_password"
+    while f"${tag}$" in value:
+        tag += "_"
+    return f"${tag}${value}${tag}$"
+
+
+_SQLSTATE_PATTERN = re.compile(r"^[0-9A-Z]{5}$")
+_MAX_FAILURE_DETAIL = 300
+
+
+def _exception_chain(exc: BaseException) -> list[BaseException]:
+    """The exception followed by the driver, original and cause exceptions behind it."""
+
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        chain.append(current)
+        seen.add(id(current))
+        following: BaseException | None = None
+        original = getattr(current, "orig", None)
+        if isinstance(original, BaseException) and id(original) not in seen:
+            following = original
+        elif isinstance(current.__cause__, BaseException) and id(current.__cause__) not in seen:
+            following = current.__cause__
+        elif isinstance(current.__context__, BaseException) and id(current.__context__) not in seen:
+            following = current.__context__
+        current = following
+    return chain
+
+
+def _error_kind(exc: BaseException) -> str:
+    """The most specific exception class name; a message is never part of it."""
+
+    return type(_exception_chain(exc)[-1]).__name__
+
+
+def _sqlstate(exc: BaseException) -> str | None:
+    """The SQLSTATE carried by the exception or its driver cause, if there is one."""
+
+    for item in _exception_chain(exc):
+        for attribute in ("sqlstate", "pgcode"):
+            value = getattr(item, attribute, None)
+            if isinstance(value, str) and _SQLSTATE_PATTERN.fullmatch(value):
+                return value
+    return None
+
+
 def _redact(message: str) -> str:
-    """Remove every password and URL supplied by the environment from a message."""
+    """Remove every password and URL supplied by the environment from a message.
+
+    Passwords are removed in their plain, SQL-literal and quote-doubled spellings, and
+    the raw URL is removed as a whole, so an escaped or percent-encoded copy cannot
+    survive a replacement of the plain spelling.
+    """
 
     secrets: list[str] = []
     for env_name in URL_ENV_NAMES:
@@ -76,18 +140,32 @@ def _redact(message: str) -> str:
         except Exception:
             continue
         if parsed.password:
-            secrets.append(parsed.password)
+            password = str(parsed.password)
+            secrets.extend((password, password.replace("'", "''"), _quote_literal(password)))
     for secret in sorted({item for item in secrets if item}, key=len, reverse=True):
         message = message.replace(secret, "***")
     return message
 
 
 def _failure_line(command: str, exc: BaseException) -> str:
-    detail = str(exc) if isinstance(exc, ManageError) else f"{type(exc).__name__}: {exc}"
-    detail = _redact(" ".join(detail.split()))
-    if len(detail) > 300:
-        detail = detail[:297] + "..."
-    return f"{command} failed: {detail or type(exc).__name__}"
+    """One safe line: the error kind and SQLSTATE, never a statement or driver text.
+
+    A ``ManageError`` is this module's own fixed diagnostic, so its message is kept
+    (redacted and clipped) and names the missing setting or wrong role. Any other
+    exception may be a driver error whose text carries SQL, bind parameters or the
+    statement, so only its class name and SQLSTATE are printed.
+    """
+
+    if isinstance(exc, ManageError):
+        detail = _redact(" ".join(str(exc).split()))
+        if len(detail) > _MAX_FAILURE_DETAIL:
+            detail = detail[: _MAX_FAILURE_DETAIL - 3] + "..."
+        return f"{command} failed: {detail or type(exc).__name__}"
+    line = f"{command} failed: {_error_kind(exc)}"
+    state = _sqlstate(exc)
+    if state is not None:
+        line += f" (SQLSTATE {state})"
+    return _redact(line)
 
 
 def _required_url(env_name: str) -> URL:
@@ -171,15 +249,17 @@ async def _bootstrap() -> str:
             )
             for role in ROLES:
                 identifier = _quote_ident(role)
-                password = _quote_literal(role_passwords[role])
+                password = _quote_password(role_passwords[role])
                 attributes = (
                     "LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT "
                     f"PASSWORD {password}"
                 )
+                # exec_driver_sql sends the statement verbatim: SQLAlchemy must not parse
+                # a password (for example "a :b") as a :bind_parameter or a % escape.
                 if role in existing:
-                    await connection.execute(text(f"ALTER ROLE {identifier} WITH {attributes}"))
+                    await connection.exec_driver_sql(f"ALTER ROLE {identifier} WITH {attributes}")
                 else:
-                    await connection.execute(text(f"CREATE ROLE {identifier} WITH {attributes}"))
+                    await connection.exec_driver_sql(f"CREATE ROLE {identifier} WITH {attributes}")
 
             database_exists = bool(
                 (
@@ -192,23 +272,23 @@ async def _bootstrap() -> str:
             quoted_db = _quote_ident(database)
             quoted_owner = _quote_ident(ROLE_OWNER)
             if database_exists:
-                await connection.execute(
-                    text(f"ALTER DATABASE {quoted_db} OWNER TO {quoted_owner}")
+                await connection.exec_driver_sql(
+                    f"ALTER DATABASE {quoted_db} OWNER TO {quoted_owner}"
                 )
             else:
-                await connection.execute(text(f"CREATE DATABASE {quoted_db} OWNER {quoted_owner}"))
+                await connection.exec_driver_sql(
+                    f"CREATE DATABASE {quoted_db} OWNER {quoted_owner}"
+                )
 
             quoted_app = _quote_ident(ROLE_APP)
             quoted_tech = _quote_ident(ROLE_TECHNICIAN)
-            await connection.execute(text(f"REVOKE ALL ON DATABASE {quoted_db} FROM PUBLIC"))
-            await connection.execute(
-                text(f"REVOKE ALL ON DATABASE {quoted_db} FROM {quoted_app}, {quoted_tech}")
+            await connection.exec_driver_sql(f"REVOKE ALL ON DATABASE {quoted_db} FROM PUBLIC")
+            await connection.exec_driver_sql(
+                f"REVOKE ALL ON DATABASE {quoted_db} FROM {quoted_app}, {quoted_tech}"
             )
-            await connection.execute(
-                text(
-                    f"GRANT CONNECT ON DATABASE {quoted_db} "
-                    f"TO {quoted_owner}, {quoted_app}, {quoted_tech}"
-                )
+            await connection.exec_driver_sql(
+                f"GRANT CONNECT ON DATABASE {quoted_db} "
+                f"TO {quoted_owner}, {quoted_app}, {quoted_tech}"
             )
     finally:
         await engine.dispose()
