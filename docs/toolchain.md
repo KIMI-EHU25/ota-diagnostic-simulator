@@ -98,7 +98,7 @@ Run on 2026-12-24 with the Node 22 directory first on `PATH`:
 | `cd frontend && npm run build` | exit 0; Vite built `dist/` with relative `./assets/` paths |
 | `cd frontend && npx playwright install chromium` | exit 0; Playwright 1.66.1, Chromium 161.0.8219.4 and its headless shell installed |
 | `cd frontend && npm run playwright` | exit 0; 15 Chromium browser tests against the built files |
-| `./scripts/check.sh` | exit 0; static checks plus 612 backend tests (456 no-database + 156 PostgreSQL integration), including the real-process recovery tests |
+| `./scripts/check.sh` | exit 0; static checks plus 619 backend tests (456 no-database + 163 PostgreSQL integration), including the real-process recovery tests |
 | `cd frontend && npm run screenshots` | exit 0; four real screenshots in `docs/images/`; scrolled/pressed views go to ignored test-results |
 | `uv run --frozen python scripts/export_demo.py --check` | exit 0; both recorded parts reproduce byte for byte |
 
@@ -120,7 +120,7 @@ See [docs/frontend.md](frontend.md) for the page architecture and adapter seam a
 `./scripts/check.sh` runs Ruff, the lock check and the full suite with a temporary
 PostgreSQL. The coverage command above is the one CI uses; it measures the API child
 process as well as the in-process tests. `backend/tests/test_environment.py` now checks
-the exact approved frontend package list and lock versions as well as the Python pins. The delivered commit measured **92% line coverage** (3,962 of 4,308 statements, 91.97%)
+the exact approved frontend package list and lock versions as well as the Python pins. The delivered commit measured **92% line coverage** (4,094 of 4,446 statements, 92.08%)
 with this command and setting, including the API child process. The command excludes the long
 `runner_process` tests; the dedicated CI job runs those without coverage.
 
