@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Locator } from '@playwright/test';
 import {
   activeName,
   cell,
@@ -123,7 +123,7 @@ test('at 400 s all three report the same values and no finding is open', async (
   const codes = await headerCodes(page);
   expect(codes).toHaveLength(3);
   expect(await conclusions(page)).toEqual(
-    Object.fromEntries(codes.map((code) => [code, 'No abnormal observation'])),
+    Object.fromEntries(codes.map((code) => [code, 'No abnormality confirmed'])),
   );
   for (const code of codes) {
     await expect(cell(page, code, 'owner')).toContainText('50 %');
@@ -377,6 +377,154 @@ test('loading is visible, and an initial load error has a working Try again', as
   await page.getByRole('button', { name: 'Try again' }).click();
   await expect(page.locator('main[data-source-status="ready"]')).toBeVisible();
   await expect(page.locator('h1')).toHaveText(BARRIER_HEADING);
+});
+
+test('exact clock ticks on the barrier continue playback and request part 2', async ({ page }) => {
+  const scenarios = [
+    { from: 0, speed: 60, advance: 10_000 },
+    { from: 0, speed: 30, advance: 20_000 },
+    { from: 400, speed: 10, advance: 20_000 },
+  ];
+  const context = page.context();
+  for (const scenario of scenarios) {
+    const clockPage = await context.newPage();
+    try {
+      await clockPage.clock.install({ time: new Date('2026-01-01T00:00:00Z') });
+      const requests = trackRequests(clockPage);
+      await gotoReady(clockPage);
+      await clockPage
+        .getByRole('button', {
+          name: scenario.from === 0 ? '0 s' : '400 s',
+          exact: true,
+        })
+        .click();
+      await clockPage.getByRole('button', { name: `${scenario.speed}x`, exact: true }).click();
+      await clockPage.getByRole('button', { name: 'Play', exact: true }).click();
+      await waitForPlaying(clockPage);
+      await clockPage.clock.runFor(scenario.advance);
+      await expect(clockPage.locator('main[data-playback="playing"]')).toBeVisible();
+      await expect(clockPage.locator('.dock-state')).toContainText('t = 600 s');
+      expect(requests.some((url) => url.includes('/recording/part-2.json'))).toBe(true);
+    } finally {
+      await clockPage.close();
+    }
+  }
+});
+
+async function contrastOf(locator: Locator): Promise<number> {
+  return locator.evaluate((element) => {
+    const parse = (value: string): [number, number, number, number] | null => {
+      const match = value.match(/rgba?\(([^)]+)\)/);
+      if (!match) return null;
+      const parts = match[1]
+        .split(/[ ,/]+/)
+        .filter(Boolean)
+        .map(Number);
+      return [parts[0], parts[1], parts[2], parts.length > 3 ? parts[3] : 1];
+    };
+    type RGBA = [number, number, number, number];
+    const over = (top: RGBA, bottom: RGBA): RGBA => {
+      const alpha = top[3] + bottom[3] * (1 - top[3]);
+      if (alpha === 0) return [0, 0, 0, 0];
+      return [
+        (top[0] * top[3] + bottom[0] * bottom[3] * (1 - top[3])) / alpha,
+        (top[1] * top[3] + bottom[1] * bottom[3] * (1 - top[3])) / alpha,
+        (top[2] * top[3] + bottom[2] * bottom[3] * (1 - top[3])) / alpha,
+        alpha,
+      ];
+    };
+    const chain: Element[] = [];
+    for (let node: Element | null = element; node; node = node.parentElement) chain.push(node);
+    chain.reverse();
+    let background: RGBA = [0, 0, 0, 0];
+    for (const node of chain) {
+      const layer = parse(getComputedStyle(node).backgroundColor);
+      if (layer) background = over(layer, background);
+    }
+    const foreground = parse(getComputedStyle(element).color);
+    if (!foreground) return 0;
+    const final = over(foreground, background);
+    const channel = (value: number) => {
+      const normalized = value / 255;
+      return normalized <= 0.04045
+        ? normalized / 12.92
+        : Math.pow((normalized + 0.055) / 1.055, 2.4);
+    };
+    const luminance = (color: RGBA) =>
+      0.2126 * channel(color[0]) + 0.7152 * channel(color[1]) + 0.0722 * channel(color[2]);
+    const light = Math.max(luminance(final), luminance(background));
+    const dark = Math.min(luminance(final), luminance(background));
+    return (light + 0.05) / (dark + 0.05);
+  });
+}
+
+test('the replay sentence and Recorded replay mark remain in view at the bottom', async ({
+  page,
+}) => {
+  for (const viewport of [
+    { width: 1440, height: 900 },
+    { width: 390, height: 844 },
+  ]) {
+    await page.setViewportSize(viewport);
+    await gotoReady(page);
+    const sentence = page.locator('.data-notice');
+    const mark = page.locator('.recorded-mark');
+    await expect(sentence).toHaveText(
+      'Interactive replay of recorded diagnostic engine output using synthetic vehicle data.',
+    );
+    await expect(sentence).toBeInViewport();
+    await expect(mark).toBeInViewport();
+    await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+    await expect(sentence).toBeInViewport();
+    await expect(mark).toBeInViewport();
+  }
+});
+
+test('every enabled control keeps 4.5 contrast in every state in light and dark', async ({
+  page,
+}) => {
+  for (const theme of ['light', 'dark'] as const) {
+    await gotoReady(page);
+    if (theme === 'dark') {
+      await page.getByRole('button', { name: 'Switch to dark theme' }).click();
+      await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+    }
+    await page.getByRole('button', { name: '400 s', exact: true }).click();
+    await page.getByRole('button', { name: '10x', exact: true }).click();
+    await page.mouse.move(0, 0);
+    const buttons = page.locator('button:not(:disabled)');
+    const count = await buttons.count();
+    expect(count).toBeGreaterThan(8);
+    for (let index = 0; index < count; index += 1) {
+      const button = buttons.nth(index);
+      const name =
+        (await button.getAttribute('aria-label')) ??
+        (await button.innerText()).replace(/\s+/g, ' ').trim();
+      await page.mouse.move(0, 0);
+      expect(await contrastOf(button), `${theme} normal ${name}`).toBeGreaterThanOrEqual(4.5);
+      await button.hover();
+      expect(await contrastOf(button), `${theme} hover ${name}`).toBeGreaterThanOrEqual(4.5);
+      await page.mouse.move(0, 0);
+      await button.focus();
+      expect(await contrastOf(button), `${theme} focus ${name}`).toBeGreaterThanOrEqual(4.5);
+    }
+    const pressed = page.locator('button[aria-pressed="true"]:not(:disabled)');
+    expect(await pressed.count()).toBeGreaterThanOrEqual(2);
+    for (let index = 0; index < (await pressed.count()); index += 1) {
+      const button = pressed.nth(index);
+      const name = (await button.innerText()).trim();
+      await page.mouse.move(0, 0);
+      expect(await contrastOf(button), `${theme} pressed ${name}`).toBeGreaterThanOrEqual(4.5);
+      await button.hover();
+      expect(await contrastOf(button), `${theme} pressed+hover ${name}`).toBeGreaterThanOrEqual(
+        4.5,
+      );
+      await button.focus();
+      expect(await contrastOf(button), `${theme} pressed+focus ${name}`).toBeGreaterThanOrEqual(
+        4.5,
+      );
+    }
+  }
 });
 
 test('a failed second part keeps the barrier table on screen and Try again recovers', async ({

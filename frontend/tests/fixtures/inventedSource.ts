@@ -125,6 +125,7 @@ export function createInventedSource(): InventedSource {
       const findings = activeFinding ? [inventedFinding(findingSince ?? 0)] : [];
       const result = latest
         ? {
+            sim_ms: positionMs,
             summary: activeFinding
               ? ('ABNORMAL_OBSERVATION' as const)
               : ('NORMAL_OPERATION' as const),

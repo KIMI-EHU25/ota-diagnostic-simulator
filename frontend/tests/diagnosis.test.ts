@@ -73,7 +73,7 @@ describe('diagnosis follows the engine result and finding code', () => {
       assessVehicle(vehicle, T0 + 400_000, T0),
     );
     for (const assessment of assessments) {
-      expect(assessment.conclusion.title).toBe('No abnormal observation');
+      expect(assessment.conclusion.title).toBe('No abnormality confirmed');
       expect(assessment.conclusion.text).toBe('Fresh reports, and no rule is met.');
       expect(assessment.conclusion.key).toBeNull();
       expect(assessment.unknown).toBe(false);

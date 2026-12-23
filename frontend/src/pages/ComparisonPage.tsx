@@ -76,6 +76,7 @@ export function ComparisonPage({ source }: { source: ComparisonSource }) {
       ? `${(orderIndex % permutations.length) + 1} of ${permutations.length}`
       : null;
   const headline = buildHeadline(entries, state.ended);
+  const resultSimMs = allEntries[0]?.vehicle.result?.sim_ms ?? null;
   const playback = state.ended ? 'ended' : state.paused ? 'paused' : 'playing';
 
   const actions = {
@@ -93,25 +94,27 @@ export function ComparisonPage({ source }: { source: ComparisonSource }) {
       <a className="skip-link" href="#comparison">
         Skip to the comparison
       </a>
-      <header className="topbar">
-        <div className="topbar-inner">
-          <div className="brand">
-            <span>OTA Diagnostic Simulator</span>
-            <span className="recorded-mark">Recorded replay</span>
+      <div className="site-header">
+        <header className="topbar">
+          <div className="topbar-inner">
+            <div className="brand">
+              <span>OTA Diagnostic Simulator</span>
+              <span className="recorded-mark">Recorded replay</span>
+            </div>
+            <button
+              type="button"
+              className="theme-toggle"
+              onClick={() => setTheme((value) => (value === 'light' ? 'dark' : 'light'))}
+              aria-label={theme === 'light' ? 'Switch to dark theme' : 'Switch to light theme'}
+            >
+              {theme === 'light' ? 'Dark theme' : 'Light theme'}
+            </button>
           </div>
-          <button
-            type="button"
-            className="theme-toggle"
-            onClick={() => setTheme((value) => (value === 'light' ? 'dark' : 'light'))}
-            aria-label={theme === 'light' ? 'Switch to dark theme' : 'Switch to light theme'}
-          >
-            {theme === 'light' ? 'Dark theme' : 'Light theme'}
-          </button>
-        </div>
-      </header>
-      <p className="data-notice">
-        Interactive replay of recorded diagnostic engine output using synthetic vehicle data.
-      </p>
+        </header>
+        <p className="data-notice">
+          Interactive replay of recorded diagnostic engine output using synthetic vehicle data.
+        </p>
+      </div>
 
       <main
         id="comparison"
@@ -167,7 +170,12 @@ export function ComparisonPage({ source }: { source: ComparisonSource }) {
             )}
             <div className="page-head">
               <h1>{headline.title}</h1>
-              <p className="sub">{headline.subtitle}</p>
+              <p className="sub">
+                {headline.subtitle}
+                {resultSimMs !== null && (
+                  <> Engine result at {formatAt(resultSimMs, state.timeOriginSimMs)}.</>
+                )}
+              </p>
             </div>
             <MatrixTable
               entries={entries}

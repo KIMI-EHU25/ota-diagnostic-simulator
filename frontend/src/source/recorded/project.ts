@@ -105,6 +105,7 @@ function joinResult(
     ];
   });
   return {
+    sim_ms: simMs,
     summary: result.summary,
     summary_detail: textAt(texts, result.summary_detail),
     summary_evidence_grade: result.summary_evidence_grade,
@@ -153,7 +154,9 @@ export function projectRecording(
       );
       const latest = delivered.length > 0 ? delivered[delivered.length - 1] : null;
       const stepResult = step?.results[index];
-      const result = stepResult ? joinResult(stepResult, catalog, events, simMs, texts) : null;
+      const result = stepResult
+        ? joinResult(stepResult, catalog, events, step.sim_ms, texts)
+        : null;
 
       let observed_outcome: ObservedOutcome | null = null;
       if (end && at >= endPositionMs!) {

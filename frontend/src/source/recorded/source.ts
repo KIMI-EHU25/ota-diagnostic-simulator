@@ -165,19 +165,16 @@ export function createRecordedSource(options: RecordedSourceOptions = {}): Compa
     const barrier = part1.to_t * 1000;
     const next = positionMs + deltaMs;
     if (!part2) {
-      if (next > barrier) {
+      // A tick may land exactly on the barrier (50 ms ticks at 60x/30x/10x do).
+      // Playback the user started must continue through that point by requesting
+      // part 2; it may never stop by itself. Resting at 600 s is a different state
+      // and still requests nothing.
+      if (next >= barrier) {
         positionMs = barrier;
         paused = true;
         clock.pause();
         pendingIntent = { kind: 'play' };
         void loadPart2();
-        return;
-      }
-      if (next >= barrier) {
-        positionMs = barrier;
-        paused = true;
-        clock.pause();
-        setStateAndNotify();
         return;
       }
       positionMs = next;

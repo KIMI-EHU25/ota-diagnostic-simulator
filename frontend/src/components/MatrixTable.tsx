@@ -1,11 +1,16 @@
 import type { CSSProperties, ReactNode } from 'react';
 import type { FindingView, VehicleAtPosition } from '@/contracts';
 import type { Assessment, ConclusionKind, KeyRow } from '@/diagnosis';
-import { NO_CAUSE_NOTE, evidenceGradeWords } from '@/diagnosis';
+import {
+  NO_CAUSE_NOTE,
+  evidenceGradeWords,
+  movingNote,
+  nextCheckText,
+  summaryLabel,
+} from '@/diagnosis';
 import {
   comparedEntries,
   formatAt,
-  formatEta,
   formatMB,
   formatMbps,
   formatPercent,
@@ -173,9 +178,7 @@ function renderMoving(entry: VehicleEntry, t0: number): ReactNode {
     return <span className="val">Update ended</span>;
   }
   const latest = entry.vehicle.latest_report;
-  let note = 'No time estimate';
-  if (assessment.etaMs !== null) note = formatEta(assessment.etaMs);
-  else if (latest && latest.reported_stage !== 'DOWNLOADING') note = 'Download finished';
+  const note = movingNote(assessment, latest?.reported_stage ?? null);
   return (
     <>
       <div className="two">
@@ -242,19 +245,6 @@ function renderLast(entry: VehicleEntry, t0: number): ReactNode {
   );
 }
 
-function nextCheck(entry: VehicleEntry): string {
-  const { assessment } = entry;
-  const finding = assessment.conclusion.finding;
-  if (assessment.conclusion.kind === 'ok') {
-    return 'Nothing for this update. The finding recovered before the end.';
-  }
-  if (assessment.conclusion.kind === 'none' && finding?.resolution === 'RECOVERED') {
-    return 'The finding recovered. No further check is suggested for it.';
-  }
-  if (finding) return finding.suggested_next_check;
-  return 'No check suggested.';
-}
-
 function findingForDetails(entry: VehicleEntry): FindingView | null {
   return entry.assessment.finding;
 }
@@ -312,15 +302,16 @@ function uncertaintyCell(entry: VehicleEntry): ReactNode {
   return <>{finding.uncertainty}</>;
 }
 
-function summaryCell(entry: VehicleEntry, currentSimMs: number, t0: number): ReactNode {
+function summaryCell(entry: VehicleEntry, t0: number): ReactNode {
   const result = entry.vehicle.result;
   if (!result) return <span className="muted">No engine result at this position.</span>;
   return (
     <>
       <p>{result.summary_detail}</p>
       <small>
-        {humanizeIdentifier(result.summary)} · {evidenceGradeWords(result.summary_evidence_grade)} ·{' '}
-        {result.fresh_valid_samples} fresh valid samples · evaluated at {formatAt(currentSimMs, t0)}
+        {summaryLabel(result.summary)} · {evidenceGradeWords(result.summary_evidence_grade)} ·{' '}
+        {result.fresh_valid_samples} fresh valid samples · evaluated at{' '}
+        {formatAt(result.sim_ms, t0)}
       </small>
     </>
   );
@@ -443,12 +434,12 @@ export function MatrixTable({
       key: 'next',
       title: 'What to check next?',
       note: 'From the diagnostic policy',
-      render: (entry) => <>{nextCheck(entry)}</>,
+      render: (entry) => <>{nextCheckText(entry.assessment)}</>,
     },
     {
       key: 'tell',
       title: 'What to tell the owner?',
-      note: 'Suggested wording from the engine',
+      note: 'Suggested wording',
       render: (entry) =>
         entry.assessment.conclusion.tell ? (
           <>“{entry.assessment.conclusion.tell}”</>
@@ -470,7 +461,7 @@ export function MatrixTable({
       {
         key: 'evidence',
         title: 'What evidence is this based on?',
-        note: 'Compared values at this position',
+        note: 'Compared values in this result',
         expanded: true,
         render: (entry) => {
           const finding = findingForDetails(entry);
@@ -505,9 +496,9 @@ export function MatrixTable({
       {
         key: 'summary',
         title: 'What did the engine summarise?',
-        note: 'Diagnostic result at this position',
+        note: 'Diagnostic result shown',
         expanded: true,
-        render: (entry) => summaryCell(entry, currentSimMs, t0SimMs),
+        render: (entry) => summaryCell(entry, t0SimMs),
       },
     );
   }
@@ -522,8 +513,12 @@ export function MatrixTable({
           aria-label="Comparison of vehicle observations at the current position"
         >
           <caption className="vh">
-            Comparison of {n} vehicles at t = {Math.round(positionMs / 1000)} s. Each row asks one
-            question of every vehicle; cells follow the vehicle, not the column position.
+            Comparison of {n} vehicles at engine result{' '}
+            {entries[0]?.vehicle.result
+              ? formatAt(entries[0].vehicle.result.sim_ms, t0SimMs)
+              : `t = ${Math.round(positionMs / 1000)} s`}
+            . Each row asks one question of every vehicle; cells follow the vehicle, not the column
+            position.
           </caption>
           <thead role="rowgroup">
             <tr role="row">

@@ -16,9 +16,19 @@ import type {
   Reading,
   ReceivedProgressValue,
   StageReadingValue,
+  SummaryCode,
   VehicleAtPosition,
 } from '@/contracts';
-import { formatAt, formatPercent, formatSecondsValue, numeric, tOf, trimDecimal } from '@/format';
+import {
+  formatAt,
+  formatEta,
+  formatPercent,
+  formatSecondsValue,
+  humanizeIdentifier,
+  numeric,
+  tOf,
+  trimDecimal,
+} from '@/format';
 
 export type ConclusionKind = 'high' | 'med' | 'unk' | 'ok' | 'failed' | 'none';
 export type KeyRow = 'owner' | 'received' | 'moving' | 'age' | 'last';
@@ -51,6 +61,42 @@ export interface Assessment {
 
 export const NO_CAUSE_NOTE =
   'No cause is established: a finding describes an observed symptom or a gap in observation, not a proven cause.';
+
+const AFTER_DOWNLOAD = new Set([
+  'VERIFYING',
+  'READY_TO_INSTALL',
+  'INSTALLING',
+  'POST_INSTALL_CHECK',
+  'COMPLETED',
+]);
+
+/** A note for the throughput row; "Download finished" only after the download stage. */
+export function movingNote(assessment: Assessment, stage: string | null): string {
+  if (assessment.etaMs !== null) return formatEta(assessment.etaMs);
+  if (stage !== null && AFTER_DOWNLOAD.has(stage)) return 'Download finished';
+  return 'No time estimate';
+}
+
+/** Recovery may be mentioned only for a finding whose resolution is RECOVERED. */
+export function nextCheckText(assessment: Assessment): string {
+  const finding = assessment.conclusion.finding;
+  if (assessment.conclusion.kind === 'ok') {
+    return finding?.resolution === 'RECOVERED'
+      ? 'Nothing for this update. The finding recovered before the end.'
+      : 'Nothing for this update.';
+  }
+  if (assessment.conclusion.kind === 'none' && finding?.resolution === 'RECOVERED') {
+    return 'The finding recovered. No further check is suggested for it.';
+  }
+  if (finding) return finding.suggested_next_check;
+  return 'No check suggested.';
+}
+
+/** Rules-row label: the page never uses the phrase "Normal operation". */
+export function summaryLabel(summary: SummaryCode): string {
+  if (summary === 'NORMAL_OPERATION') return 'No abnormality confirmed';
+  return humanizeIdentifier(summary);
+}
 
 const TITLES: Record<string, string> = {
   DOWNLOAD_STALLED: 'Download stalled',
@@ -281,7 +327,7 @@ function conclusionWithoutOutcome(
         : 'Fresh reports, and no rule is met.';
     return {
       kind: 'none',
-      title: 'No abnormal observation',
+      title: 'No abnormality confirmed',
       text: recoveredText,
       detail: closed ? '' : 'Fresh reports, and no rule is met.',
       key: null,
@@ -330,7 +376,12 @@ export function assessVehicle(
 ): Assessment {
   const report = vehicle.latest_report;
   const findings = vehicle.findings;
-  const active = findings.find(isActive) ?? null;
+  const openFindings = findings.filter((finding) => finding.status === 'OPEN');
+  // An OPEN finding is present-tense evidence. A SUSPENDED finding may be shown as
+  // an earlier finding but never supplies the current conclusion. When telemetry
+  // is stale the engine's OPEN TELEMETRY_STALE is the conclusion to use.
+  const active =
+    openFindings.find((finding) => finding.code === 'TELEMETRY_STALE') ?? openFindings[0] ?? null;
   const lastFinding = findings.length > 0 ? findings[findings.length - 1] : null;
   const allActive = findings.filter(isActive);
   const stale = allActive.some((finding) => finding.code === 'TELEMETRY_STALE');
@@ -376,7 +427,8 @@ export function assessVehicle(
       ? terminalReading(stageValue, report.source_sim_ms, unknown)
       : { state: 'unknown', last: null };
 
-  const ageMs = report === null ? null : Math.max(0, positionSimMs - report.source_sim_ms);
+  const ageSimMs = vehicle.result?.sim_ms ?? positionSimMs;
+  const ageMs = report === null ? null : Math.max(0, ageSimMs - report.source_sim_ms);
   const etaMs =
     report &&
     !unknown &&

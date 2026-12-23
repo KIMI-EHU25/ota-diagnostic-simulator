@@ -111,6 +111,7 @@ export interface FindingView {
 }
 
 export interface DiagnosticResultView {
+  sim_ms: number;
   summary: SummaryCode;
   summary_detail: string;
   summary_evidence_grade: EvidenceGrade;
