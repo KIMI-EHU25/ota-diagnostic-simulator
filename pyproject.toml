@@ -47,4 +47,10 @@ ignore = ["RUF012"]
 known-first-party = ["ota_sim"]
 
 [tool.coverage.run]
+# The API server and the migration/seed commands run in child processes; patch the
+# subprocess bootstrap so their lines are measured too. Each process writes its own
+# data file (parallel) and a SIGTERM still flushes it.
 source = ["backend/ota_sim"]
+patch = ["subprocess"]
+parallel = true
+sigterm = true
