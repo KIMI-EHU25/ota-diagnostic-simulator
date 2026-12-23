@@ -1,0 +1,248 @@
+/**
+ * Shared vocabulary for the recorded comparison page.
+ *
+ * The technician-facing names and field spellings mirror the technician views in
+ * the database (`vehicles`, `sessions`, `telemetry_samples`, `findings`,
+ * `session_events`, `diagnostic_policies`). A `Reading` states whether a value is
+ * current or whether the engine says it is no longer current. Nothing in this
+ * folder knows about a source, a clock, a component or an engine implementation.
+ */
+
+export type SyntheticVehicleCode = string;
+export type ObservedOutcome = 'COMPLETED' | 'FAILED' | 'CANCELLED' | 'UNCONFIRMED' | 'PENDING';
+
+export type SummaryCode =
+  'CONFIRMED_FAILURE' | 'INSUFFICIENT_EVIDENCE' | 'ABNORMAL_OBSERVATION' | 'NORMAL_OPERATION';
+
+export type EvidenceGrade = 'STRONG' | 'MODERATE' | 'LIMITED' | 'INSUFFICIENT';
+export type FindingClassification =
+  'OBSERVED_SYMPTOM' | 'POSSIBLE_CONTRIBUTOR' | 'OBSERVABILITY_GAP';
+export type FindingStatus = 'OPEN' | 'SUSPENDED' | 'RESOLVED' | 'ENDED_UNRESOLVED';
+export type FindingSeverity = 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW' | 'INFO';
+export type Resolution = 'RECOVERED' | 'ENDED_UNRESOLVED';
+export type DiagnosticEventType =
+  | 'FINDING_OPENED'
+  | 'FINDING_SUSPENDED'
+  | 'FINDING_RESUMED'
+  | 'FINDING_RECOVERED'
+  | 'FINDING_ENDED_UNRESOLVED';
+
+export type JsonScalar = string | number | boolean | null;
+export type ComparedValues = Record<string, JsonScalar>;
+
+/** A value known at a position, or the engine's statement that it is not known now. */
+export interface CurrentReading<T> {
+  state: 'current';
+  value: T;
+  at_sim_ms: number;
+}
+
+export interface UnknownReading<T> {
+  state: 'unknown';
+  last: { value: T; at_sim_ms: number } | null;
+}
+
+export type Reading<T> = CurrentReading<T> | UnknownReading<T>;
+
+/** Explicit columns of the technician vehicle projection used by the recording. */
+export interface VehicleView {
+  synthetic_code: SyntheticVehicleCode;
+  profile: string;
+  starting_version: string;
+  target_version: string;
+  package_size_bytes: number;
+}
+
+/** The delivered-report columns of the technician telemetry view. */
+export interface TelemetrySampleView {
+  source_sequence: number;
+  source_sim_ms: number;
+  delivered_sim_ms: number;
+  heartbeat: boolean;
+  terminal_report: boolean;
+  reported_stage: string;
+  retained_bytes: number;
+  package_size_bytes: number;
+  displayed_progress_pct: string;
+  throughput_mbps: string;
+  connected: boolean;
+  retries: number;
+  latency_ms: number | null;
+  storage_available_bytes: number;
+  reported_version: string;
+  target_version: string;
+  failure_code: string | null;
+}
+
+export interface RecordedReport extends TelemetrySampleView {
+  synthetic_code: SyntheticVehicleCode;
+}
+
+export interface FindingEvidenceView {
+  phase: DiagnosticEventType;
+  sim_ms: number;
+  sample_refs: readonly number[];
+  compared_values: ComparedValues;
+  threshold: string;
+  reason: string | null;
+}
+
+/** One finding at one position: static catalog fields plus the current step's values. */
+export interface FindingView {
+  occurrence_id: string;
+  code: string;
+  scope: string;
+  classification: FindingClassification;
+  severity: FindingSeverity;
+  evidence_grade: EvidenceGrade;
+  status: FindingStatus;
+  status_reason: string | null;
+  first_seen_sim_ms: number;
+  detected_sim_ms: number;
+  last_seen_sim_ms: number;
+  resolved_sim_ms: number | null;
+  resolution: Resolution | null;
+  sample_refs: readonly number[];
+  compared_values: ComparedValues;
+  threshold: string;
+  suggested_next_check: string;
+  uncertainty: string;
+  evidence_history: readonly FindingEvidenceView[];
+}
+
+export interface DiagnosticResultView {
+  summary: SummaryCode;
+  summary_detail: string;
+  summary_evidence_grade: EvidenceGrade;
+  fresh_valid_samples: number;
+  findings: readonly FindingView[];
+}
+
+/** A technician.session_events projection (diagnostic events only in the recording). */
+export interface SessionEventView {
+  event_index: number;
+  event_type: DiagnosticEventType;
+  sim_ms: number;
+  code: string;
+  occurrence_id: string;
+  status_after: FindingStatus;
+  evidence: FindingEvidenceView;
+}
+
+/** Everything the presentation may use for one vehicle at the current position. */
+export interface VehicleAtPosition {
+  vehicle: VehicleView;
+  reports: readonly RecordedReport[];
+  latest_report: RecordedReport | null;
+  result: DiagnosticResultView | null;
+  findings: readonly FindingView[];
+  observed_outcome: ObservedOutcome | null;
+}
+
+/** A technician.diagnostic_policies row, used for provenance in the details. */
+export interface DiagnosticPolicyView {
+  hash: string;
+  version: string;
+  canonical_json: string;
+}
+
+/** Recording envelope fields shared by both parts. */
+export interface RecordingEnvelope {
+  format: 'ota-recording/1';
+  part: number;
+  from_t: number;
+  to_t: number;
+  step_ms: number;
+  t0_sim_ms: number;
+  engine_version: string;
+  policy_version: string;
+  policy_hash: string;
+}
+
+export interface RecordingFinding {
+  occurrence_id: string;
+  synthetic_code: SyntheticVehicleCode;
+  code: string;
+  scope: string;
+  classification: FindingClassification;
+  severity: FindingSeverity;
+  evidence_grade: EvidenceGrade;
+  first_seen_sim_ms: number;
+  detected_sim_ms: number;
+  threshold: number;
+  suggested_next_check: number;
+  uncertainty: number;
+}
+
+export interface RecordingStepFinding {
+  finding: number;
+  status: FindingStatus;
+  status_reason: number | null;
+  last_seen_sim_ms: number;
+  resolved_sim_ms: number | null;
+  resolution: Resolution | null;
+  sample_refs: readonly number[];
+  compared_values: ComparedValues;
+}
+
+export interface RecordingResult {
+  summary: SummaryCode;
+  summary_detail: number;
+  summary_evidence_grade: EvidenceGrade;
+  fresh_valid_samples: number;
+  findings: readonly RecordingStepFinding[];
+}
+
+export interface RecordingStep {
+  t: number;
+  sim_ms: number;
+  results: readonly RecordingResult[];
+}
+
+export interface RecordingEvent {
+  event_index: number;
+  event_type: DiagnosticEventType;
+  sim_ms: number;
+  code: string;
+  occurrence_id: string;
+  status_after: FindingStatus;
+  evidence: {
+    phase: DiagnosticEventType;
+    sim_ms: number;
+    sample_refs: readonly number[];
+    compared_values: ComparedValues;
+    threshold: number;
+    reason: string | null;
+  };
+}
+
+export interface RecordingEnd {
+  t: number;
+  sim_ms: number;
+  observed_outcome: Record<SyntheticVehicleCode, ObservedOutcome>;
+}
+
+export interface RecordingPart extends RecordingEnvelope {
+  vehicles: readonly VehicleView[];
+  texts: readonly string[];
+  findings: readonly RecordingFinding[];
+  reports: readonly RecordedReport[];
+  steps: readonly RecordingStep[];
+  events: readonly RecordingEvent[];
+  end?: RecordingEnd;
+}
+
+/** A size that is safe to render in MB without losing the stored byte value. */
+export interface ReceivedProgressValue {
+  retained_bytes: number;
+  package_size_bytes: number;
+  progress_pct: number;
+}
+
+export interface StageReadingValue {
+  reported_stage: string;
+  connected: boolean;
+  failure_code: string | null;
+  reported_version: string;
+  terminal_report: boolean;
+}

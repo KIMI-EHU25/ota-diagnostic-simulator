@@ -1,0 +1,109 @@
+import type { SourceState } from '@/source';
+import { formatT } from '@/format';
+
+export interface DockActions {
+  play: () => void;
+  pause: () => void;
+  seek: (positionMs: number) => void;
+  seekToEnd: () => void;
+  setSpeed: (multiplier: number) => void;
+  restart: () => void;
+  changeOrder: () => void;
+}
+
+interface TransportDockProps {
+  state: SourceState;
+  actions: DockActions;
+  canChangeOrder: boolean;
+  orderLabel: string | null;
+}
+
+function sameCheckpoint(positionMs: number, checkpointMs: number | null): boolean {
+  if (checkpointMs === null) return false;
+  return Math.abs(positionMs - checkpointMs) < 1;
+}
+
+export function TransportDock({ state, actions, canChangeOrder, orderLabel }: TransportDockProps) {
+  const ready = state.status === 'ready';
+  const canPlay = ready && state.paused && !state.ended;
+  const canPause = ready && !state.paused && !state.ended;
+  const canSpeed = ready && !state.ended && state.capabilities.speeds.length > 0;
+  const canSeek = ready && state.capabilities.seek;
+  const statusName = state.ended ? 'Ended' : state.paused ? 'Paused' : 'Playing';
+
+  return (
+    <footer className="dock" aria-label="Recording playback controls">
+      <div className="dock-state">
+        <b>{statusName}</b>
+        <small>
+          t = {formatT(state.positionMs, 0)} · virtual time · {state.speed}x
+        </small>
+      </div>
+      <div className="dock-controls">
+        <button
+          type="button"
+          className="dock-btn dock-primary"
+          onClick={actions.play}
+          disabled={!canPlay}
+        >
+          Play
+        </button>
+        <button type="button" className="dock-btn" onClick={actions.pause} disabled={!canPause}>
+          Pause
+        </button>
+        {state.capabilities.speeds.length > 0 && (
+          <span className="dock-speeds" role="group" aria-label="Playback speed">
+            {state.capabilities.speeds.map((speed) => (
+              <button
+                key={speed}
+                type="button"
+                className="dock-btn dock-small"
+                aria-pressed={state.speed === speed}
+                disabled={!canSpeed}
+                onClick={() => actions.setSpeed(speed)}
+              >
+                {speed}x
+              </button>
+            ))}
+          </span>
+        )}
+        {state.capabilities.checkpoints.length > 0 && (
+          <span className="dock-checkpoints" role="group" aria-label="Checkpoints">
+            {state.capabilities.checkpoints.map((checkpoint) => {
+              const atEnd = checkpoint.positionMs === null;
+              const current = atEnd
+                ? state.ended
+                : sameCheckpoint(state.positionMs, checkpoint.positionMs);
+              return (
+                <button
+                  key={checkpoint.id}
+                  type="button"
+                  className="dock-btn dock-small"
+                  aria-pressed={current}
+                  disabled={!canSeek}
+                  onClick={() =>
+                    checkpoint.positionMs === null
+                      ? actions.seekToEnd()
+                      : actions.seek(checkpoint.positionMs)
+                  }
+                >
+                  {checkpoint.label}
+                </button>
+              );
+            })}
+          </span>
+        )}
+        {canChangeOrder && (
+          <button type="button" className="dock-btn" onClick={actions.changeOrder}>
+            Change order{orderLabel ? ` (${orderLabel})` : ''}
+          </button>
+        )}
+        {state.ended && state.capabilities.restart && (
+          <button type="button" className="dock-btn" onClick={actions.restart} disabled={!ready}>
+            Replay from start
+          </button>
+        )}
+      </div>
+    </footer>
+  );
+}
