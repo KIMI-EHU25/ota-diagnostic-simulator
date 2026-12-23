@@ -1,0 +1,435 @@
+"""Readiness, unavailability recovery, both-pool health, connection cuts and load."""
+
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import functools
+import subprocess
+import sys
+import time
+
+import asyncpg
+import httpx
+import pytest
+
+from . import support
+from .support import DatabaseUrls, assert_error, connected, wait_for_ready
+
+pytestmark = pytest.mark.integration
+
+ROLES = ("ota_app", "ota_technician")
+
+
+def _run(coroutine):
+    return asyncio.run(coroutine)
+
+
+async def _set_role_login(dsn: str, role: str, *, enabled: bool) -> None:
+    assert role in ROLES
+    action = "LOGIN" if enabled else "NOLOGIN"
+    async with connected(dsn) as connection:
+        await connection.execute(f"ALTER ROLE {role} {action}")
+
+
+async def _terminate_role_backends(dsn: str, roles: tuple[str, ...]) -> int:
+    async with connected(dsn) as connection:
+        rows = await connection.fetch(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+            "WHERE usename = ANY($1::text[]) AND pid <> pg_backend_pid()",
+            list(roles),
+        )
+    return len(rows)
+
+
+async def _role_backend_count(dsn: str, role: str) -> int:
+    async with connected(dsn) as connection:
+        return int(
+            await connection.fetchval(
+                "SELECT count(*) FROM pg_stat_activity WHERE usename = $1", role
+            )
+        )
+
+
+def _wait_role_backends_gone(dsn: str, role: str, *, timeout: float = 8.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if _run(_role_backend_count(dsn, role)) == 0:
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"backends of {role} did not terminate")
+
+
+def _break_role(urls: DatabaseUrls, role: str) -> None:
+    """Make one role unable to log in again (works under trust and password auth)."""
+
+    _run(_set_role_login(urls.admin_dsn, role, enabled=False))
+    _run(_terminate_role_backends(urls.admin_dsn, (role,)))
+    _wait_role_backends_gone(urls.admin_dsn, role)
+
+
+def _restore_role(urls: DatabaseUrls, role: str) -> None:
+    _run(_set_role_login(urls.admin_dsn, role, enabled=True))
+    _run(_terminate_role_backends(urls.admin_dsn, (role,)))
+    _wait_role_backends_gone(urls.admin_dsn, role)
+
+
+def test_schema_mismatch_is_503_and_recovers_without_restart(
+    api_client: httpx.Client,
+    api_server: support.ApiServer,
+    db_urls: DatabaseUrls,
+) -> None:
+    async def read_revision() -> str:
+        async with connected(db_urls.owner_dsn) as connection:
+            return str(await connection.fetchval("SELECT version_num FROM runner.alembic_version"))
+
+    async def write_revision(value: str) -> None:
+        async with connected(db_urls.owner_dsn) as connection:
+            await connection.execute("UPDATE runner.alembic_version SET version_num = $1", value)
+
+    original = _run(read_revision())
+    assert original == "0001_initial"
+    _run(write_revision("000000000000"))
+    try:
+        mismatch = wait_for_ready(
+            api_server.base_url,
+            expected_status=503,
+            expected_code="SCHEMA_MISMATCH",
+            timeout=20.0,
+        )
+        assert_error(mismatch, 503, "SCHEMA_MISMATCH")
+        assert api_client.get("/health/live").status_code == 200
+        assert api_server.process is not None and api_server.process.poll() is None
+    finally:
+        _run(write_revision(original))
+
+    recovered = wait_for_ready(api_server.base_url, expected_status=200, timeout=20.0)
+    assert recovered.json() == {"status": "ready"}
+    assert api_client.get("/sessions").status_code == 200
+    assert api_client.get("/health/live").status_code == 200
+
+
+def test_live_without_database_ready_503_and_recovery_without_restart(
+    db_urls: DatabaseUrls, tmp_path
+) -> None:
+    outage_name = support.derived_database_name(db_urls, "outage")
+    assert outage_name.endswith("_test")
+    support.drop_database(db_urls, outage_name)
+    outage_urls = db_urls.with_database(outage_name)
+    log_path = tmp_path / "outage-server.log"
+    server = support.start_api_server(outage_urls, log_path, wait_ready=False, timeout=45.0)
+    try:
+        assert httpx.get(server.api_url + "/health/live", timeout=10.0).status_code == 200
+        assert_error(
+            httpx.get(server.api_url + "/health/ready", timeout=10.0),
+            503,
+            "DATABASE_UNAVAILABLE",
+        )
+        for path in ("/sessions", "/vehicles", "/scenarios"):
+            assert_error(
+                httpx.get(server.api_url + path, timeout=10.0),
+                503,
+                "DATABASE_UNAVAILABLE",
+            )
+
+        # The process is still alive and the database is then created in place.
+        assert server.process is not None and server.process.poll() is None
+        for command in ("bootstrap", "migrate"):
+            result = support.run_manage(command, outage_urls)
+            assert result.returncode == 0, (command, result.stderr[-800:])
+
+        ready = wait_for_ready(server.base_url, expected_status=200, timeout=25.0)
+        assert ready.json() == {"status": "ready"}
+        assert server.process.poll() is None
+        assert httpx.get(server.api_url + "/sessions", timeout=20.0).json() == {
+            "items": [],
+            "next_cursor": None,
+        }
+        assert httpx.get(server.api_url + "/scenarios", timeout=20.0).json() == {
+            "items": [],
+            "next_cursor": None,
+        }
+        assert httpx.get(server.api_url + "/health/live", timeout=10.0).status_code == 200
+    finally:
+        server.stop()
+        support.drop_database(db_urls, outage_name)
+
+
+def test_readiness_checks_both_pools(
+    api_client: httpx.Client,
+    api_server: support.ApiServer,
+    db_urls: DatabaseUrls,
+) -> None:
+    try:
+        # Break only the technician login: the application pool keeps working.
+        _break_role(db_urls, "ota_technician")
+        mismatch = wait_for_ready(
+            api_server.base_url,
+            expected_status=503,
+            expected_code="DATABASE_UNAVAILABLE",
+            timeout=20.0,
+        )
+        assert_error(mismatch, 503, "DATABASE_UNAVAILABLE")
+        assert api_client.get("/scenarios").status_code == 200
+        assert_error(api_client.get("/sessions"), 503, "DATABASE_UNAVAILABLE")
+        assert_error(api_client.get("/vehicles"), 503, "DATABASE_UNAVAILABLE")
+        assert api_client.get("/health/live").status_code == 200
+
+        _restore_role(db_urls, "ota_technician")
+        assert wait_for_ready(api_server.base_url, expected_status=200, timeout=25.0)
+        assert api_client.get("/sessions").status_code == 200
+
+        # Break only the application login: the technician pool keeps working.
+        _break_role(db_urls, "ota_app")
+        mismatch = wait_for_ready(
+            api_server.base_url,
+            expected_status=503,
+            expected_code="DATABASE_UNAVAILABLE",
+            timeout=20.0,
+        )
+        assert_error(mismatch, 503, "DATABASE_UNAVAILABLE")
+        assert api_client.get("/sessions").status_code == 200
+        assert api_client.get("/vehicles").status_code == 200
+        assert_error(api_client.get("/scenarios"), 503, "DATABASE_UNAVAILABLE")
+        blocked_vehicle = support.vehicle_payload()
+        assert_error(
+            api_client.post("/vehicles", json=blocked_vehicle),
+            503,
+            "DATABASE_UNAVAILABLE",
+        )
+        assert api_client.get("/health/live").status_code == 200
+
+        _restore_role(db_urls, "ota_app")
+        assert wait_for_ready(api_server.base_url, expected_status=200, timeout=25.0)
+        assert api_client.get("/scenarios").status_code == 200
+        assert blocked_vehicle["synthetic_code"] not in {
+            item["synthetic_code"] for item in api_client.get("/vehicles").json()["items"]
+        }
+    finally:
+        for role in ROLES:
+            _run(_set_role_login(db_urls.admin_dsn, role, enabled=True))
+            _run(_terminate_role_backends(db_urls.admin_dsn, (role,)))
+        assert wait_for_ready(api_server.base_url, expected_status=200, timeout=30.0)
+
+
+async def _session_invariants(urls: DatabaseUrls) -> set[str]:
+    """Every session has its six rows, one event 1, and no orphans exist."""
+
+    async with connected(urls.owner_dsn) as connection:
+        session_rows = await connection.fetch("SELECT id::text FROM runner.update_sessions")
+        session_ids = {row["id"] for row in session_rows}
+        for table in (
+            "runner.runner_states",
+            "observed.session_summaries",
+            "private.simulation_configs",
+            "private.session_truth",
+        ):
+            count = await connection.fetchval(f"SELECT count(*) FROM {table}")
+            assert count == len(session_ids), (table, count, len(session_ids))
+        events = await connection.fetch(
+            "SELECT session_id::text AS session_id, count(*) AS count, "
+            "min(event_id) AS min_event, max(event_id) AS max_event "
+            "FROM runner.session_events GROUP BY session_id"
+        )
+        assert len(events) == len(session_ids), (len(events), len(session_ids))
+        for row in events:
+            assert row["count"] == 1, row
+            assert row["min_event"] == 1 and row["max_event"] == 1, row
+        good_created = await connection.fetchval(
+            "SELECT count(*) FROM runner.session_events "
+            "WHERE event_id = 1 AND event_type = 'SESSION_CREATED' AND visibility = 'ADMIN'"
+        )
+        assert good_created == len(session_ids)
+        return session_ids
+
+
+def test_connection_cuts_return_only_clean_responses_and_leave_no_partial_sessions(
+    api_client: httpx.Client,
+    api_server: support.ApiServer,
+    db_urls: DatabaseUrls,
+) -> None:
+    vehicle = support.seeded_vehicle(api_client)
+    scenario_id = support.scenario_id_by_slug(api_client, "healthy")
+    baseline = support.create_session(api_client, vehicle["id"], scenario_id)
+    payload = {
+        "vehicle_id": vehicle["id"],
+        "scenario_id": scenario_id,
+        "target_version": "SYN-1.5.0",
+        "seed": 21,
+    }
+
+    def post_loop() -> list[httpx.Response | Exception]:
+        outcomes: list[httpx.Response | Exception] = []
+        for _ in range(8):
+            try:
+                outcomes.append(
+                    httpx.post(f"{api_server.api_url}/sessions", json=payload, timeout=30.0)
+                )
+            except httpx.HTTPError as exc:  # surfaced as a failure below
+                outcomes.append(exc)
+            time.sleep(0.03)
+        return outcomes
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(post_loop) for _ in range(2)]
+        for _ in range(8):
+            _run(_terminate_role_backends(db_urls.admin_dsn, ROLES))
+            time.sleep(0.06)
+        outcomes: list[httpx.Response | Exception] = []
+        for future in futures:
+            outcomes.extend(future.result(timeout=90))
+
+    accepted_ids: set[str] = set()
+    for outcome in outcomes:
+        assert isinstance(outcome, httpx.Response), f"client-side failure: {outcome!r}"
+        if outcome.status_code == 201:
+            body = outcome.json()
+            assert set(body) == support.SESSION_FIELDS
+            assert body["runner_state"] == "CREATED"
+            accepted_ids.add(body["id"])
+        elif outcome.status_code == 500:
+            assert_error(outcome, 500, "INTERNAL_ERROR")
+        elif outcome.status_code == 503:
+            assert_error(outcome, 503, "DATABASE_UNAVAILABLE")
+        else:
+            raise AssertionError(f"unexpected status {outcome.status_code}: {outcome.text[:300]}")
+
+    assert wait_for_ready(api_server.base_url, expected_status=200, timeout=30.0)
+    session_ids = _run(_session_invariants(db_urls))
+    assert baseline["id"] in session_ids
+    assert accepted_ids <= session_ids, (
+        f"201 responses not persisted: {sorted(accepted_ids - session_ids)}"
+    )
+
+    listed = api_client.get("/sessions", params={"limit": 200})
+    assert listed.status_code == 200
+    assert len(listed.json()["items"]) == len(session_ids)
+    assert api_client.get("/health/ready").status_code == 200
+
+
+def test_sixty_concurrent_reads_use_at_most_twenty_five_connections(
+    api_client: httpx.Client,
+    api_server: support.ApiServer,
+    db_urls: DatabaseUrls,
+) -> None:
+    vehicle = support.create_vehicle(api_client)
+    scenario_id = support.scenario_id_by_slug(api_client, "healthy")
+    session = support.create_session(api_client, vehicle["id"], scenario_id)
+
+    paths = (
+        ["/sessions"] * 20
+        + [f"/sessions/{session['id']}"] * 10
+        + ["/vehicles"] * 15
+        + ["/scenarios"] * 15
+    )
+    assert len(paths) == 60
+
+    async def scenario() -> tuple[int, int, list[httpx.Response]]:
+        admin = await asyncpg.connect(db_urls.admin_dsn, timeout=15)
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=60)
+        try:
+            loop = asyncio.get_running_loop()
+            futures = [
+                loop.run_in_executor(
+                    executor,
+                    functools.partial(httpx.get, api_server.api_url + path, timeout=60.0),
+                )
+                for path in paths
+            ]
+
+            async def count_connections() -> int:
+                return int(
+                    await admin.fetchval(
+                        "SELECT count(*) FROM pg_stat_activity "
+                        "WHERE datname = $1 AND usename = ANY($2::text[])",
+                        db_urls.database,
+                        list(ROLES),
+                    )
+                )
+
+            peak = 0
+            while not all(future.done() for future in futures):
+                peak = max(peak, await count_connections())
+                await asyncio.sleep(0.01)
+            responses = list(await asyncio.gather(*futures))
+            final_count = await count_connections()
+            return peak, final_count, responses
+        finally:
+            executor.shutdown(wait=True)
+            await admin.close()
+
+    peak, final_count, responses = _run(scenario())
+    failures = [
+        (response.status_code, response.text[:200])
+        for response in responses
+        if response.status_code != 200
+    ]
+    assert not failures, failures
+    for path, response in zip(paths, responses, strict=True):
+        body = response.json()
+        if path == f"/sessions/{session['id']}":
+            assert set(body) == support.SESSION_FIELDS
+        else:
+            assert set(body) == {"items", "next_cursor"}
+    assert peak <= 25, f"peak database connections {peak} exceeds 25"
+    assert final_count <= 25, f"idle database connections {final_count} exceeds 25"
+    assert peak > 0
+
+    # Every response was read with one of the two bounded pools.
+    assert api_client.get("/health/ready").status_code == 200
+
+
+def test_missing_database_setting_stops_startup_and_names_the_variable(
+    db_urls: DatabaseUrls,
+) -> None:
+    for variable in ("OTA_TECHNICIAN_DATABASE_URL", "OTA_DATABASE_URL"):
+        env = support.manage_env(db_urls)
+        env.pop(variable)
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "uvicorn",
+                "ota_sim.api.app:app",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(support.free_port()),
+            ],
+            cwd=support.REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=40,
+        )
+        output = result.stdout + result.stderr
+        assert result.returncode != 0, (variable, output[-500:])
+        assert variable in output, (variable, output[-800:])
+        for password in (
+            db_urls.owner.password,
+            db_urls.app.password,
+            db_urls.technician.password,
+        ):
+            assert password and password not in output, (
+                f"a database password leaked while reporting {variable}"
+            )
+
+
+def test_server_log_has_no_secret_or_sql_from_startup_and_errors(
+    api_server: support.ApiServer, db_urls: DatabaseUrls
+) -> None:
+    # Force a few error paths, then inspect everything the server has logged.
+    for path in ("/not-a-route", "/api/v1/sessions/not-a-uuid"):
+        httpx.get(api_server.base_url + path, timeout=10.0)
+    time.sleep(0.25)
+    log = api_server.read_log()
+    for password in (
+        db_urls.owner.password,
+        db_urls.app.password,
+        db_urls.technician.password,
+    ):
+        assert password and password not in log
+    for fragment in ("postgresql://", "postgresql+asyncpg://", "SELECT ", "INSERT "):
+        assert fragment not in log, fragment
+    assert "Traceback" not in log
+    assert "X-Request-ID" not in log

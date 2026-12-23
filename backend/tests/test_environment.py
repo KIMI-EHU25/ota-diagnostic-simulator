@@ -12,7 +12,14 @@ ROOT = Path(__file__).resolve().parents[2]
 def test_env_01_and_02_runtime_pins_and_locks_are_committed():
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert pyproject["project"]["requires-python"] == ">=3.12,<3.13"
-    assert pyproject["project"]["dependencies"] == ["pydantic==2.14.4"]
+    assert pyproject["project"]["dependencies"] == [
+        "alembic==1.20.1",
+        "asyncpg==0.32.0",
+        "fastapi==0.168.4",
+        "pydantic==2.14.4",
+        "sqlalchemy[asyncio]==2.1.10",
+        "uvicorn==0.58.0",
+    ]
     assert (ROOT / ".python-version").read_text(encoding="utf-8").strip() == "3.12.13"
     assert (ROOT / ".node-version").read_text(encoding="utf-8").strip() == "22.24.0"
     assert (ROOT / "uv.lock").is_file()
