@@ -84,7 +84,7 @@ def _valid_payloads(vehicle_id: uuid.UUID) -> dict:
         EventType.SESSION_RESUMED: SessionResumedPayload(speed=1),
         EventType.SESSION_FINISHED: SessionFinishedPayload(observed_outcome="COMPLETED"),
         EventType.SESSION_CANCELLED: SessionCancelledPayload(),
-        EventType.RESTART_PAUSED: RestartPausedPayload(),
+        EventType.RESTART_PAUSED: RestartPausedPayload(reason="BACKEND_RESTART"),
         EventType.SPEED_CHANGED: SpeedChangedPayload(old_speed=1, new_speed=5),
         EventType.RESOURCE_LIMIT: ResourceLimitPayload(resource="event_rows", limit=100),
         EventType.OWNER_CHANGED: OwnerChangedPayload(owner_epoch=2, previous_epoch=1),

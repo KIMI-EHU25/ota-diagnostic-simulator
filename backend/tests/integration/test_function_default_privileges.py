@@ -22,7 +22,7 @@ from .support import DatabaseUrls, connected
 pytestmark = pytest.mark.integration
 
 SCHEMAS = ("private", "runner", "observed", "technician", "public")
-HEAD = "0002_function_defaults"
+HEAD = "0003_runner_recovery"
 
 
 def _run(coroutine):
@@ -43,6 +43,11 @@ def _alembic(urls: DatabaseUrls, *arguments: str) -> subprocess.CompletedProcess
 async def _version(urls: DatabaseUrls) -> str:
     async with connected(urls.owner_dsn) as connection:
         return str(await connection.fetchval("SELECT version_num FROM runner.alembic_version"))
+
+
+async def _ownership_epoch(urls: DatabaseUrls) -> int:
+    async with connected(urls.owner_dsn) as connection:
+        return int(await connection.fetchval("SELECT epoch FROM runner.runner_ownership"))
 
 
 async def _create_function(urls: DatabaseUrls, schema: str, name: str) -> None:
@@ -189,7 +194,13 @@ def test_upgrade_from_0001_with_data_applies_the_global_function_default(
         result = support.run_manage("migrate", urls)
         assert result.returncode == 0, result.stderr[-800:]
         assert _run(_version(urls)) == HEAD
-        assert support.snapshot_database(urls) == before
+        # The new migration adds the single ownership row: every earlier row is
+        # unchanged, and the new table holds exactly one row at the initial epoch.
+        after = support.snapshot_database(urls)
+        ownership = after.pop("runner.runner_ownership", "")
+        assert ownership.startswith("1:"), ownership
+        assert after == before
+        assert _run(_ownership_epoch(urls)) == 0
 
         # The revision changes the default only: an existing function keeps its ACL.
         old_after = _run(_inspect_functions(urls, [old]))

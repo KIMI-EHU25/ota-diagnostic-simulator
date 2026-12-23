@@ -26,6 +26,12 @@ from ota_sim.api.errors import (
 from ota_sim.api.pagination import InvalidCursor, ScenarioCursor, SessionCursor, VehicleCursor
 from ota_sim.persistence.pools import ApplicationPool, TechnicianPool, create_pools
 from ota_sim.persistence.settings import load_settings
+from ota_sim.runner.service import RunnerSupervisor, RunnerUnavailable
+from ota_sim.runner.store import (
+    SessionConflict,
+    SessionNotFound,
+    StaleOwner,
+)
 
 _ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
     422: {
@@ -98,11 +104,15 @@ def _configure_logging() -> None:
 def create_app(app_pool: ApplicationPool, technician_pool: TechnicianPool) -> FastAPI:
     """Build the app around exactly one application pool and one technician pool."""
 
+    runner = RunnerSupervisor(app_pool, technician_pool)
+
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        await runner.start()
         try:
             yield
         finally:
+            await runner.stop()
             await app_pool.dispose()
             await technician_pool.dispose()
 
@@ -116,6 +126,7 @@ def create_app(app_pool: ApplicationPool, technician_pool: TechnicianPool) -> Fa
     )
     app.state.app_pool = app_pool
     app.state.technician_pool = technician_pool
+    app.state.runner = runner
     install_exception_handlers(app)
     app.add_middleware(SafeApiMiddleware)
 
@@ -134,6 +145,8 @@ def create_app(app_pool: ApplicationPool, technician_pool: TechnicianPool) -> Fa
     async def health_ready() -> schemas.ReadyOut:
         """Both pools reachable and Alembic at the head revision; recovers on its own."""
 
+        if not runner.ready:
+            raise ApiError(503, "DATABASE_UNAVAILABLE")
         await readiness.check_ready(app_pool, technician_pool)
         return schemas.ReadyOut(status="ready")
 
@@ -278,6 +291,48 @@ def create_app(app_pool: ApplicationPool, technician_pool: TechnicianPool) -> Fa
         )
         # The response is read back through the technician view, never from write
         # values, so a POST cannot reveal more than a GET.
+        row = await technician_reads.get_session(technician_pool, session_id)
+        if row is None:
+            raise ApiError(500, "INTERNAL_ERROR")
+        return schemas.SessionOut.model_validate(row)
+
+    @app.post(
+        "/api/v1/sessions/{session_id}/start",
+        response_model=schemas.SessionOut,
+        responses=_responses(not_found=True, conflict=True),
+        tags=["sessions"],
+    )
+    async def start_session(session_id: UUID, request: Request) -> schemas.SessionOut:
+        _check_query(request, frozenset())
+        try:
+            await runner.start_session(session_id)
+        except SessionNotFound:
+            raise ApiError.not_found() from None
+        except (SessionConflict, StaleOwner):
+            raise ApiError(409, "CONFLICT") from None
+        except RunnerUnavailable:
+            raise ApiError(503, "DATABASE_UNAVAILABLE") from None
+        row = await technician_reads.get_session(technician_pool, session_id)
+        if row is None:
+            raise ApiError(500, "INTERNAL_ERROR")
+        return schemas.SessionOut.model_validate(row)
+
+    @app.post(
+        "/api/v1/sessions/{session_id}/resume",
+        response_model=schemas.SessionOut,
+        responses=_responses(not_found=True, conflict=True),
+        tags=["sessions"],
+    )
+    async def resume_session(session_id: UUID, request: Request) -> schemas.SessionOut:
+        _check_query(request, frozenset())
+        try:
+            await runner.resume_session(session_id)
+        except SessionNotFound:
+            raise ApiError.not_found() from None
+        except (SessionConflict, StaleOwner):
+            raise ApiError(409, "CONFLICT") from None
+        except RunnerUnavailable:
+            raise ApiError(503, "DATABASE_UNAVAILABLE") from None
         row = await technician_reads.get_session(technician_pool, session_id)
         if row is None:
             raise ApiError(500, "INTERNAL_ERROR")

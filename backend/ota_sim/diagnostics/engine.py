@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import itertools
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from decimal import Decimal
+from typing import Any
 
 from ota_sim.diagnostics.contracts import (
     DiagnosticEvent,
@@ -19,6 +20,7 @@ from ota_sim.diagnostics.contracts import (
     Resolution,
     SummaryCode,
 )
+from ota_sim.diagnostics.memory import DiagnosticMemory
 from ota_sim.diagnostics.policy import DiagnosticPolicy
 from ota_sim.observation.contracts import ObservedSnapshot, OtaStage
 
@@ -40,6 +42,47 @@ _RULE_ORDER = (
     "EXCESSIVE_RETRIES",
     "TELEMETRY_STALE",
 )
+
+
+def _coerce_report_row(item: ObservedSnapshot | Mapping[str, Any]) -> ObservedSnapshot:
+    """Admit a stored report row; columns outside the observation model are ignored."""
+
+    if isinstance(item, ObservedSnapshot):
+        return item
+    if isinstance(item, Mapping):
+        values = {name: item[name] for name in ObservedSnapshot.model_fields if name in item}
+        return ObservedSnapshot.model_validate(values)
+    raise TypeError("report rows must be ObservedSnapshot values or mappings")
+
+
+def _coerce_finding_row(item: Finding | Mapping[str, Any], policy: DiagnosticPolicy) -> Finding:
+    """Admit a stored finding row, filling policy identity from the restore policy."""
+
+    if isinstance(item, Finding):
+        finding = item
+    elif isinstance(item, Mapping):
+        values = {name: item[name] for name in Finding.model_fields if name in item}
+        values.setdefault("policy_version", policy.version)
+        values.setdefault("policy_hash", policy.policy_hash)
+        finding = Finding.model_validate(values)
+    else:
+        raise TypeError("finding rows must be Finding values or mappings")
+    if finding.policy_version != policy.version or finding.policy_hash != policy.policy_hash:
+        raise ValueError("finding row policy identity does not match the restore policy")
+    return finding
+
+
+def _coerce_event_row(
+    item: DiagnosticEvent | Mapping[str, Any],
+) -> DiagnosticEvent:
+    """Admit a stored diagnostic event row; columns outside the event model are ignored."""
+
+    if isinstance(item, DiagnosticEvent):
+        return item
+    if isinstance(item, Mapping):
+        values = {name: item[name] for name in DiagnosticEvent.model_fields if name in item}
+        return DiagnosticEvent.model_validate(values)
+    raise TypeError("diagnostic event rows must be DiagnosticEvent values or mappings")
 
 
 class DiagnosticEngine:
@@ -152,6 +195,182 @@ class DiagnosticEngine:
                 f"({type(error).__name__}: {error}); create a new engine instance"
             )
             raise RuntimeError(self._failure_reason) from error
+
+    # ---------------------------------------------------------- checkpoint memory
+
+    def export_memory(self) -> DiagnosticMemory:
+        """Return the rule memory needed to continue from a checkpoint.
+
+        Delivered reports, findings and diagnostic events are deliberately not
+        part of this value; ``restore`` reads them from their own rows. A
+        poisoned engine has no valid rule memory and cannot be exported.
+        """
+
+        if self._failure_reason is not None:
+            raise RuntimeError("cannot export memory from a failed diagnostic engine")
+        return DiagnosticMemory(
+            last_evaluated_sim_ms=self._last_evaluated_sim_ms,
+            heartbeat_gap_sequences=sorted(self._heartbeat_gap_sequences),
+            source_gap_sequences=sorted(self._source_gap_sequences),
+            stale_generation=self._stale_generation,
+            last_accepted_stale_generation=self._last_accepted_stale_generation,
+            fresh_epoch_start_sim_ms=self._fresh_epoch_start_sim_ms,
+            fresh_epoch_start_delivered_sim_ms=self._fresh_epoch_start_delivered_sim_ms,
+            stale_recovery_count=self._stale_recovery_count,
+            stale_recovery_last_source_ms=self._stale_recovery_last_source_ms,
+            stale_recovery_first_source_ms=self._stale_recovery_first_source_ms,
+            stale_recovery_first_delivered_sim_ms=(self._stale_recovery_first_delivered_sim_ms),
+            cooldown_until=dict(sorted(self._cooldown_until.items())),
+            evidence_reset_sim_ms=dict(sorted(self._evidence_reset_sim_ms.items())),
+            pending_start=dict(sorted(self._pending_start.items())),
+            low_recovery_start=self._low_recovery_start,
+            mismatch_clear_start=self._mismatch_clear_start,
+            retry_quiet_reset_sim_ms=self._retry_quiet_reset_sim_ms,
+            retry_events=list(self._retry_events),
+            retry_event_sequences=list(self._retry_event_sequences),
+            retry_event_source_sims=list(self._retry_event_source_sims),
+        )
+
+    @classmethod
+    def restore(
+        cls,
+        policy: DiagnosticPolicy,
+        memory: DiagnosticMemory | Mapping[str, Any],
+        reports: Iterable[ObservedSnapshot | Mapping[str, Any]] = (),
+        findings: Iterable[Finding | Mapping[str, Any]] = (),
+        events: Iterable[DiagnosticEvent | Mapping[str, Any]] = (),
+    ) -> DiagnosticEngine:
+        """Rebuild an engine from rule memory and its stored rows.
+
+        ``reports`` holds every delivered report row processed at or before the
+        checkpoint, including repeated and late audit rows. Rows are replayed in
+        the same order as ``evaluate`` (delivery time, sequence, source time);
+        only the acceptance predicate of ``_ingest_delivered_at`` runs. No rule
+        is evaluated, no finding changes and no event is emitted. Rows delivered
+        after ``last_evaluated_sim_ms`` do not belong to this checkpoint.
+
+        ``findings`` and ``events`` are the session's stored rows. Findings
+        rebuild ``_findings``, ``_active_occurrence`` and ``_occurrence_counts``;
+        events rebuild ``_events`` in contiguous ``event_index`` order. A
+        finding row without policy identity receives the restore policy's.
+        """
+
+        if not isinstance(memory, DiagnosticMemory):
+            memory = DiagnosticMemory.model_validate(memory)
+        engine = cls(policy)
+
+        rows = [_coerce_report_row(item) for item in reports]
+        evaluated_to = memory.last_evaluated_sim_ms
+        if evaluated_to is None:
+            processed: list[ObservedSnapshot] = []
+        else:
+            processed = [obs for obs in rows if obs.delivered_sim_ms <= evaluated_to]
+        processed.sort(
+            key=lambda obs: (
+                obs.delivered_sim_ms,
+                obs.source_sequence,
+                obs.source_sim_ms,
+            )
+        )
+
+        accepted: list[ObservedSnapshot] = []
+        seen: set[int] = set()
+        ignored = 0
+        max_accepted_sequence = 0
+        max_accepted_source_sim_ms = -1
+        for obs in processed:
+            if obs.source_sequence in seen:
+                continue
+            seen.add(obs.source_sequence)
+            if (
+                obs.source_sequence <= max_accepted_sequence
+                or obs.source_sim_ms < max_accepted_source_sim_ms
+            ):
+                ignored += 1
+                continue
+            accepted.append(obs)
+            max_accepted_sequence = obs.source_sequence
+            max_accepted_source_sim_ms = obs.source_sim_ms
+
+        engine._accepted = accepted
+        engine._latest = accepted[-1] if accepted else None
+        engine._latest_heartbeat = next((obs for obs in reversed(accepted) if obs.heartbeat), None)
+        engine._last_heartbeat_delivered_sim_ms = (
+            engine._latest_heartbeat.delivered_sim_ms
+            if engine._latest_heartbeat is not None
+            else None
+        )
+        engine._seen_delivery_sequences = seen
+        engine._max_accepted_sequence = max_accepted_sequence
+        engine._max_accepted_source_sim_ms = max_accepted_source_sim_ms
+        engine._accepted_observation_count = len(accepted)
+        engine._ignored_delivery_count = ignored
+
+        engine._last_evaluated_sim_ms = memory.last_evaluated_sim_ms
+        engine._heartbeat_gap_sequences = set(memory.heartbeat_gap_sequences)
+        engine._source_gap_sequences = set(memory.source_gap_sequences)
+        engine._stale_generation = memory.stale_generation
+        engine._last_accepted_stale_generation = memory.last_accepted_stale_generation
+        engine._fresh_epoch_start_sim_ms = memory.fresh_epoch_start_sim_ms
+        engine._fresh_epoch_start_delivered_sim_ms = memory.fresh_epoch_start_delivered_sim_ms
+        engine._stale_recovery_count = memory.stale_recovery_count
+        engine._stale_recovery_last_source_ms = memory.stale_recovery_last_source_ms
+        engine._stale_recovery_first_source_ms = memory.stale_recovery_first_source_ms
+        engine._stale_recovery_first_delivered_sim_ms = memory.stale_recovery_first_delivered_sim_ms
+        engine._cooldown_until = dict(memory.cooldown_until)
+        engine._evidence_reset_sim_ms = dict(memory.evidence_reset_sim_ms)
+        engine._pending_start = dict(memory.pending_start)
+        engine._low_recovery_start = memory.low_recovery_start
+        engine._mismatch_clear_start = memory.mismatch_clear_start
+        engine._retry_quiet_reset_sim_ms = memory.retry_quiet_reset_sim_ms
+        engine._retry_events = list(memory.retry_events)
+        engine._retry_event_sequences = list(memory.retry_event_sequences)
+        engine._retry_event_source_sims = list(memory.retry_event_source_sims)
+
+        accepted_sequences = {obs.source_sequence for obs in accepted}
+        marker_sets = (
+            ("heartbeat gap", engine._heartbeat_gap_sequences),
+            ("source gap", engine._source_gap_sequences),
+            ("retry event", set(engine._retry_event_sequences)),
+        )
+        for label, sequences in marker_sets:
+            if not sequences <= accepted_sequences:
+                raise ValueError(
+                    f"{label} memory refers to a report sequence not present in the "
+                    "passed report rows"
+                )
+
+        by_occurrence: dict[str, Finding] = {}
+        active: dict[str, str] = {}
+        occurrence_counts: dict[str, int] = {}
+        for item in findings:
+            finding = _coerce_finding_row(item, policy)
+            if finding.occurrence_id in by_occurrence:
+                raise ValueError(f"duplicate finding row for occurrence {finding.occurrence_id}")
+            if finding.status in {FindingStatus.OPEN, FindingStatus.SUSPENDED}:
+                if finding.code in active:
+                    raise ValueError(f"more than one active finding row for code {finding.code}")
+                active[finding.code] = finding.occurrence_id
+            by_occurrence[finding.occurrence_id] = finding
+            occurrence_counts[finding.code] = occurrence_counts.get(finding.code, 0) + 1
+        engine._findings = dict(sorted(by_occurrence.items()))
+        engine._active_occurrence = dict(sorted(active.items()))
+        engine._occurrence_counts = dict(sorted(occurrence_counts.items()))
+
+        event_rows = sorted(
+            (_coerce_event_row(item) for item in events),
+            key=lambda event: event.event_index,
+        )
+        if [event.event_index for event in event_rows] != list(range(len(event_rows))):
+            raise ValueError("diagnostic event rows must have contiguous event_index values from 0")
+        for event in event_rows:
+            finding = by_occurrence.get(event.occurrence_id)
+            if finding is None:
+                raise ValueError("diagnostic event refers to a finding row that was not passed")
+            if finding.code != event.code:
+                raise ValueError("diagnostic event code does not match its finding row")
+        engine._events = event_rows
+        return engine
 
     # ------------------------------------------------------------- observation IO
 

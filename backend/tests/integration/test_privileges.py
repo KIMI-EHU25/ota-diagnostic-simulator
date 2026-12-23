@@ -26,6 +26,7 @@ ALL_TABLES = {
     "private.session_checkpoints",
     "private.state_transitions",
     "private.session_truth",
+    "runner.runner_ownership",
 }
 ALEMBIC_TABLE = "runner.alembic_version"
 ALL_RELATIONS = ALL_TABLES | {ALEMBIC_TABLE}
@@ -40,12 +41,14 @@ VIEWS = {
 APP_INSERT_TABLES = ALL_TABLES - {
     "observed.diagnostic_policies",
     "private.scenario_presets",
+    "runner.runner_ownership",
 }
 APP_UPDATE_TABLES = {
     "observed.vehicles",
     "observed.findings",
     "observed.session_summaries",
     "runner.runner_states",
+    "runner.runner_ownership",
     "private.session_checkpoints",
     "private.session_truth",
 }
@@ -501,6 +504,11 @@ def test_app_cannot_delete_truncate_or_update_disallowed_tables(db_urls: Databas
         ),
         "update-alembic": "UPDATE runner.alembic_version SET version_num = version_num WHERE false",
         "delete-alembic": "DELETE FROM runner.alembic_version WHERE false",
+        "insert-ownership": (
+            "INSERT INTO runner.runner_ownership (singleton, epoch) VALUES (true, 0)"
+        ),
+        "delete-ownership": "DELETE FROM runner.runner_ownership WHERE false",
+        "truncate-ownership": "TRUNCATE runner.runner_ownership",
     }
 
     async def scenario() -> dict[str, str | None]:
@@ -514,7 +522,7 @@ def test_app_cannot_delete_truncate_or_update_disallowed_tables(db_urls: Databas
     assert all(result == "InsufficientPrivilegeError" for result in results.values()), results
 
 
-def test_app_can_update_only_the_six_mutable_tables(db_urls: DatabaseUrls) -> None:
+def test_app_can_update_only_the_seven_mutable_tables(db_urls: DatabaseUrls) -> None:
     allowed = {
         "observed.vehicles": "UPDATE observed.vehicles SET profile = profile WHERE false",
         "observed.findings": ("UPDATE observed.findings SET uncertainty = uncertainty WHERE false"),
@@ -524,6 +532,7 @@ def test_app_can_update_only_the_six_mutable_tables(db_urls: DatabaseUrls) -> No
         "runner.runner_states": (
             "UPDATE runner.runner_states SET pause_reason = pause_reason WHERE false"
         ),
+        "runner.runner_ownership": ("UPDATE runner.runner_ownership SET epoch = epoch WHERE false"),
         "private.session_checkpoints": (
             "UPDATE private.session_checkpoints SET sim_state = sim_state WHERE false"
         ),
@@ -542,6 +551,63 @@ def test_app_can_update_only_the_six_mutable_tables(db_urls: DatabaseUrls) -> No
 
     results = _run(scenario())
     assert all(result is None for result in results.values()), results
+
+
+def test_app_can_raise_the_runner_ownership_epoch(db_urls: DatabaseUrls) -> None:
+    async def scenario() -> tuple[int, int]:
+        async with connected(db_urls.app_dsn) as connection:
+            transaction = connection.transaction()
+            await transaction.start()
+            try:
+                before = int(await connection.fetchval("SELECT epoch FROM runner.runner_ownership"))
+                await connection.execute("UPDATE runner.runner_ownership SET epoch = epoch + 1")
+                after = int(await connection.fetchval("SELECT epoch FROM runner.runner_ownership"))
+                return before, after
+            finally:
+                await transaction.rollback()
+
+    before, after = _run(scenario())
+    assert after == before + 1
+
+
+def test_bootstrap_sets_the_idle_in_transaction_timeout_for_app_and_technician(
+    db_urls: DatabaseUrls,
+) -> None:
+    async def role_config() -> dict[str, str | None]:
+        async with connected(db_urls.admin_dsn) as connection:
+            rows = await connection.fetch(
+                """
+                SELECT rolname,
+                       (
+                           SELECT split_part(entry, '=', 2)
+                           FROM unnest(r.rolconfig) AS entry
+                           WHERE entry LIKE 'idle_in_transaction_session_timeout=%'
+                       ) AS idle_timeout
+                FROM pg_roles AS r
+                WHERE rolname = ANY($1::text[])
+                """,
+                list(ROLES),
+            )
+            return {row["rolname"]: row["idle_timeout"] for row in rows}
+
+    async def effective_settings() -> dict[str, str]:
+        settings: dict[str, str] = {}
+        for role, dsn in (
+            (APP_ROLE, db_urls.app_dsn),
+            (TECHNICIAN_ROLE, db_urls.technician_dsn),
+        ):
+            async with connected(dsn) as connection:
+                settings[role] = str(
+                    await connection.fetchval("SHOW idle_in_transaction_session_timeout")
+                )
+        return settings
+
+    assert _run(role_config()) == {
+        OWNER_ROLE: None,
+        APP_ROLE: "10s",
+        TECHNICIAN_ROLE: "30s",
+    }
+    assert _run(effective_settings()) == {APP_ROLE: "10s", TECHNICIAN_ROLE: "30s"}
 
 
 def test_a_table_added_later_is_closed_to_technician_and_app(db_urls: DatabaseUrls) -> None:

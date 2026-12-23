@@ -292,7 +292,13 @@ def bootstrap_session_database(urls: DatabaseUrls) -> None:
 
 
 def reset_database(urls: DatabaseUrls) -> None:
-    """Empty every data table as the owner and seed the version-1 baseline deterministically."""
+    """Empty every data table as the owner and seed the version-1 baseline deterministically.
+
+    ``runner.alembic_version`` is schema state and ``runner.runner_ownership`` is the
+    migration-created ownership row: the epoch is deliberately left alone, because the
+    running backend holds the epoch it acquired at start-up and setting it back to zero
+    here would make that owner stale for every later test.
+    """
 
     async def truncate() -> None:
         async with connected(urls.owner_dsn) as connection:
@@ -303,7 +309,10 @@ def reset_database(urls: DatabaseUrls) -> None:
                 JOIN pg_namespace AS n ON n.oid = c.relnamespace
                 WHERE c.relkind = 'r'
                   AND n.nspname IN ('private', 'runner', 'observed')
-                  AND NOT (n.nspname = 'runner' AND c.relname = 'alembic_version')
+                  AND NOT (
+                      n.nspname = 'runner'
+                      AND c.relname IN ('alembic_version', 'runner_ownership')
+                  )
                 ORDER BY 1
                 """
             )

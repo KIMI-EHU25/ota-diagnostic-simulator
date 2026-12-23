@@ -7,13 +7,27 @@ diagnostic knowledge.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from decimal import ROUND_HALF_UP, Decimal
+from typing import Annotated, Any, Literal, Self
+
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    PlainSerializer,
+    StrictBool,
+    StrictInt,
+    model_validator,
+)
 
 from ota_sim.observation.contracts import (
+    MAX_SEQUENCE,
     TERMINAL_STAGES,
     ObservationPayload,
+    ObservedSnapshot,
     OtaStage,
     ReportableFailureCode,
 )
@@ -109,6 +123,174 @@ class SimulationTerminated(RuntimeError):
     pass
 
 
+NonNegativeInt = Annotated[StrictInt, Field(ge=0)]
+
+
+def _stage_from_value(value: object) -> object:
+    return OtaStage(value) if isinstance(value, str) else value
+
+
+def _failure_reason_from_value(value: object) -> object:
+    return FailureReason(value) if isinstance(value, str) else value
+
+
+def _decimal_from_text(value: object) -> object:
+    return Decimal(value) if isinstance(value, str) else value
+
+
+StageValue = Annotated[OtaStage, BeforeValidator(_stage_from_value)]
+FailureReasonValue = Annotated[FailureReason, BeforeValidator(_failure_reason_from_value)]
+DecimalText = Annotated[
+    Decimal,
+    BeforeValidator(_decimal_from_text),
+    PlainSerializer(lambda value: str(value), return_type=str, when_used="always"),
+]
+
+
+class RngState(BaseModel):
+    """Record that simulation is deterministic and draws no random numbers."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        frozen=True,
+        strict=True,
+        validate_default=True,
+    )
+
+    memory_version: Literal[1] = 1
+    strategy: Literal["deterministic"] = "deterministic"
+    random_numbers_used: Literal[False] = False
+    seed: StrictInt = Field(ge=0, le=MAX_SEQUENCE)
+
+
+class SimulationMemory(BaseModel):
+    """Complete simulator continuation state for one checkpoint.
+
+    The model mirrors every field of ``SimulationState`` and adds only what the
+    next tick needs: whether the initial candidate was already produced and the
+    explicit "no random numbers are drawn" record with the seed. Transition
+    history, reports and candidates are not stored here; they come from their
+    own rows.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        frozen=True,
+        strict=True,
+        validate_default=True,
+        allow_inf_nan=False,
+    )
+
+    memory_version: Literal[1] = 1
+
+    sim_ms: NonNegativeInt
+    ticks: NonNegativeInt
+    stage: StageValue
+    stage_elapsed_ms: NonNegativeInt
+    download_started_sim_ms: NonNegativeInt | None
+    downloaded_bytes: NonNegativeInt
+    transferred_bytes: NonNegativeInt
+    fractional_carry: DecimalText
+    retries: NonNegativeInt
+    connected: StrictBool
+    installed_version: str = Field(min_length=1)
+    failure_reason: FailureReasonValue | None
+    completion_committed: StrictBool
+    checkpoint_loss_index: NonNegativeInt
+    network_outage_index: NonNegativeInt
+    network_resume_sim_ms: NonNegativeInt | None
+    retry_resume_sim_ms: NonNegativeInt | None
+    retrying: StrictBool
+    connecting_target_ms: NonNegativeInt
+    last_report_sim_ms: NonNegativeInt
+    last_report_retained_bytes: NonNegativeInt
+    heartbeat_reports: NonNegativeInt
+    transition_reports: NonNegativeInt
+
+    started: StrictBool
+    rng_state: RngState
+
+    @model_validator(mode="after")
+    def validate_state_consistency(self) -> Self:
+        if self.downloaded_bytes > self.transferred_bytes:
+            raise ValueError("transferred bytes cannot be below retained bytes")
+        if self.stage_elapsed_ms > self.sim_ms:
+            raise ValueError("stage elapsed time cannot exceed simulated time")
+        if self.completion_committed and self.stage is not OtaStage.COMPLETED:
+            raise ValueError("completion can only be committed in COMPLETED")
+        if self.stage is OtaStage.COMPLETED and not self.completion_committed:
+            raise ValueError("COMPLETED requires committed completion")
+        if self.stage is OtaStage.FAILED and self.failure_reason is None:
+            raise ValueError("FAILED requires a failure reason")
+        if self.stage is not OtaStage.FAILED and self.failure_reason is not None:
+            raise ValueError("a failure reason is only valid in FAILED")
+        return self
+
+
+def _coerce_observed_report(item: ObservedSnapshot | Mapping[str, Any]) -> ObservedSnapshot:
+    """Admit a stored report row; columns outside the observation model are ignored."""
+
+    if isinstance(item, ObservedSnapshot):
+        return item
+    if isinstance(item, Mapping):
+        values = {name: item[name] for name in ObservedSnapshot.model_fields if name in item}
+        return ObservedSnapshot.model_validate(values)
+    raise TypeError("report rows must be ObservedSnapshot values or mappings")
+
+
+def _coerce_stage_transition(item: StageTransition | Mapping[str, Any]) -> StageTransition:
+    """Admit one ``private.state_transitions`` row in event order."""
+
+    if isinstance(item, StageTransition):
+        return item
+    if not isinstance(item, Mapping):
+        raise TypeError("transition rows must be StageTransition values or mappings")
+    required = ("from_stage", "to_stage", "sim_ms", "reason")
+    missing = [name for name in required if name not in item]
+    if missing:
+        raise ValueError(f"transition row is missing {', '.join(missing)}")
+    from_stage = item["from_stage"]
+    to_stage = item["to_stage"]
+    if isinstance(from_stage, str):
+        from_stage = OtaStage(from_stage)
+    if isinstance(to_stage, str):
+        to_stage = OtaStage(to_stage)
+    if not isinstance(from_stage, OtaStage) or not isinstance(to_stage, OtaStage):
+        raise TypeError("transition stages must be OtaStage values or stage names")
+    sim_ms = item["sim_ms"]
+    if isinstance(sim_ms, bool) or not isinstance(sim_ms, int) or sim_ms < 0:
+        raise TypeError("transition sim_ms must be a non-negative integer")
+    reason = item["reason"]
+    if not isinstance(reason, str) or not reason:
+        raise TypeError("transition reason must be a non-empty string")
+    return StageTransition(from_stage, to_stage, sim_ms, reason)
+
+
+def _initial_candidate_from_reports(
+    reports: Iterable[ObservedSnapshot | Mapping[str, Any]],
+) -> ObservationCandidate | None:
+    """Rebuild the start-of-session candidate from the accepted t=0 report row."""
+
+    ordered = sorted(
+        (_coerce_observed_report(item) for item in reports),
+        key=lambda obs: (obs.delivered_sim_ms, obs.source_sequence, obs.source_sim_ms),
+    )
+    initial = next(
+        (
+            obs
+            for obs in ordered
+            if obs.source_sequence == 1 and obs.source_sim_ms == 0 and obs.heartbeat
+        ),
+        None,
+    )
+    if initial is None:
+        return None
+    payload = ObservationPayload.model_validate(
+        {name: getattr(initial, name) for name in ObservationPayload.model_fields}
+    )
+    return ObservationCandidate(payload=payload, sim_ms=0, heartbeat=True)
+
+
 class SimulationEngine:
     """Advance exactly one 1000 ms virtual tick per call."""
 
@@ -124,6 +306,88 @@ class SimulationEngine:
         )
         self._started = False
         self._initial_candidate: ObservationCandidate | None = None
+
+    def export_memory(self) -> SimulationMemory:
+        """Return the simulator continuation state for a checkpoint.
+
+        Every ``SimulationState`` field is present, with the fractional carry as
+        decimal text. Transitions, reports and the initial candidate payload are
+        not part of this value; they come from their own rows.
+        """
+
+        state = self.state
+        return SimulationMemory(
+            sim_ms=state.sim_ms,
+            ticks=state.ticks,
+            stage=state.stage,
+            stage_elapsed_ms=state.stage_elapsed_ms,
+            download_started_sim_ms=state.download_started_sim_ms,
+            downloaded_bytes=state.downloaded_bytes,
+            transferred_bytes=state.transferred_bytes,
+            fractional_carry=str(state.fractional_carry),
+            retries=state.retries,
+            connected=state.connected,
+            installed_version=state.installed_version,
+            failure_reason=state.failure_reason,
+            completion_committed=state.completion_committed,
+            checkpoint_loss_index=state.checkpoint_loss_index,
+            network_outage_index=state.network_outage_index,
+            network_resume_sim_ms=state.network_resume_sim_ms,
+            retry_resume_sim_ms=state.retry_resume_sim_ms,
+            retrying=state.retrying,
+            connecting_target_ms=state.connecting_target_ms,
+            last_report_sim_ms=state.last_report_sim_ms,
+            last_report_retained_bytes=state.last_report_retained_bytes,
+            heartbeat_reports=state.heartbeat_reports,
+            transition_reports=state.transition_reports,
+            started=self._started,
+            rng_state=RngState(seed=self.config.seed),
+        )
+
+    @classmethod
+    def restore(
+        cls,
+        config: SimulationConfig,
+        memory: SimulationMemory | Mapping[str, Any],
+        transitions: Iterable[StageTransition | Mapping[str, Any]] = (),
+        reports: Iterable[ObservedSnapshot | Mapping[str, Any]] = (),
+    ) -> SimulationEngine:
+        """Rebuild an engine from its memory, transition rows and report rows.
+
+        ``transitions`` is the ``private.state_transitions`` history in event
+        order. ``reports`` is the accepted report history; only the accepted
+        t=0 report is used, to rebuild ``_initial_candidate``. The candidate
+        payload is never stored in the checkpoint. ``_started`` comes from the
+        memory: after a started checkpoint the restored engine continues at the
+        next tick and ``initial_candidate()`` still refuses to run again.
+        """
+
+        if not isinstance(memory, SimulationMemory):
+            memory = SimulationMemory.model_validate(memory)
+        if memory.rng_state.seed != config.seed:
+            raise ValueError("checkpoint rng_state seed does not match the config seed")
+        if memory.downloaded_bytes > config.package_size_bytes:
+            raise ValueError("retained bytes exceed the configured package size")
+        if memory.installed_version not in {config.initial_version, config.target_version}:
+            raise ValueError("installed version is neither the initial nor the target version")
+        if memory.completion_committed and memory.installed_version != config.target_version:
+            raise ValueError("committed completion requires the target version")
+        if not memory.completion_committed and memory.installed_version != config.initial_version:
+            raise ValueError("an unfinished installation must retain the initial version")
+        if memory.checkpoint_loss_index > len(config.faults.checkpoint_losses):
+            raise ValueError("checkpoint loss index exceeds the configured loss schedule")
+        if memory.network_outage_index > len(config.faults.network_outages):
+            raise ValueError("network outage index exceeds the configured outage schedule")
+
+        engine = cls(config)
+        engine.state = SimulationState(
+            **{name: getattr(memory, name) for name in SimulationState.__dataclass_fields__}
+        )
+        engine.transitions = [_coerce_stage_transition(item) for item in transitions]
+        engine._started = memory.started
+        if memory.started:
+            engine._initial_candidate = _initial_candidate_from_reports(reports)
+        return engine
 
     def initial_candidate(self) -> ObservationCandidate:
         """Return the start-of-session full snapshot, once."""

@@ -160,10 +160,20 @@ class SessionCancelledPayload(EventPayload):
     DEFAULT_VISIBILITY: ClassVar[EventVisibility] = EventVisibility.ADMIN
 
 
+class RestartReason(StrEnum):
+    """Why a RUNNING session was put into RESTART_PAUSED."""
+
+    BACKEND_RESTART = "BACKEND_RESTART"
+    DATABASE_LOST = "DATABASE_LOST"
+    SESSION_ERROR = "SESSION_ERROR"
+    STATE_UNREADABLE = "STATE_UNREADABLE"
+
+
 class RestartPausedPayload(EventPayload):
     EVENT_TYPE: ClassVar[EventType] = EventType.RESTART_PAUSED
     DEFAULT_VISIBILITY: ClassVar[EventVisibility] = EventVisibility.ADMIN
 
+    reason: RestartReason
     previous_state: Literal["RUNNING"] = "RUNNING"
 
 
@@ -435,6 +445,7 @@ async def append_event(
     visibility: str | EventVisibility | None = None,
     schema_version: int | None = None,
     sim_ms: int = 0,
+    event_id: int | None = None,
 ) -> EventRecord:
     """Validate, number and insert one event inside the caller's transaction.
 
@@ -444,10 +455,12 @@ async def append_event(
     one the event type allows. An event type that may be PRIVATE has no default:
     a call without a named visibility is refused before anything is written.
 
-    The next ``event_id`` is ``max(event_id) + 1`` for the session, taken under a
-    transaction-scoped advisory lock so concurrent writers cannot collide. The
-    writer also advances ``runner.runner_states.last_event_id`` in the same
-    transaction. It never commits: the caller's transaction owns atomicity.
+    Without ``event_id`` the next id is reserved by locking the session's
+    ``runner_states`` row (``FOR UPDATE``) and incrementing its cursor: the writer
+    never takes an advisory lock before the row lock, because a tick already holds
+    that row first. With ``event_id`` the caller must be inside the tick transaction
+    that reserved the ids by advancing ``last_event_id``; no cursor update is made.
+    The writer never commits: the caller's transaction owns atomicity.
     """
 
     if not isinstance(session_id, UUID):
@@ -513,21 +526,41 @@ async def append_event(
             f"payload exceeds the {MAX_PAYLOAD_BYTES} byte event payload limit"
         )
 
-    await conn.execute(
-        text(
-            "SELECT pg_advisory_xact_lock(hashtextextended(CAST(:session_id AS text), 0::bigint))"
-        ),
-        {"session_id": str(session_id)},
-    )
-    event_id = (
+    if event_id is None:
+        current = (
+            await conn.execute(
+                text(
+                    "SELECT last_event_id FROM runner.runner_states "
+                    "WHERE session_id = :session_id FOR UPDATE"
+                ),
+                {"session_id": session_id},
+            )
+        ).scalar_one_or_none()
+        if current is None:
+            raise EventWriteError("session has no runner state")
+        event_id = int(current) + 1
         await conn.execute(
             text(
-                "SELECT COALESCE(MAX(event_id), 0) + 1 FROM runner.session_events "
+                "UPDATE runner.runner_states SET last_event_id = :event_id "
                 "WHERE session_id = :session_id"
             ),
-            {"session_id": session_id},
+            {"session_id": session_id, "event_id": event_id},
         )
-    ).scalar_one()
+    else:
+        if type(event_id) is not int or event_id < 1:
+            raise EventWriteError("event_id must be a positive integer")
+        current = (
+            await conn.execute(
+                text(
+                    "SELECT last_event_id FROM runner.runner_states WHERE session_id = :session_id"
+                ),
+                {"session_id": session_id},
+            )
+        ).scalar_one_or_none()
+        if current is None:
+            raise EventWriteError("session has no runner state")
+        if event_id > int(current):
+            raise EventWriteError("event_id is not inside the reserved cursor range")
 
     row = (
         (
@@ -553,14 +586,6 @@ async def append_event(
         )
         .mappings()
         .one()
-    )
-
-    await conn.execute(
-        text(
-            "UPDATE runner.runner_states SET last_event_id = GREATEST(last_event_id, :event_id) "
-            "WHERE session_id = :session_id"
-        ),
-        {"session_id": session_id, "event_id": event_id},
     )
 
     return EventRecord(

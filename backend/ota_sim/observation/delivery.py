@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from typing import Annotated, Any, Literal, Self
+
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 
 from ota_sim.observation.contracts import (
     TERMINAL_STAGES,
@@ -10,6 +14,45 @@ from ota_sim.observation.contracts import (
     ObservedSnapshot,
     parse_delivered_report,
 )
+
+NonNegativeInt = Annotated[StrictInt, Field(ge=0)]
+
+
+class SuppressionWindowMemory(BaseModel):
+    """Checkpoint form of the delivery suppression window."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    after_download_ms: NonNegativeInt | None
+    resume_at_download_ms: NonNegativeInt | None
+
+
+class DeliveryMemory(BaseModel):
+    """Checkpoint form of ``ObservationSequencer``.
+
+    The sequence cursor and the delivered/suppressed counters are stored
+    explicitly. The delivery window is the only other field the sequencer
+    keeps, and it is carried here rather than rebuilt from session config.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        frozen=True,
+        strict=True,
+        validate_default=True,
+    )
+
+    memory_version: Literal[1] = 1
+    last_sequence: NonNegativeInt
+    delivered_count: NonNegativeInt
+    suppressed_count: NonNegativeInt
+    delivery_window: SuppressionWindowMemory
+
+    @model_validator(mode="after")
+    def validate_counter_sum(self) -> Self:
+        if self.delivered_count + self.suppressed_count != self.last_sequence:
+            raise ValueError("delivered and suppressed counts must sum to last_sequence")
+        return self
 
 
 @dataclass(frozen=True)
@@ -48,6 +91,36 @@ class ObservationSequencer:
     delivered_count: int = 0
     suppressed_count: int = 0
     delivery_window: SuppressionWindow = field(default_factory=SuppressionWindow)
+
+    def export_memory(self) -> DeliveryMemory:
+        """Return the delivery checkpoint state; it needs no session object."""
+
+        window = self.delivery_window
+        return DeliveryMemory(
+            last_sequence=self.last_sequence,
+            delivered_count=self.delivered_count,
+            suppressed_count=self.suppressed_count,
+            delivery_window=SuppressionWindowMemory(
+                after_download_ms=window.after_download_ms,
+                resume_at_download_ms=window.resume_at_download_ms,
+            ),
+        )
+
+    @classmethod
+    def restore(cls, memory: DeliveryMemory | Mapping[str, Any]) -> ObservationSequencer:
+        """Rebuild a sequencer from its memory alone (no session or config)."""
+
+        if not isinstance(memory, DeliveryMemory):
+            memory = DeliveryMemory.model_validate(memory)
+        return cls(
+            last_sequence=memory.last_sequence,
+            delivered_count=memory.delivered_count,
+            suppressed_count=memory.suppressed_count,
+            delivery_window=SuppressionWindow(
+                after_download_ms=memory.delivery_window.after_download_ms,
+                resume_at_download_ms=memory.delivery_window.resume_at_download_ms,
+            ),
+        )
 
     def register(
         self,

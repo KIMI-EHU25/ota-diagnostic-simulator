@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 
+import asyncpg
 import pytest
 
 from . import support
@@ -20,6 +21,7 @@ TABLE_NAMES = {
     "runner.update_sessions",
     "runner.runner_states",
     "runner.session_events",
+    "runner.runner_ownership",
     "observed.session_summaries",
     "observed.telemetry_samples",
     "observed.findings",
@@ -88,6 +90,10 @@ EXPECTED_COLUMNS: dict[str, dict[str, tuple[str, bool]]] = {
         "visibility": ("text", False),
         "schema_version": ("integer", False),
         "payload": ("jsonb", False),
+    },
+    "runner.runner_ownership": {
+        "singleton": ("boolean", False),
+        "epoch": ("bigint", False),
     },
     "observed.session_summaries": {
         "session_id": ("uuid", False),
@@ -270,6 +276,7 @@ EXPECTED_PRIMARY_KEYS = {
     "runner.update_sessions": ["id"],
     "runner.runner_states": ["session_id"],
     "runner.session_events": ["session_id", "event_id"],
+    "runner.runner_ownership": ["singleton"],
     "observed.session_summaries": ["session_id"],
     "observed.telemetry_samples": ["session_id", "source_sequence"],
     "observed.findings": ["id"],
@@ -367,6 +374,10 @@ EXPECTED_INDEXES = {
     "runner.runner_states_pkey": (
         "CREATE UNIQUE INDEX runner_states_pkey ON runner.runner_states USING btree (session_id)"
     ),
+    "runner.runner_ownership_pkey": (
+        "CREATE UNIQUE INDEX runner_ownership_pkey ON runner.runner_ownership "
+        "USING btree (singleton)"
+    ),
     "runner.session_events_pkey": (
         "CREATE UNIQUE INDEX session_events_pkey ON runner.session_events "
         "USING btree (session_id, event_id)"
@@ -378,6 +389,22 @@ EXPECTED_INDEXES = {
     "runner.update_sessions_pkey": (
         "CREATE UNIQUE INDEX update_sessions_pkey ON runner.update_sessions USING btree (id)"
     ),
+}
+
+# The four checkpoint state columns and the three finding collections are stored in the
+# row (MAIN), so an update keeps the JSONB value on its page. Every other JSONB column
+# keeps the type default (EXTENDED).
+EXPECTED_JSONB_STORAGE = {
+    ("runner.session_events", "payload"): "x",
+    ("observed.findings", "sample_refs"): "m",
+    ("observed.findings", "compared_values"): "m",
+    ("observed.findings", "evidence_history"): "m",
+    ("private.scenario_presets", "config"): "x",
+    ("private.simulation_configs", "config"): "x",
+    ("private.session_checkpoints", "sim_state"): "m",
+    ("private.session_checkpoints", "rng_state"): "m",
+    ("private.session_checkpoints", "delivery_state"): "m",
+    ("private.session_checkpoints", "rule_memory"): "m",
 }
 
 
@@ -648,6 +675,140 @@ def test_indexes_are_exactly_the_expected_definitions(db_urls: DatabaseUrls) -> 
         name for name in actual if ".session_checkpoints_" in name or "checkpoint" in name
     )
     assert checkpoint_indexes == ["private.session_checkpoints_pkey"], checkpoint_indexes
+    ownership_indexes = sorted(name for name in actual if "runner_ownership" in name)
+    assert ownership_indexes == ["runner.runner_ownership_pkey"], ownership_indexes
+
+
+def test_runner_ownership_has_exactly_one_row_with_a_non_negative_epoch(
+    db_urls: DatabaseUrls,
+) -> None:
+    async def scenario() -> dict[str, object]:
+        async with connected(db_urls.admin_dsn) as connection:
+            row = await connection.fetchrow(
+                """
+                SELECT count(*)::integer AS row_count,
+                       bool_and(singleton) AS singleton,
+                       min(epoch) AS epoch
+                FROM runner.runner_ownership
+                """
+            )
+            return dict(row)
+
+    state = _run(scenario())
+    assert state["row_count"] == 1, state
+    assert state["singleton"] is True, state
+    # The epoch the migration inserted is 0; a running backend raises it when it takes
+    # ownership, and the reset between tests deliberately leaves it alone.
+    assert state["epoch"] >= 0, state
+
+
+def test_runner_ownership_defaults_to_epoch_zero_and_refuses_a_second_row(
+    db_urls: DatabaseUrls,
+) -> None:
+    async def refused(connection: asyncpg.Connection, sql: str) -> str | None:
+        transaction = connection.transaction()
+        await transaction.start()
+        try:
+            await connection.execute(sql)
+            return None
+        except asyncpg.PostgresError as exc:
+            return type(exc).__name__
+        finally:
+            await transaction.rollback()
+
+    async def scenario() -> dict[str, object]:
+        async with connected(db_urls.owner_dsn) as connection:
+            results: dict[str, object] = {
+                "second_true_row": await refused(
+                    connection,
+                    "INSERT INTO runner.runner_ownership (singleton, epoch) VALUES (true, 0)",
+                ),
+                "false_singleton": await refused(
+                    connection,
+                    "INSERT INTO runner.runner_ownership (singleton, epoch) VALUES (false, 0)",
+                ),
+                "negative_epoch": await refused(
+                    connection, "UPDATE runner.runner_ownership SET epoch = -1"
+                ),
+                "false_current_row": await refused(
+                    connection, "UPDATE runner.runner_ownership SET singleton = false"
+                ),
+            }
+            # A row inserted with its defaults is (true, 0). The whole transaction is
+            # rolled back, so the surviving ownership row is exactly as it was.
+            transaction = connection.transaction()
+            await transaction.start()
+            try:
+                await connection.execute("DELETE FROM runner.runner_ownership")
+                row = await connection.fetchrow(
+                    "INSERT INTO runner.runner_ownership DEFAULT VALUES RETURNING singleton, epoch"
+                )
+                results["defaults"] = {"singleton": row["singleton"], "epoch": row["epoch"]}
+            finally:
+                await transaction.rollback()
+            return results
+
+    results = _run(scenario())
+    assert results["defaults"] == {"singleton": True, "epoch": 0}, results
+    assert results["second_true_row"] == "UniqueViolationError", results
+    assert results["false_singleton"] == "CheckViolationError", results
+    assert results["negative_epoch"] == "CheckViolationError", results
+    assert results["false_current_row"] == "CheckViolationError", results
+
+
+def test_checkpoint_and_finding_jsonb_columns_use_main_storage(db_urls: DatabaseUrls) -> None:
+    async def scenario() -> dict[tuple[str, str], str]:
+        async with connected(db_urls.admin_dsn) as connection:
+            rows = await connection.fetch(
+                """
+                SELECT n.nspname || '.' || c.relname AS table_name,
+                       a.attname,
+                       a.attstorage::text AS storage
+                FROM pg_attribute AS a
+                JOIN pg_class AS c ON c.oid = a.attrelid
+                JOIN pg_namespace AS n ON n.oid = c.relnamespace
+                WHERE n.nspname = ANY($1::text[])
+                  AND c.relkind = 'r'
+                  AND a.attnum > 0
+                  AND NOT a.attisdropped
+                  AND a.atttypid = 'jsonb'::regtype
+                ORDER BY 1, 2
+                """,
+                list(SCHEMAS),
+            )
+            return {(row["table_name"], row["attname"]): row["storage"] for row in rows}
+
+    actual = _run(scenario())
+    assert actual == EXPECTED_JSONB_STORAGE, {
+        "missing": sorted(set(EXPECTED_JSONB_STORAGE) - set(actual)),
+        "extra": sorted(set(actual) - set(EXPECTED_JSONB_STORAGE)),
+        "changed": {
+            key: (actual[key], EXPECTED_JSONB_STORAGE[key])
+            for key in set(actual) & set(EXPECTED_JSONB_STORAGE)
+            if actual[key] != EXPECTED_JSONB_STORAGE[key]
+        },
+    }
+
+
+def test_checkpoint_and_finding_tables_use_fillfactor_25(db_urls: DatabaseUrls) -> None:
+    async def scenario() -> dict[str, list[str]]:
+        async with connected(db_urls.admin_dsn) as connection:
+            rows = await connection.fetch(
+                """
+                SELECT n.nspname || '.' || c.relname AS table_name, c.reloptions
+                FROM pg_class AS c
+                JOIN pg_namespace AS n ON n.oid = c.relnamespace
+                WHERE (n.nspname = 'private' AND c.relname = 'session_checkpoints')
+                   OR (n.nspname = 'observed' AND c.relname = 'findings')
+                """
+            )
+            return {row["table_name"]: list(row["reloptions"] or []) for row in rows}
+
+    actual = _run(scenario())
+    assert actual == {
+        "private.session_checkpoints": ["fillfactor=25"],
+        "observed.findings": ["fillfactor=25"],
+    }, actual
 
 
 def test_views_expose_exactly_their_explicit_columns_in_order(db_urls: DatabaseUrls) -> None:
@@ -737,7 +898,7 @@ def test_alembic_version_is_in_runner_at_the_single_script_head(db_urls: Databas
 
     config = Config(str(support.REPO_ROOT / "alembic.ini"))
     heads = ScriptDirectory.from_config(config).get_heads()
-    assert len(heads) == 1 and heads[0] == "0002_function_defaults", heads
+    assert len(heads) == 1 and heads[0] == "0003_runner_recovery", heads
 
     async def scenario() -> list[str]:
         async with connected(db_urls.admin_dsn) as connection:

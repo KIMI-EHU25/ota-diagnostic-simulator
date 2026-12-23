@@ -33,6 +33,12 @@ ROLE_APP = "ota_app"
 ROLE_TECHNICIAN = "ota_technician"
 ROLES = (ROLE_OWNER, ROLE_APP, ROLE_TECHNICIAN)
 
+# A transaction that the application role leaves idle is aborted after 10 s, so a stuck
+# task cannot hold a row lock indefinitely; the technician read role gets 30 s. These
+# are per-role settings, set after the role is created or altered, so they apply to a
+# new role and to one that already exists and never touch attributes or the password.
+ROLE_IDLE_TRANSACTION_TIMEOUTS = {ROLE_APP: "10s", ROLE_TECHNICIAN: "30s"}
+
 BOOTSTRAP_URL_ENV = "OTA_BOOTSTRAP_DATABASE_URL"
 MIGRATION_URL_ENV = "OTA_MIGRATION_DATABASE_URL"
 APP_URL_ENV = "OTA_DATABASE_URL"
@@ -263,6 +269,14 @@ async def _bootstrap() -> str:
                     await connection.exec_driver_sql(f"ALTER ROLE {identifier} WITH {attributes}")
                 else:
                     await connection.exec_driver_sql(f"CREATE ROLE {identifier} WITH {attributes}")
+
+            # SET is not a role attribute in WITH: it must be its own ALTER ROLE, and it
+            # is applied to a role that already existed as well as to a new one.
+            for role, timeout in ROLE_IDLE_TRANSACTION_TIMEOUTS.items():
+                await connection.exec_driver_sql(
+                    f"ALTER ROLE {_quote_ident(role)} "
+                    f"SET idle_in_transaction_session_timeout = {_quote_literal(timeout)}"
+                )
 
             database_exists = bool(
                 (

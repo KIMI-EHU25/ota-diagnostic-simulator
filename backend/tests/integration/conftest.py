@@ -30,6 +30,10 @@ def pytest_configure(config: pytest.Config) -> None:
         "markers",
         "integration: requires a disposable PostgreSQL database via the OTA_* URLs",
     )
+    config.addinivalue_line(
+        "markers",
+        "runner_process: long real-process kill, restart and database-crash recovery tests",
+    )
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
