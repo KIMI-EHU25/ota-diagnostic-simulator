@@ -68,7 +68,7 @@ TARGET_VERSION = "SYN-1.5.0"
 def correction_urls(db_urls: DatabaseUrls, database_ready: DatabaseUrls) -> Iterator[DatabaseUrls]:
     """A database of its own, so no other module's API server can own these sessions."""
 
-    database = support.derived_database_name(db_urls, "r11_corrections")
+    database = support.derived_database_name(db_urls, "runner_resilience")
     urls = db_urls.with_database(database)
     support.drop_database(db_urls, database)
     try:
