@@ -1,0 +1,173 @@
+# Recorded comparison page
+
+The page is a replay of recorded diagnostic engine output. It reads committed JSON, has no
+network dependency other than loading its own files, and does not call the API. Its purpose
+is to make one point visible: three vehicles can all show about 50% while the delivered
+evidence supports three different conclusions.
+
+This page prepares future work on ISO-06, DEM-03 to DEM-05, DEM-07 to DEM-09 and UX-03. It
+does not claim any P0 acceptance ID.
+
+## Folder architecture
+
+```
+frontend/src/
+  contracts/      technician-view names and shapes, Recording shape, Reading<T>
+  source/         ComparisonSource interface and source state
+    recorded/     loads part-1/part-2 and reveals only data at or before the position
+  playback/       virtual clock (real elapsed x speed) and position/step helpers
+  diagnosis/      finding code -> title, tint, key evidence and wording; conclusion
+  format/         numbers, units, virtual times, readable compared values
+  components/     presentation: matrix, progress bar, trace chart, status icon, dock
+  pages/          ComparisonPage (subscription, theme, order, rules expansion) + headline
+  main.tsx        the only place that chooses a concrete source
+```
+
+`eslint.config.mjs` carries a custom `architecture/boundaries` rule. It resolves relative,
+`@/` and `/src/` imports and rejects the forbidden edges:
+
+| Layer | Must not import |
+|---|---|
+| `contracts/` | any other app layer |
+| `format/` | any other app layer |
+| `diagnosis/` | `source/`, `playback/`, `components/`, `pages/`, vehicle/scenario names |
+| `source/` | `diagnosis/`, `components/`, `pages/` |
+| `playback/` | `diagnosis/`, `components/`, `pages/` |
+| `components/`, `pages/` | `playback/`, `source/recorded/`, JSON, anything outside `src/` |
+| `source/recorded/` | may be imported only by `src/main.tsx` and `src/source/**` |
+
+`npm run lint` runs this rule. A small direct-import test of the boundary can be run with
+the configuration; the architecture is also exercised by the second-source unit test.
+
+## Data flow
+
+1. `scripts/export_demo.py` runs the real deterministic engine for the stall,
+   stale-display and missing-telemetry cases and writes `frontend/public/recording/part-1.json`
+   (t = 0..600 s) and `part-2.json` (t = 605..1055 s) as canonical compact JSON with a
+   trailing newline.
+2. `source/recorded/source.ts` loads part 1 at startup and opens at t = 600 s, paused. It
+   constructs data only through `projectRecording(part1, part2?, positionMs)`.
+3. `projectRecording` merges catalog/text tables and returns one `VehicleAtPosition` per
+   vehicle: delivered reports up to the position, the latest report, the engine result at
+   the last 5 s step at or before the position, findings with evidence history, and the
+   observed outcome only when it is known. At or before t = 600 s, part 2 is not part of
+   the projected world even if it was previously loaded.
+4. `diagnosis.assessVehicle` reads only that projection. It decides current versus unknown
+   from the engine's finding/summary (not a browser threshold), builds `Reading<T>` values,
+   maps finding code to title/tint/key evidence/wording, and forms the conclusion.
+5. `pages/ComparisonPage` subscribes to the source with `useSyncExternalStore`, offers only
+   the capabilities the source advertises, reorders columns locally, and renders
+   `components/MatrixTable` with small SVG charts.
+
+### Recording vocabulary
+
+The recording uses the technician-view field names and units:
+
+- `vehicles`: `synthetic_code`, `profile`, `starting_version`, `target_version`,
+  `package_size_bytes`; fixed neutral/order-independent content order.
+- `reports`: the `telemetry_samples` projection plus `synthetic_code` (delivered reports
+  only; 5 s cadence; `delivered_sim_ms <= t0_sim_ms + position`).
+- `steps`: one entry per 5 s, `t`, `sim_ms`, and three results aligned with `vehicles`;
+  each result is `summary`, `summary_detail`, `summary_evidence_grade`,
+  `fresh_valid_samples` and current `findings` with compared values.
+- `findings`: occurrence catalog with threshold, suggested next check and uncertainty text
+  ids; `texts` is a global string table so unchanged prose is stored once.
+- `events`: diagnostic lifecycle evidence (`FINDING_OPENED`, `FINDING_RECOVERED`, ...).
+- `end` exists only in part 2: the observed outcome map (`COMPLETED`/`FAILED`/`UNCONFIRMED`)
+  and the end time. Part 1 has no end, outcome, total length or pointer to part 2.
+
+`t` counts from the first delivered `DOWNLOADING` report (`t0_sim_ms = 40000`). Engine
+`*_sim_ms` values stay absolute simulation milliseconds; the page converts them with
+`(sim - t0_sim_ms) / 1000`. Decimal engine quantities remain strings (`"50.000"`), bytes
+and counters are integers, and `Node`/browser formatting only happens in `format/`.
+
+The split is a release boundary, not a data trick. At t = 600 s the browser has only
+`part-1.json`; it requests `part-2.json` when playback needs t > 600 s (Play at the barrier
+or an End checkpoint). Going back to 600 s or 400 s removes the later part from the
+projection (and the recorded source drops its cached copy), so the page is identical to a
+fresh one opened at that checkpoint. A failed part-2 request keeps the last table on screen
+and shows a working `Try again`; a failed part 1 shows the loading-error state with `Try
+again`.
+
+### Current versus unknown
+
+`Reading<T>` is one of:
+
+```ts
+{ state: 'current', value: T, at_sim_ms: number }
+{ state: 'unknown', last: { value: T, at_sim_ms: number } | null }
+```
+
+A `TELEMETRY_STALE` finding (or an insufficient-evidence summary) makes the current
+throughput, received progress, owner display and last reported stage unknown. Those cells
+show **Unknown now** with the last known value and its time, with hatching; they never show
+0, a dash or an empty cell. A real 0 Mbps while data are current is shown as `0 Mbps`.
+Report age is shown as the time since the last delivered report; a terminal report shows
+`Final report` at its time. The chart stops at the last delivered point and hatches the
+unknown period instead of drawing through it. Conclusions prefer a delivered terminal
+outcome; a recording that ends without one is `Unconfirmed`, neither success nor failure.
+
+The key-evidence cell is chosen by finding code in `diagnosis/`:
+`DOWNLOAD_STALLED` → throughput, `PROGRESS_REPORTING_MISMATCH` → received progress,
+`TELEMETRY_STALE` → report age. A failed or completed outcome marks the last reported row;
+an unconfirmed outcome marks report age. An unseen finding code falls back to the engine's
+threshold text and a human-readable code, never a vehicle-specific guess.
+
+## Adding a live adapter (seam, not implemented here)
+
+A live source implements the same `ComparisonSource` in `frontend/src/source/` (for
+example `source/live/LiveSource.ts`). It must publish `SourceState`:
+
+- `status`: `loading` | `error` | `ready` (with a safe `error` string);
+- `positionMs`, `timeOriginSimMs`, `paused`, `ended`, `speed`, `axisMaxMs`;
+- `vehicles`: projections with the same technician-view fields and `Reading` rules;
+- `capabilities`: `seek`, `speeds`, `restart`, and `checkpoints` (only supported controls
+  are rendered);
+- `provenance`: policy version/hash and engine version, or `null`.
+
+It implements `subscribe`, `getState`, `play`, `pause`, `seek`, `seekToEnd`, `setSpeed`,
+`restart`, `retry` and `dispose`. A live adapter would translate technician API snapshots
+and events into these projections, use the server's reported freshness/result rather than a
+browser threshold, and never fetch ground truth. Then `src/main.tsx` chooses that adapter
+instead of `createRecordedSource`; no component, page or contract change is needed. The
+invented-source test (`frontend/tests/fixtures/inventedSource.ts` +
+`frontend/tests/inventedSource.test.tsx`) proves the page already runs on another source
+with other vehicle codes, one report at a time, no seek, no speed choices and an
+interruption with recovery.
+
+## Regenerating and checking the recording
+
+```bash
+uv run --frozen python scripts/export_demo.py            # writes both parts
+uv run --frozen python scripts/export_demo.py --check    # regenerates in memory and compares bytes
+uv run --frozen pytest backend/tests/test_export_demo.py backend/tests/test_export_recording.py
+```
+
+The export is deterministic: two runs, seed or case-label changes and vehicle-id changes
+give identical bytes. It has no database or network dependency. Never hand-edit the JSON
+under `frontend/public/recording/`; regenerate it and run `--check`. The exporter tests
+also prove that the allowlist contains no scenario/seed/fault/true-state/private fields and
+that part 1 has no value after t = 600 s.
+
+## Local start, screenshots and tests
+
+```bash
+./scripts/demo.sh                    # checks Node 22, npm ci, build, serves 127.0.0.1 only
+cd frontend
+npm run screenshots                  # real screenshots of the built page -> docs/images/
+npm test                             # Vitest, Node (no DOM shim)
+npm run playwright                   # built files under /ota-demo/, Chromium
+```
+
+`scripts/demo.sh` uses `frontend/e2e/support/serve-built.mjs`, a static server with no SPA
+fallback and a `/ota-demo/` subpath; the Vite build uses `base: './'`, so the same `dist/`
+works from any subdirectory of a static host. `npm run screenshots` is a separate
+Playwright configuration and writes only `docs/images/compare-1440-{light,dark}.png` and
+`compare-390-{light,dark}.png`; the normal browser test run never writes them.
+
+Current browser coverage: barrier conclusions and exact values, t = 400 s equality and no
+finding, no part-2 request before the barrier, end outcomes, back-to-barrier equality,
+all six orderings, every control, full play from the barrier to the end, loading/error
+states with recovery, a keyboard-only path, both viewport geometries, and the unchanged
+smoke test for a subpath and same-origin requests. Limits: no cross-browser run (Chromium
+only), no live data, no hardware, no measured technician performance, and no P0 ID claim.

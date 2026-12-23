@@ -2,9 +2,11 @@
 
 Milestone M1 is a pure Python core whose timing, state and diagnostic semantics are tested
 independently of any service. M2 adds PostgreSQL storage, the role-separated technician
-boundary, migration/seed commands and the first read/create API. The browser UI and the
-runner, controls, SSE, limits, Docker image and diagnostics/telemetry read endpoints are
-still later work; they are not implemented here.
+boundary, migration/seed commands and the first read/create API. A recorded comparison page is also
+included: it replays committed engine output and does not call the API. The live
+runner, controls, SSE, limits, Docker image, other pages and diagnostics/telemetry read
+endpoints are still later work; they are not implemented here. The page's folders,
+data flow and live-adapter seam are documented in [docs/frontend.md](frontend.md).
 
 ## Package direction
 
@@ -140,7 +142,16 @@ technician view. A POST therefore cannot return a property a GET does not. Creat
 session is one transaction across `runner.update_sessions`, `runner.runner_states`,
 `observed.session_summaries`, `private.simulation_configs`, `private.session_truth` and
 event 1 (`SESSION_CREATED`, ADMIN, via the typed event writer); any failure rolls all of it
-back. Nothing starts a runner in this milestone.
+back. Nothing starts a runner in this milestone. The technician read functions also reject
+an `ApplicationPool` at runtime, not only in their type hints.
+
+`0002_function_defaults` is a separate migration; `0001_initial` is never edited. It revokes
+the database-wide default EXECUTE that PUBLIC holds on functions created by `ota_owner`,
+without an `IN SCHEMA` clause, so a function added later in any schema cannot be executed
+by `ota_technician` or `ota_app` until it is granted explicitly. A private-capable event
+type (`STAGE_CHANGED`, `OWNER_CHANGED`) has no default visibility; a call that omits it is
+refused before anything is stored. `manage` failures print only an error kind and SQLSTATE,
+never a statement, parameter, driver message, URL or password.
 
 All routes are under `/api/v1`, with `/docs` and `/openapi.json` served by FastAPI. Errors
 use exactly `{code, message, request_id, details}` and never echo submitted values, SQL,

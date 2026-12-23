@@ -103,6 +103,10 @@ PostgreSQL, not Python, enforces the boundaries: the technician role has no USAG
 other schemas and no table privilege; each of the six `technician` views has
 `security_barrier=true`, is owned by `ota_owner`, and selects explicit columns. A table
 created later in any schema is closed to `ota_technician` without a further migration.
+The same holds for functions: migration `0002_function_defaults` revokes the
+database-wide default EXECUTE that PUBLIC has on functions (without an `IN SCHEMA`
+clause), so a function `ota_owner` creates later in any schema is not executable by
+`ota_technician` or `ota_app` until it is granted explicitly.
 
 ### Technician views
 
@@ -136,21 +140,30 @@ export OTA_DATABASE_URL=postgresql+asyncpg://ota_app:APP_PW@127.0.0.1:PORT/ota_d
 export OTA_TECHNICIAN_DATABASE_URL=postgresql+asyncpg://ota_technician:TECH_PW@127.0.0.1:PORT/ota_dev_test
 
 python -m ota_sim.manage bootstrap   # create the three roles and database if missing
-python -m ota_sim.manage migrate     # Alembic head, revision 0001_initial
+python -m ota_sim.manage migrate     # Alembic head, revision 0002_function_defaults
 python -m ota_sim.manage seed        # default policy, five presets, SYN-VEH-001 (idempotent)
 uvicorn ota_sim.api.app:app          # docs at /docs, routes under /api/v1
 ```
 
 `bootstrap` is idempotent, creates only the three `ota_*` roles and the target database when
 missing, makes `ota_owner` the database owner, and revokes PUBLIC database rights before
-granting CONNECT to the three roles. `migrate` uses the asynchronous Alembic environment;
-the version table is `runner.alembic_version`; `alembic_version` is readable by `ota_app`
-but not writable. `seed` inserts the default policy hash/version/canonical JSON, the five
-version-1 presets (`healthy`, `actual_stall`, `stale_display`, `missing_telemetry`,
-`missing_telemetry_recovery`) with the engine's own `core_config` JSON, and `SYN-VEH-001`.
-It uses `ON CONFLICT DO NOTHING` and never updates existing rows or user sessions; a second
-or concurrent seed changes nothing. Command failures print one redacted line, no traceback,
-and exit non-zero. The application never migrates at startup.
+granting CONNECT to the three roles. Role passwords come from the URLs and are sent as a
+dollar-quoted string literal outside SQLAlchemy's `:parameter` parsing, so every password
+PostgreSQL accepts works: quotes, spaces, colons, percent signs, backslashes, dollar
+signs, double quotes and non-ASCII letters. `migrate` uses the asynchronous Alembic
+environment; the version table is `runner.alembic_version`; `alembic_version` is
+readable by `ota_app` but not writable. It applies `0001_initial` and then
+`0002_function_defaults`, the database-wide default-function revoke described above;
+`0001_initial` is never edited. `seed` inserts the default policy
+hash/version/canonical JSON, the five version-1 presets (`healthy`, `actual_stall`,
+`stale_display`, `missing_telemetry`, `missing_telemetry_recovery`) with the engine's own
+`core_config` JSON, and `SYN-VEH-001`. It uses `ON CONFLICT DO NOTHING` and never updates
+existing rows or user sessions; a second or concurrent seed changes nothing, and a
+`SYN-VEH-001` a user changed or created is left exactly as it is. Command failures print
+one line and exit non-zero: the error kind and SQLSTATE for a database error, a fixed
+message naming the setting or role for a local validation error; never a statement, a
+bind parameter, a driver message, a password or a URL, and never a traceback. The
+application never migrates at startup.
 
 `scripts/test-db.sh <command...>` creates a fresh PostgreSQL 16 cluster under `/tmp` on a
 free loopback port (never 5432), exports the four OTA URLs for `ota_integration_test`,
@@ -175,3 +188,20 @@ incorrect Alembic revision 503 `SCHEMA_MISMATCH`, and internal failures 500
 `INTERNAL_ERROR`. Error text contains no submitted value, SQL, driver message, URL or stack
 trace; logs contain only exception type, request id and path. Readiness checks both pools
 and the Alembic head and recovers without restart.
+
+### A committed create whose response cannot be read
+
+`POST /api/v1/sessions` writes its six rows through the application pool and then reads
+the response back through the technician view. The app transaction commits before that
+read. If the technician pool or the view read fails after the commit, the request answers
+`503 DATABASE_UNAVAILABLE`, `503 SCHEMA_MISMATCH` (a missing grant) or `500
+INTERNAL_ERROR` (an unreadable row) although the session exists, is complete and is
+returned by a later `GET /api/v1/sessions/{id}`. The same window exists for `POST
+/api/v1/vehicles`, which also answers with a technician-view read.
+
+The write is not rolled back, and the API has no idempotency key: posting the same body
+again creates a second session. A client that receives a 503 or 500 from a create
+request (or a transport error after sending it) should therefore look at the list first —
+`GET /api/v1/sessions`, newest first (`created_at DESC, id DESC`) — and only try again
+when its session is not in the list. `GET /api/v1/vehicles` serves the same purpose
+after a vehicle create.

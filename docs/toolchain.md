@@ -27,8 +27,16 @@ The repository deliberately pins:
   resolved graph. The M2 runtime pins are FastAPI 0.168.4, Uvicorn 0.58.0,
   SQLAlchemy[asyncio] 2.1.10, asyncpg 0.32.0 and Alembic 1.20.1; HTTPX 0.29.0 is the test
   client. There is one database driver (asyncpg).
-- TypeScript 5.9.2 and `@playwright/test` 1.66.1 in `frontend/package.json` and
-  `frontend/package-lock.json`.
+- The approved frontend toolchain, exactly pinned in `frontend/package.json` and
+  `frontend/package-lock.json` with nothing else: runtime `react` 19.3.1 and `react-dom`
+  19.3.1; development `vite` 8.4.5, `@vitejs/plugin-react` 6.4.0, `vitest` 5.1.2,
+  `eslint` 10.17.0, `typescript-eslint` 8.77.0, `eslint-plugin-react-hooks` 7.1.1,
+  `prettier` 3.10.3, `@types/react` 19.3.4, `@types/react-dom` 19.3.0, `typescript` 5.9.2
+  and `@playwright/test` 1.66.1. No chart, state, style or component library is installed.
+- `[tool.coverage.run]` sets `patch = ["subprocess"]`, `parallel = true` and
+  `sigterm = true` so the API server, migration and seed child processes are measured too.
+  Coverage is taken with
+  `./scripts/test-db.sh uv run --frozen pytest --cov=ota_sim --cov-report=term-missing`.
 
 Version commands used for this record:
 
@@ -82,13 +90,37 @@ Run on 2026-12-23 with the Node 22 directory first on `PATH`:
 | Command | Observed result |
 |---|---|
 | `uv sync --frozen` | exit 0; `uv lock --check` exit 0; lock files unchanged |
-| `cd frontend && npm ci` | exit 0; added 4 packages, audited 5 packages, 0 vulnerabilities; `package-lock.json` unchanged |
+| `cd frontend && npm ci` | exit 0; 176 packages installed, 0 vulnerabilities; lock unchanged |
+| `cd frontend && npm run lint` | exit 0; ESLint plus the folder-boundary rule |
+| `cd frontend && npm run format:check` | exit 0; Prettier over the frontend |
 | `cd frontend && npm run typecheck` | exit 0; `tsc --noEmit` reported no errors |
+| `cd frontend && npm test` | exit 0; 21 Vitest tests (format, playback, projection, diagnosis, invented source) |
+| `cd frontend && npm run build` | exit 0; Vite built `dist/` with relative `./assets/` paths |
 | `cd frontend && npx playwright install chromium` | exit 0; Playwright 1.66.1, Chromium 161.0.8219.4 and its headless shell installed |
+| `cd frontend && npm run playwright` | exit 0; 12 Chromium browser tests against the built files |
+| `cd frontend && npm run screenshots` | exit 0; four real screenshots in `docs/images/` |
+| `uv run --frozen python scripts/export_demo.py --check` | exit 0; both recorded parts reproduce byte for byte |
 
-`npx playwright install chromium` is the documented browser installation command. The
-browser is installed for the later UI milestone: a headless Chromium launch reports
-version 161.0.8219.4 (Playwright build 1260). No browser tests or running UI exist yet.
+`npx playwright install chromium` is the documented browser installation command. A
+headless launch reports Chromium 161.0.8219.4 (Playwright build 1260). `scripts/demo.sh`
+checks Node 22, runs `npm ci` and `npm run build`, and serves `dist/` on `127.0.0.1` only
+(the default address is `http://127.0.0.1:4173/ota-demo/`).
+
+## Recorded page, export and coverage
+
+`scripts/export_demo.py` runs the real engine for the stall, stale-display and
+missing-telemetry cases and writes `frontend/public/recording/part-1.json` (t = 0..600 s)
+and `part-2.json` (t = 605..1055 s). No value is typed by hand, no database or network is
+used, and `--check` regenerates and compares the bytes. The export tests live in
+`backend/tests/test_export_demo.py` and `backend/tests/test_export_recording.py`.
+See [docs/frontend.md](frontend.md) for the page architecture and adapter seam and
+[docs/test-matrix.md](test-matrix.md) for the supplemental checks.
+
+`./scripts/check.sh` runs Ruff, the lock check and the full suite with a temporary
+PostgreSQL. The coverage command above is the one CI uses; it measures the API child
+process as well as the in-process tests. `backend/tests/test_environment.py` now checks
+the exact approved frontend package list and lock versions as well as the Python pins. The delivered commit measured **94% line coverage** (2,911 of 3,104 statements, 93.78%)
+with this command and setting, including the API child process.
 
 ## Database and API checks
 

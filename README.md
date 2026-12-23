@@ -1,59 +1,74 @@
 # OTA Diagnostic Simulator
 
-An independent, synthetic educational project exploring how an OTA update technician can
-tell three identical-looking “50%” situations apart:
+Three vehicles appear to be stuck at 50% during an OTA update, but delivered evidence supports three different conclusions: the transfer has stalled, the owner display is behind the download, or there is not enough current data to tell.
 
-- **A — actual transfer stall:** fresh telemetry, still connected, zero throughput and no
-  retained-byte progress.
-- **B — stale progress display:** bytes keep advancing while the owner-facing percentage
-  stays frozen, so the reported display and reconstructed progress disagree.
-- **C — missing telemetry:** the last report says 50%, but the current transfer state is
-  unknown. A stale value is not evidence of a stall.
+![Recorded comparison page at t = 600 s, desktop light theme](docs/images/compare-1440-light.png)
 
-All vehicles, identifiers, versions, telemetry, schedules and outcomes are synthetic. This
-is an independent educational project and is not a Tesla product or affiliated with Tesla.
-This project does not control any vehicle and uses no real credentials, VINs, APIs or
-private data.
+| Condition | What the delivered evidence shows | What the page concludes |
+|---|---|---|
+| Transfer stall | Fresh reports, still connected, zero throughput and retained bytes frozen since t = 400 s | **Download stalled** — check fresh telemetry and connectivity, then observe the next two reports |
+| Display behind the download | Received bytes keep advancing to 75% while the owner display stays at 50% | **Display behind the download** — compare the owner display with reconstructed received progress |
+| Missing telemetry | No report after t = 400 s; the last report is 200 s old at the barrier | **No current reports** — current values are unknown; ask the owner to reconnect and wait for two fresh reports |
 
-## Current implementation
+Run the recorded comparison page locally:
 
-The repository provides a pure Python implementation of the vehicle state machine,
-deterministic virtual clock, measurement model, observation allowlist and isolated diagnostic
-engine. It does not yet include the database, HTTP API or browser UI.
+```bash
+./scripts/demo.sh
+```
 
-- Package boundary and input contract: [docs/architecture.md](docs/architecture.md)
-- Complete OTA edge table: [docs/state-machine.md](docs/state-machine.md)
-- Clock, tick order and units: [docs/clock-and-tick.md](docs/clock-and-tick.md)
-- Policy thresholds, recovery and limitations: [docs/diagnostic-policy.md](docs/diagnostic-policy.md)
-- Requirement-to-test map: [docs/test-matrix.md](docs/test-matrix.md)
-- Local toolchain facts: [docs/toolchain.md](docs/toolchain.md)
-- Batch regression over 200 synthetic sessions: [docs/batch-run.md](docs/batch-run.md)
+It requires Node 22.24.0 on `PATH`; the script checks the runtime, installs the locked packages, builds the page, serves it on `127.0.0.1` only and prints the address (default `http://127.0.0.1:4173/ota-demo/`).
 
-## Reproduce M1
+## What is recorded on this page
 
-Requires CPython 3.12.13 and uv 0.12.3. From a clean checkout:
+This is an interactive replay of **recorded diagnostic engine output using synthetic vehicle data**. The recording is produced by `scripts/export_demo.py` from the real deterministic engine and committed under `frontend/public/recording/`. It contains only observed material: delivered reports, diagnostic results and events, the three synthetic vehicle projections, policy/engine provenance base fields, and the observed outcomes. It contains no scenario, seed, injected fault, true stage/state, private reason or runner-only field.
+
+- The page opens at the t = 600 s observation barrier, paused. A visitor sees the three conclusions without clicking.
+- Playback uses a virtual clock with 10x, 30x and 60x speeds, checkpoints at 0, 400, 600 s and the end, and a change-order control. At t = 400 s all three vehicles report the same values and no finding is open.
+- The recording is split: playback requests the part after 600 s only when it passes 600 s. Going back to 600 s or 400 s hides later data again.
+- A manifest-like index is not present; the page derives its vocabulary from the recording and the finding-code rules. No vehicle code, scenario or expected diagnosis is hardcoded in the interface.
+- `SYN-VEH-101`/`102`/`103` are neutral, content-hash-ordered vehicle codes. They are not case labels.
+
+Read [docs/frontend.md](docs/frontend.md) for the folder boundaries, data flow, the live-adapter seam and regeneration instructions.
+
+## What exists
+
+- The deterministic Python engine: state machine, virtual clock, measurement model, observation allowlist, diagnostic policy 1.0.0 and explainable findings. See [docs/architecture.md](docs/architecture.md), [docs/state-machine.md](docs/state-machine.md), [docs/clock-and-tick.md](docs/clock-and-tick.md) and [docs/diagnostic-policy.md](docs/diagnostic-policy.md).
+- PostgreSQL storage, owner/app/technician roles, six security-barrier technician views, migrations `0001_initial` and `0002_function_defaults`, seed and read/create HTTP API. See [docs/database.md](docs/database.md).
+- The recorded comparison page described above, built with React 19, TypeScript, Vite and small SVG charts.
+
+The engine regression suite is separate from the recorded page. Executed 200 deterministic regression sessions across four predefined OTA scenarios, validating 2,400 expected conditions. Each scenario runs 50 times with identical results; this is a regression test, not 200 operating conditions and not a concurrency test. See [docs/batch-run.md](docs/batch-run.md).
+
+## What does not exist yet
+
+There is no live runner, no control endpoint, no Server-Sent Events stream, no session history/live/overview/report pages, no fleet analytics, no Lab UI and no browser workflow beyond the recorded comparison. The recorded page does not connect to the API, a vehicle, hardware or the network. The database and first API exist but this page reads committed files only. See [docs/frontend.md](docs/frontend.md) for the live-adapter seam a future live source would use.
+
+## Run the checks
+
+Requires CPython 3.12.13, uv 0.12.3, Node 22.24.0 with npm 10.9.9, and PostgreSQL 16.14 as recorded in [docs/toolchain.md](docs/toolchain.md). All databases in tests are temporary and named `_test`.
 
 ```bash
 uv sync --frozen
-./scripts/check-m1.sh
+./scripts/check-m1.sh                   # 352 engine tests, no database
+./scripts/check.sh                      # Ruff, lock, full test suite with temporary PostgreSQL
+cd frontend
+npm ci
+npm run lint && npm run format:check && npm run typecheck && npm test && npm run build
+npx playwright install chromium         # once per machine
+npm run playwright                      # browser tests against built files
 ```
 
-`scripts/check-m1.sh` runs the lock check, Ruff lint and format checks, and the complete
-`pytest` suite.
+`./scripts/check.sh` runs the complete backend suite with coverage in CI, including the recorded-export byte comparison. Frontend checks, the production build and Chromium browser tests run in the frontend CI job.
 
-The deterministic fixtures run entirely in memory with no database, server, browser or
-network service. The shared tests cover the healthy path and the A/B/C core cases, including
-recovery. Timing examples are in [docs/clock-and-tick.md](docs/clock-and-tick.md).
+The local API is documented at `/docs` and served under `/api/v1` once the database commands in [docs/database.md](docs/database.md) are run. The deterministic engine fixtures and the recorded page need no database, server, browser or network service. Timing examples are in [docs/clock-and-tick.md](docs/clock-and-tick.md); the requirement-to-test map is [docs/test-matrix.md](docs/test-matrix.md).
 
-## Local toolchain
+## Synthetic data and scope
 
-CPython 3.12.13, uv 0.12.3, Node 22.24.0 with npm 10.9.9, PostgreSQL 16.14, Docker client
-29.10.2 with server 29.5.2, and Docker Compose v2.40.3 are available on the authoring host.
-Node 22 is selected with a PATH prefix; Docker runs through Colima 0.10.3. See
-[docs/toolchain.md](docs/toolchain.md) for exact versions and commands.
+All vehicles, identifiers, versions, telemetry, schedules and outcomes are synthetic. This is an independent educational project and is not a Tesla product or affiliated with Tesla. This project does not control any vehicle and uses no real credentials, VINs, APIs or private data. No finding claims a root cause, no hardware is involved and nothing here is measured technician performance.
 
 ## Design invariants
 
 - Diagnostics receives only delivered observations, a read-only policy and evaluation time.
 - No scenario name, seed, injected fault timing or private simulator state enters it.
 - Findings describe observable symptoms or observability gaps, not invented root causes.
+- A value the engine marks as stale is shown as Unknown with its last known value and time; it is never shown as zero or as a current measurement.
+- Conclusions follow finding codes and delivered data, not vehicle codes, column order or scenario labels.
