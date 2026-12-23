@@ -169,6 +169,7 @@ def test_registry_has_one_forbid_payload_model_per_event_type_and_covers_dat02_k
         EVENT_SPECS,
         EventPayload,
         EventType,
+        EventVisibility,
         event_spec,
         payload_model_for,
     )
@@ -201,7 +202,10 @@ def test_registry_has_one_forbid_payload_model_per_event_type_and_covers_dat02_k
         assert spec.payload_model.EVENT_TYPE is event_type
         assert spec.payload_model.SCHEMA_VERSION == 1
         assert spec.payload_model.model_config.get("extra") == "forbid"
-        assert spec.default_visibility in spec.allowed_visibility
+        if EventVisibility.PRIVATE in spec.allowed_visibility:
+            assert spec.default_visibility is None, event_type
+        else:
+            assert spec.default_visibility in spec.allowed_visibility
         assert payload_model_for(event_type) is spec.payload_model
         assert payload_model_for(event_type, 1) is spec.payload_model
         models.append(spec.payload_model)
@@ -722,15 +726,27 @@ def test_append_event_accepts_the_exact_payload_limit_and_refuses_one_byte_more(
     assert stored[1]["visibility"] == "OBSERVED"
 
 
-def test_every_registered_event_type_can_be_appended_with_its_default_visibility(
+def test_every_registered_event_type_can_be_appended_with_its_default_or_named_visibility(
     created_session: dict, db_urls: DatabaseUrls
 ) -> None:
-    from ota_sim.persistence.events import EventType, append_event, event_spec
+    from ota_sim.persistence.events import EventType, EventVisibility, append_event, event_spec
 
     session_id = uuid.UUID(created_session["id"])
     vehicle_id = uuid.UUID(created_session["vehicle_id"])
     samples = _valid_payloads(vehicle_id)
+    # These two types may be PRIVATE, so the writer has no default for them: the caller
+    # names a visibility. The other fifteen keep their natural default.
+    named = {
+        EventType.OWNER_CHANGED: EventVisibility.PRIVATE,
+        EventType.STAGE_CHANGED: EventVisibility.OBSERVED,
+    }
     pool = _app_pool(db_urls)
+
+    def chosen_visibility(event_type: EventType) -> EventVisibility:
+        spec = event_spec(event_type)
+        if spec.default_visibility is not None:
+            return spec.default_visibility
+        return named[event_type]
 
     async def scenario():
         try:
@@ -738,9 +754,19 @@ def test_every_registered_event_type_can_be_appended_with_its_default_visibility
                 records = []
                 for offset, event_type in enumerate(EventType):
                     sim_ms = 20 + offset * 10
+                    spec = event_spec(event_type)
+                    extra = (
+                        {"visibility": chosen_visibility(event_type)}
+                        if spec.default_visibility is None
+                        else {}
+                    )
                     records.append(
                         await append_event(
-                            connection, session_id, samples[event_type], sim_ms=sim_ms
+                            connection,
+                            session_id,
+                            samples[event_type],
+                            sim_ms=sim_ms,
+                            **extra,
                         )
                     )
             stored, last_event_id = await _stored_events(db_urls, session_id)
@@ -752,9 +778,8 @@ def test_every_registered_event_type_can_be_appended_with_its_default_visibility
     assert len(records) == 17
     assert [record.event_id for record in records] == list(range(2, 19))
     for offset, (event_type, record) in enumerate(zip(EventType, records, strict=True)):
-        spec = event_spec(event_type)
         assert record.event_type is event_type
-        assert record.visibility is spec.default_visibility
+        assert record.visibility is chosen_visibility(event_type)
         assert record.schema_version == 1
         assert record.sim_ms == 20 + offset * 10
         assert record.payload == samples[event_type].model_dump(mode="json")
@@ -764,7 +789,7 @@ def test_every_registered_event_type_can_be_appended_with_its_default_visibility
         event_type.value for event_type in EventType
     ]
     assert [row["visibility"] for row in stored[1:]] == [
-        event_spec(event_type).default_visibility.value for event_type in EventType
+        chosen_visibility(event_type).value for event_type in EventType
     ]
     assert [row["sim_ms"] for row in stored[1:]] == [20 + offset * 10 for offset in range(17)]
     assert all(row["schema_version"] == 1 for row in stored)

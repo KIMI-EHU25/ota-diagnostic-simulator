@@ -78,6 +78,10 @@ class EventVisibilityMismatch(EventWriteError):
     """The event type may not be recorded with the supplied visibility."""
 
 
+class EventVisibilityRequired(EventVisibilityMismatch):
+    """The event type may be PRIVATE, so the caller must name the visibility."""
+
+
 class EventVersionMismatch(EventWriteError):
     """No payload model exists for the requested event type and schema version."""
 
@@ -106,7 +110,9 @@ class EventPayload(BaseModel):
 
     EVENT_TYPE: ClassVar[EventType]
     SCHEMA_VERSION: ClassVar[int] = 1
-    DEFAULT_VISIBILITY: ClassVar[EventVisibility]
+    # None means the caller must name the visibility; an event type that may be
+    # PRIVATE never has an implicit default.
+    DEFAULT_VISIBILITY: ClassVar[EventVisibility | None] = None
     ALLOWED_VISIBILITY: ClassVar[frozenset[EventVisibility] | None] = None
 
 
@@ -187,8 +193,10 @@ class ResourceLimitPayload(EventPayload):
 
 
 class OwnerChangedPayload(EventPayload):
+    """May be recorded as PRIVATE, so the writer never chooses a visibility for it."""
+
     EVENT_TYPE: ClassVar[EventType] = EventType.OWNER_CHANGED
-    DEFAULT_VISIBILITY: ClassVar[EventVisibility] = EventVisibility.ADMIN
+    DEFAULT_VISIBILITY: ClassVar[EventVisibility | None] = None
     ALLOWED_VISIBILITY: ClassVar[frozenset[EventVisibility]] = frozenset(
         {EventVisibility.ADMIN, EventVisibility.PRIVATE}
     )
@@ -220,10 +228,14 @@ class TelemetryReceivedPayload(EventPayload):
 
 
 class StageChangedPayload(EventPayload):
-    """Observed stage changes are visible; an actual internal stage change is PRIVATE."""
+    """Observed stage changes are visible; an actual internal stage change is PRIVATE.
+
+    Because this type may be PRIVATE it has no default visibility: every call must
+    name OBSERVED or PRIVATE explicitly.
+    """
 
     EVENT_TYPE: ClassVar[EventType] = EventType.STAGE_CHANGED
-    DEFAULT_VISIBILITY: ClassVar[EventVisibility] = EventVisibility.OBSERVED
+    DEFAULT_VISIBILITY: ClassVar[EventVisibility | None] = None
     ALLOWED_VISIBILITY: ClassVar[frozenset[EventVisibility]] = frozenset(
         {EventVisibility.OBSERVED, EventVisibility.PRIVATE}
     )
@@ -295,12 +307,16 @@ class FindingEndedUnresolvedPayload(_FindingEventPayload):
 
 @dataclass(frozen=True, slots=True)
 class EventSpec:
-    """One registered (event type, schema version) payload model."""
+    """One registered (event type, schema version) payload model.
+
+    ``default_visibility`` is None for an event type that may be PRIVATE; the writer
+    then requires the caller to name the visibility.
+    """
 
     event_type: EventType
     schema_version: int
     payload_model: type[EventPayload]
-    default_visibility: EventVisibility
+    default_visibility: EventVisibility | None
     allowed_visibility: frozenset[EventVisibility]
 
 
@@ -326,8 +342,17 @@ _PAYLOAD_MODELS: tuple[type[EventPayload], ...] = (
 
 
 def _make_spec(model: type[EventPayload]) -> EventSpec:
-    allowed = model.ALLOWED_VISIBILITY or frozenset({model.DEFAULT_VISIBILITY})
-    if model.DEFAULT_VISIBILITY not in allowed:
+    if model.ALLOWED_VISIBILITY is not None:
+        allowed = frozenset(model.ALLOWED_VISIBILITY)
+    elif model.DEFAULT_VISIBILITY is not None:
+        allowed = frozenset({model.DEFAULT_VISIBILITY})
+    else:
+        raise RuntimeError(f"{model.__name__} must name the visibility it may be written with")
+    if EventVisibility.PRIVATE in allowed and model.DEFAULT_VISIBILITY is not None:
+        raise RuntimeError(
+            f"{model.__name__} may be PRIVATE and must not have a default visibility"
+        )
+    if model.DEFAULT_VISIBILITY is not None and model.DEFAULT_VISIBILITY not in allowed:
         raise RuntimeError(f"{model.__name__} default visibility is not allowed")
     return EventSpec(
         event_type=model.EVENT_TYPE,
@@ -416,7 +441,8 @@ async def append_event(
     ``payload`` is either an instance of the registered Pydantic model or a mapping
     validated through that model. A payload instance fixes its own event type and
     version; an explicit ``event_type`` must agree with it. ``visibility`` must be
-    one the event type allows (the default is the type's natural visibility).
+    one the event type allows. An event type that may be PRIVATE has no default:
+    a call without a named visibility is refused before anything is written.
 
     The next ``event_id`` is ``max(event_id) + 1`` for the session, taken under a
     transaction-scoped advisory lock so concurrent writers cannot collide. The
@@ -464,6 +490,11 @@ async def append_event(
         raise EventPayloadMismatch("payload must be an event payload model or a mapping")
 
     if visibility is None:
+        if spec.default_visibility is None:
+            allowed = ", ".join(sorted(item.value for item in spec.allowed_visibility))
+            raise EventVisibilityRequired(
+                f"{spec.event_type.value} has no default visibility; name one of: {allowed}"
+            )
         resolved_visibility = spec.default_visibility
     else:
         resolved_visibility = _coerce_visibility(visibility)
