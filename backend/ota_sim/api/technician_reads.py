@@ -13,6 +13,15 @@ from sqlalchemy import text
 from ota_sim.api.pagination import SessionCursor, VehicleCursor
 from ota_sim.persistence.pools import TechnicianPool
 
+
+def _require_technician_pool(pool: object) -> TechnicianPool:
+    """Refuse anything but a technician pool at runtime, not only in annotations."""
+
+    if not isinstance(pool, TechnicianPool):
+        raise TypeError("technician reads require a TechnicianPool")
+    return pool
+
+
 _VEHICLE_COLUMNS = "id, synthetic_code, profile, last_confirmed_version, created_at"
 _SESSION_COLUMNS = (
     "id, vehicle_id, starting_version, target_version, runner_state, pause_reason, speed, "
@@ -24,6 +33,7 @@ _SESSION_COLUMNS = (
 async def get_vehicle(pool: TechnicianPool, vehicle_id: UUID) -> dict[str, Any] | None:
     """Return one row of technician.vehicles, or None."""
 
+    pool = _require_technician_pool(pool)
     query = text(f"SELECT {_VEHICLE_COLUMNS} FROM technician.vehicles WHERE id = :vehicle_id")
     async with pool.connect() as conn:
         row = (await conn.execute(query, {"vehicle_id": vehicle_id})).mappings().first()
@@ -41,6 +51,7 @@ async def list_vehicles(
     Ordering is ``created_at DESC, id DESC``; the cursor is the last row's pair.
     """
 
+    pool = _require_technician_pool(pool)
     sql = f"SELECT {_VEHICLE_COLUMNS} FROM technician.vehicles"
     params: dict[str, Any] = {"limit": limit + 1}
     if after is not None:
@@ -60,6 +71,7 @@ async def list_vehicles(
 async def get_session(pool: TechnicianPool, session_id: UUID) -> dict[str, Any] | None:
     """Return one row of technician.sessions, or None."""
 
+    pool = _require_technician_pool(pool)
     query = text(f"SELECT {_SESSION_COLUMNS} FROM technician.sessions WHERE id = :session_id")
     async with pool.connect() as conn:
         row = (await conn.execute(query, {"session_id": session_id})).mappings().first()
@@ -77,6 +89,7 @@ async def list_sessions(
     Ordering is ``created_at DESC, id DESC``; the cursor is the last row's pair.
     """
 
+    pool = _require_technician_pool(pool)
     sql = f"SELECT {_SESSION_COLUMNS} FROM technician.sessions"
     params: dict[str, Any] = {"limit": limit + 1}
     if after is not None:

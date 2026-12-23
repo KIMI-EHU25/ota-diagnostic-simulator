@@ -74,3 +74,28 @@ def test_technician_reads_only_accept_the_technician_pool() -> None:
     for name in ("create_vehicle", "create_session"):
         hints = typing.get_type_hints(getattr(writes, name))
         assert hints["pool"] is ApplicationPool, (name, hints.get("pool"))
+
+
+def test_technician_reads_refuse_an_application_pool_at_runtime() -> None:
+    from uuid import uuid4
+
+    from ota_sim.api import technician_reads
+    from ota_sim.persistence.pools import ApplicationPool
+    from ota_sim.persistence.settings import load_settings
+
+    app_pool = ApplicationPool(load_settings().app_database_url)
+
+    async def probe() -> None:
+        try:
+            for call in (
+                lambda: technician_reads.get_vehicle(app_pool, uuid4()),
+                lambda: technician_reads.list_vehicles(app_pool, limit=1),
+                lambda: technician_reads.get_session(app_pool, uuid4()),
+                lambda: technician_reads.list_sessions(app_pool, limit=1),
+            ):
+                with pytest.raises(TypeError, match="TechnicianPool"):
+                    await call()
+        finally:
+            await app_pool.dispose()
+
+    asyncio.run(probe())
