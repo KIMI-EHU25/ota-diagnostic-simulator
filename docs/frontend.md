@@ -175,3 +175,11 @@ all six orderings, every control, full play from the barrier to the end, loading
 states with recovery, a keyboard-only path, both viewport geometries, and the unchanged
 smoke test for a subpath and same-origin requests. Limits: no cross-browser run (Chromium
 only), no live data, no hardware, no measured technician performance, and no P0 ID claim.
+
+## Published copy
+
+https://kimi-ehu25.github.io/ota-diagnostic-simulator/ serves the built files of commit `1f90d4d`. They are the only content of the `gh-pages`
+branch, together with `THIRD_PARTY_LICENSES.txt`, because the build removes license comments
+from the bundled libraries. The page needs no backend and contacts no other host. A new
+version is built from an accepted commit in a clean checkout and replaces the files on that
+branch; nothing is deployed automatically.

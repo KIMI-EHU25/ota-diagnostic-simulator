@@ -2,7 +2,9 @@
 
 Three vehicles appear to be stuck at 50% during an OTA update, but delivered evidence supports three different conclusions: the transfer has stalled, the owner display is behind the download, or there is not enough current data to tell.
 
-![Recorded comparison page at t = 600 s, desktop light theme](docs/images/compare-1440-light.png)
+**[Open the interactive demo](https://kimi-ehu25.github.io/ota-diagnostic-simulator/)** — an interactive replay of recorded diagnostic engine output with synthetic vehicle data. It is not live monitoring.
+
+[![Recorded comparison page at t = 600 s, desktop light theme](docs/images/compare-1440-light.png)](https://kimi-ehu25.github.io/ota-diagnostic-simulator/)
 
 | Condition | What the delivered evidence shows | What the page concludes |
 |---|---|---|
