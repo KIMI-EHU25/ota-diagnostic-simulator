@@ -54,6 +54,8 @@ The policy only classifies the observations it can support. It does not claim a 
 diagnostics in later milestones; this M1 policy never emits them or a confidence percentage.
 Every emitted finding has evidence grade `STRONG` because each requires the complete measured
 rule. `LIMITED` is reserved for explicit hypothesis-only outputs that M1 does not produce.
+`CRITICAL` is reserved for an explicit verification-failure finding in a later milestone; no
+M1 rule emits that severity.
 
 ## Evaluate every virtual second
 
