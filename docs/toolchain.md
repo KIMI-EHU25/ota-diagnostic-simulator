@@ -120,7 +120,7 @@ See [docs/frontend.md](frontend.md) for the page architecture and adapter seam a
 `./scripts/check.sh` runs Ruff, the lock check and the full suite with a temporary
 PostgreSQL. The coverage command above is the one CI uses; it measures the API child
 process as well as the in-process tests. `backend/tests/test_environment.py` now checks
-the exact approved frontend package list and lock versions as well as the Python pins. The delivered commit measured **92% line coverage** (4,094 of 4,446 statements, 92.08%)
+the exact approved frontend package list and lock versions as well as the Python pins. The delivered commit measured **92% line coverage** (4,085 of 4,446 statements, 91.88%)
 with this command and setting, including the API child process. The command excludes the long
 `runner_process` tests; the dedicated CI job runs those without coverage.
 
