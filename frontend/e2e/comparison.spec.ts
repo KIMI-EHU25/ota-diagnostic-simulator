@@ -272,6 +272,10 @@ test('every visible control works: theme, play/pause, speed, checkpoints, rules 
   expect(await dockStatus.innerText()).toBe(pausedAt);
   expect(Number(pausedAt.match(/t = (\d+(?:\.\d+)?) s/)?.[1] ?? 0)).toBeGreaterThan(600);
 
+  await page.getByRole('button', { name: '0 s', exact: true }).click();
+  await expect(page.locator('h1')).toHaveText(
+    'All three owners report 0 %, and no finding is open.',
+  );
   await page.getByRole('button', { name: '400 s', exact: true }).click();
   await expect(page.locator('h1')).toHaveText(AT_400_HEADING);
   await page.getByRole('button', { name: '600 s', exact: true }).click();
@@ -329,9 +333,16 @@ test('playing from the barrier reaches the end in one uninterrupted run without 
   for (const url of requests) expect(new URL(url).origin).toBe(origin);
 });
 
-test('loading is visible and an initial load error has a working Try again', async ({ page }) => {
-  let fail = true;
+test('loading is visible, and an initial load error has a working Try again', async ({ page }) => {
+  let calls = 0;
+  let fail = false;
   await page.route('**/recording/part-1.json', async (route) => {
+    calls += 1;
+    if (calls === 1) {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      await route.continue();
+      return;
+    }
     if (fail) {
       await route.fulfill({
         status: 503,
@@ -342,7 +353,13 @@ test('loading is visible and an initial load error has a working Try again', asy
       await route.continue();
     }
   });
-  await page.goto('./');
+  const navigation = page.goto('./');
+  await expect(page.locator('h1')).toHaveText('Loading the recorded comparison…');
+  await navigation;
+  await expect(page.locator('main[data-source-status="ready"]')).toBeVisible();
+
+  fail = true;
+  await page.reload();
   await expect(page.locator('h1')).toHaveText('The comparison could not be loaded');
   await expect(page.getByRole('button', { name: 'Try again' })).toBeVisible();
   fail = false;
