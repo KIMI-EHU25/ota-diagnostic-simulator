@@ -737,7 +737,7 @@ def test_alembic_version_is_in_runner_at_the_single_script_head(db_urls: Databas
 
     config = Config(str(support.REPO_ROOT / "alembic.ini"))
     heads = ScriptDirectory.from_config(config).get_heads()
-    assert len(heads) == 1 and heads[0] == "0001_initial", heads
+    assert len(heads) == 1 and heads[0] == "0002_function_defaults", heads
 
     async def scenario() -> list[str]:
         async with connected(db_urls.admin_dsn) as connection:

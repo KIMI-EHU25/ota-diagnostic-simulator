@@ -16,7 +16,7 @@ from .support import DatabaseUrls, connected
 
 pytestmark = pytest.mark.integration
 
-ALEMBIC_HEAD = "0001_initial"
+ALEMBIC_HEAD = "0002_function_defaults"
 
 
 def _run(coroutine):
