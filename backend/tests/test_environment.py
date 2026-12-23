@@ -28,11 +28,26 @@ def test_env_01_and_02_runtime_pins_and_locks_are_committed():
     package = json.loads((ROOT / "frontend" / "package.json").read_text(encoding="utf-8"))
     assert package["engines"] == {"node": ">=22 <23", "npm": "10.9.9"}
     assert package["packageManager"] == "npm@10.9.9"
-    assert package["devDependencies"] == {"@playwright/test": "1.66.1", "typescript": "5.9.2"}
+    assert package["dependencies"] == {"react": "19.3.1", "react-dom": "19.3.1"}
+    assert package["devDependencies"] == {
+        "@playwright/test": "1.66.1",
+        "@types/react": "19.3.4",
+        "@types/react-dom": "19.3.0",
+        "@vitejs/plugin-react": "6.4.0",
+        "eslint": "10.17.0",
+        "eslint-plugin-react-hooks": "7.1.1",
+        "prettier": "3.10.3",
+        "typescript": "5.9.2",
+        "typescript-eslint": "8.77.0",
+        "vite": "8.4.5",
+        "vitest": "5.1.2",
+    }
     lock = json.loads((ROOT / "frontend" / "package-lock.json").read_text(encoding="utf-8"))
     assert lock["lockfileVersion"] == 3
-    assert lock["packages"]["node_modules/typescript"]["version"] == "5.9.2"
-    assert lock["packages"]["node_modules/@playwright/test"]["version"] == "1.66.1"
+    assert lock["packages"][""]["dependencies"] == package["dependencies"]
+    assert lock["packages"][""]["devDependencies"] == package["devDependencies"]
+    for name, version in {**package["dependencies"], **package["devDependencies"]}.items():
+        assert lock["packages"][f"node_modules/{name}"]["version"] == version, name
     assert (ROOT / "frontend" / ".nvmrc").read_text(encoding="utf-8").strip() == "22.24.0"
     npmrc = (ROOT / "frontend" / ".npmrc").read_text(encoding="utf-8").strip()
     assert npmrc == "engine-strict=true"
@@ -75,11 +90,36 @@ def test_env_01_toolchain_record_names_exact_observed_versions_and_selection_com
         assert stale not in text
 
 
-def test_frontend_scaffold_is_typescript_only_and_has_no_runtime_framework_yet():
-    sources = list((ROOT / "frontend" / "src").glob("*.ts"))
-    assert sources
-    text = "\n".join(path.read_text(encoding="utf-8") for path in sources)
-    assert "export type" in text
+def test_frontend_packages_and_versions_match_the_approved_toolchain():
     package = json.loads((ROOT / "frontend" / "package.json").read_text(encoding="utf-8"))
-    assert "dependencies" not in package
-    assert package["scripts"] == {"typecheck": "tsc --noEmit"}
+    assert package["dependencies"] == {"react": "19.3.1", "react-dom": "19.3.1"}
+    assert package["devDependencies"] == {
+        "@playwright/test": "1.66.1",
+        "@types/react": "19.3.4",
+        "@types/react-dom": "19.3.0",
+        "@vitejs/plugin-react": "6.4.0",
+        "eslint": "10.17.0",
+        "eslint-plugin-react-hooks": "7.1.1",
+        "prettier": "3.10.3",
+        "typescript": "5.9.2",
+        "typescript-eslint": "8.77.0",
+        "vite": "8.4.5",
+        "vitest": "5.1.2",
+    }
+    for script in (
+        "dev",
+        "build",
+        "preview",
+        "lint",
+        "format",
+        "format:check",
+        "typecheck",
+        "test",
+        "test:e2e",
+        "playwright",
+        "screenshots",
+    ):
+        assert package["scripts"][script]
+    sources = sorted(path.name for path in (ROOT / "frontend" / "src").glob("*.tsx"))
+    assert "main.tsx" in sources
+    assert (ROOT / "frontend" / "src" / "pages" / "ComparisonPage.tsx").is_file()
