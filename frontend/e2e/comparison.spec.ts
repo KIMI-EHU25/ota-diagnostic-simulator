@@ -492,6 +492,7 @@ test('every enabled control keeps 4.5 contrast in every state in light and dark'
     await page.getByRole('button', { name: '400 s', exact: true }).click();
     await page.getByRole('button', { name: '10x', exact: true }).click();
     await page.mouse.move(0, 0);
+    await page.waitForTimeout(150);
     const buttons = page.locator('button:not(:disabled)');
     const count = await buttons.count();
     expect(count).toBeGreaterThan(8);
@@ -505,7 +506,9 @@ test('every enabled control keeps 4.5 contrast in every state in light and dark'
       await button.hover();
       expect(await contrastOf(button), `${theme} hover ${name}`).toBeGreaterThanOrEqual(4.5);
       await page.mouse.move(0, 0);
+      await page.waitForTimeout(150);
       await button.focus();
+      await page.waitForTimeout(50);
       expect(await contrastOf(button), `${theme} focus ${name}`).toBeGreaterThanOrEqual(4.5);
     }
     const pressed = page.locator('button[aria-pressed="true"]:not(:disabled)');
@@ -514,12 +517,17 @@ test('every enabled control keeps 4.5 contrast in every state in light and dark'
       const button = pressed.nth(index);
       const name = (await button.innerText()).trim();
       await page.mouse.move(0, 0);
+      await page.waitForTimeout(150);
       expect(await contrastOf(button), `${theme} pressed ${name}`).toBeGreaterThanOrEqual(4.5);
       await button.hover();
+      await page.waitForTimeout(150);
       expect(await contrastOf(button), `${theme} pressed+hover ${name}`).toBeGreaterThanOrEqual(
         4.5,
       );
+      await page.mouse.move(0, 0);
+      await page.waitForTimeout(150);
       await button.focus();
+      await page.waitForTimeout(50);
       expect(await contrastOf(button), `${theme} pressed+focus ${name}`).toBeGreaterThanOrEqual(
         4.5,
       );

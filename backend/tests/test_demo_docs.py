@@ -36,6 +36,10 @@ def test_readme_first_screen_has_problem_screenshot_conditions_and_one_command()
     assert "M1" not in text
     assert "M2" not in text
     assert "does not yet include the database" not in text
+    assert "manifest-like" not in text
+    assert "provenance base fields" not in text
+    assert "352 engine tests" not in text
+    assert "coverage in CI" not in text
 
 
 def test_readme_keeps_the_exact_batch_statement_and_its_qualification_together():
@@ -117,3 +121,9 @@ def test_frontend_architecture_has_only_the_approved_layers():
         "playback",
         "source",
     ]
+
+
+def test_gitignore_ignores_interrupted_coverage_shards():
+    ignored = (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
+    assert ".coverage" in ignored
+    assert ".coverage.*" in ignored

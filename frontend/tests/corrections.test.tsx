@@ -10,7 +10,7 @@ import rawPart1 from '../public/recording/part-1.json';
 import rawPart2 from '../public/recording/part-2.json';
 import rawEngineCases from './fixtures/engine_cases.json';
 import type { RecordingPart, VehicleAtPosition } from '@/contracts';
-import { assessVehicle, NO_CAUSE_NOTE } from '@/diagnosis';
+import { assessVehicle } from '@/diagnosis';
 import { ComparisonPage } from '@/pages/ComparisonPage';
 import { MatrixTable } from '@/components/MatrixTable';
 import type { ComparisonSource, SourceState } from '@/source';
@@ -96,7 +96,9 @@ describe('the page attributes only engine/policy text to the engine or policy', 
     const text = plain(
       renderToStaticMarkup(<ComparisonPage source={sourceFor(projection.vehicles, 600_000)} />),
     );
-    expect(text).toContain(NO_CAUSE_NOTE);
+    expect(text).toContain(
+      'No cause is established: a finding describes an observed symptom or a gap in observation, not a proven cause.',
+    );
   });
 });
 

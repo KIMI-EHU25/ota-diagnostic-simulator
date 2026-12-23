@@ -169,7 +169,7 @@ application never migrates at startup.
 free loopback port (never 5432), exports the four OTA URLs for `ota_integration_test`,
 runs the command from the repository root, and always stops and removes the cluster. Tests
 refuse a database whose name does not end in `_test` and fail (not skip) when unreachable.
-`./scripts/check-m1.sh` runs the 352 engine tests with no database;
+`./scripts/check-m1.sh` runs the 378-test no-database suite;
 `./scripts/check.sh` runs the static checks and all tests with the disposable database.
 The GitHub Actions workflow runs backend tests against a PostgreSQL 16.14 service, the
 migration/seed sequence twice, and the frontend typecheck; the hosted result is not visible

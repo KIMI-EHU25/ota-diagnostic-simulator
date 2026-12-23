@@ -20,12 +20,12 @@ It requires Node 22.24.0 on `PATH`; the script checks the runtime, installs the 
 
 ## What is recorded on this page
 
-This is an interactive replay of **recorded diagnostic engine output using synthetic vehicle data**. The recording is produced by `scripts/export_demo.py` from the real deterministic engine and committed under `frontend/public/recording/`. It contains only observed material: delivered reports, diagnostic results and events, the three synthetic vehicle projections, policy/engine provenance base fields, and the observed outcomes. It contains no scenario, seed, injected fault, true stage/state, private reason or runner-only field.
+This is an interactive replay of **recorded diagnostic engine output using synthetic vehicle data**. The recording is produced by `scripts/export_demo.py` from the real deterministic engine and committed under `frontend/public/recording/`. It contains only what was observed: delivered vehicle reports, diagnostic results and events, the three vehicle summaries, the version of the engine and policy that produced them, and the observed outcomes. It contains no scenario, seed, injected fault, true stage or state, private reason or runner-only field.
 
 - The page opens at the t = 600 s observation barrier, paused. A visitor sees the three conclusions without clicking.
 - Playback uses a virtual clock with 10x, 30x and 60x speeds, checkpoints at 0, 400, 600 s and the end, and a change-order control. At t = 400 s all three vehicles report the same values and no finding is open.
 - The recording is split: playback requests the part after 600 s only when it passes 600 s. Going back to 600 s or 400 s hides later data again.
-- A manifest-like index is not present; the page derives its vocabulary from the recording and the finding-code rules. No vehicle code, scenario or expected diagnosis is hardcoded in the interface.
+- The page reads the recording directly. A finding's title, tint, key evidence and wording come from its finding code, never from its position or a vehicle name. No vehicle code, scenario or expected diagnosis is hardcoded.
 - `SYN-VEH-101`/`102`/`103` are neutral, content-hash-ordered vehicle codes. They are not case labels.
 
 Read [docs/frontend.md](docs/frontend.md) for the folder boundaries, data flow, the live-adapter seam and regeneration instructions.
@@ -48,8 +48,8 @@ Requires CPython 3.12.13, uv 0.12.3, Node 22.24.0 with npm 10.9.9, and PostgreSQ
 
 ```bash
 uv sync --frozen
-./scripts/check-m1.sh                   # 352 engine tests, no database
-./scripts/check.sh                      # Ruff, lock, full test suite with temporary PostgreSQL
+./scripts/check-m1.sh                   # tests that need no database
+./scripts/check.sh                      # Ruff, lock and full backend suite with temporary PostgreSQL
 cd frontend
 npm ci
 npm run lint && npm run format:check && npm run typecheck && npm test && npm run build
@@ -57,7 +57,7 @@ npx playwright install chromium         # once per machine
 npm run playwright                      # browser tests against built files
 ```
 
-`./scripts/check.sh` runs the complete backend suite with coverage in CI, including the recorded-export byte comparison. Frontend checks, the production build and Chromium browser tests run in the frontend CI job.
+`./scripts/check.sh` runs Ruff, the lock check and the complete backend suite against a temporary PostgreSQL. It does not measure coverage, and CI does not call it; CI runs its own coverage command. The suite includes the recorded-export byte comparison. Frontend lint, formatting, typecheck, unit tests, build and Chromium browser tests run in the frontend CI job.
 
 The local API is documented at `/docs` and served under `/api/v1` once the database commands in [docs/database.md](docs/database.md) are run. The deterministic engine fixtures and the recorded page need no database, server, browser or network service. Timing examples are in [docs/clock-and-tick.md](docs/clock-and-tick.md); the requirement-to-test map is [docs/test-matrix.md](docs/test-matrix.md).
 

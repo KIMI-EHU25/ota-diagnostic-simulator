@@ -34,6 +34,19 @@ test.describe('desktop', () => {
         path: path.join(outDir, `compare-1440-${scheme}.png`),
         animations: 'disabled',
       });
+      await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+      await page.screenshot({
+        path: path.join(outDir, `compare-1440-${scheme}-bottom.png`),
+        animations: 'disabled',
+      });
+      await page.evaluate(() => window.scrollTo(0, 0));
+      await page.getByRole('button', { name: '400 s', exact: true }).click();
+      await page.getByRole('button', { name: '10x', exact: true }).click();
+      await page.getByRole('button', { name: '400 s', exact: true }).hover();
+      await page.screenshot({
+        path: path.join(outDir, `compare-1440-${scheme}-pressed.png`),
+        animations: 'disabled',
+      });
     });
   }
 });
@@ -51,6 +64,19 @@ test.describe('phone', () => {
       await openAtBarrier(page, scheme);
       await page.screenshot({
         path: path.join(outDir, `compare-390-${scheme}.png`),
+        animations: 'disabled',
+      });
+      await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+      await page.screenshot({
+        path: path.join(outDir, `compare-390-${scheme}-bottom.png`),
+        animations: 'disabled',
+      });
+      await page.evaluate(() => window.scrollTo(0, 0));
+      await page.getByRole('button', { name: '400 s', exact: true }).click();
+      await page.getByRole('button', { name: '10x', exact: true }).click();
+      await page.getByRole('button', { name: '400 s', exact: true }).hover();
+      await page.screenshot({
+        path: path.join(outDir, `compare-390-${scheme}-pressed.png`),
         animations: 'disabled',
       });
     });

@@ -82,8 +82,9 @@ The recording uses the technician-view field names and units:
 and counters are integers, and `Node`/browser formatting only happens in `format/`.
 
 The split is a release boundary, not a data trick. At t = 600 s the browser has only
-`part-1.json`; it requests `part-2.json` when playback needs t > 600 s (Play at the barrier
-or an End checkpoint). Going back to 600 s or 400 s removes the later part from the
+`part-1.json`; it requests `part-2.json` when playback continues at or past 600 s (Play at
+the barrier, a tick that lands exactly on the barrier, a seek past it or End). Resting at
+600 s requests nothing. Going back to 600 s or 400 s removes the later part from the
 projection (and the recorded source drops its cached copy), so the page is identical to a
 fresh one opened at that checkpoint. A failed part-2 request keeps the last table on screen
 and shows a working `Try again`; a failed part 1 shows the loading-error state with `Try
@@ -102,9 +103,12 @@ A `TELEMETRY_STALE` finding (or an insufficient-evidence summary) makes the curr
 throughput, received progress, owner display and last reported stage unknown. Those cells
 show **Unknown now** with the last known value and its time, with hatching; they never show
 0, a dash or an empty cell. A real 0 Mbps while data are current is shown as `0 Mbps`.
-Report age is shown as the time since the last delivered report; a terminal report shows
-`Final report` at its time. The chart stops at the last delivered point and hatches the
-unknown period instead of drawing through it. Conclusions prefer a delivered terminal
+Report age is shown as of the engine result being displayed (the 5 s step at or before the
+position); a terminal report shows `Final report` at its time. At a position between two
+steps the page states the result time (`Engine result at t = … s`), and the age, rule row
+and caption all use that same result time. The chart stops at the last delivered point and
+hatches the unknown period instead of drawing through it. The replay sentence and the
+`Recorded replay` mark are in a sticky header and stay in view at every scroll position. Conclusions prefer a delivered terminal
 outcome; a recording that ends without one is `Unconfirmed`, neither success nor failure.
 
 The key-evidence cell is chosen by finding code in `diagnosis/`:
@@ -162,8 +166,8 @@ npm run playwright                   # built files under /ota-demo/, Chromium
 `scripts/demo.sh` uses `frontend/e2e/support/serve-built.mjs`, a static server with no SPA
 fallback and a `/ota-demo/` subpath; the Vite build uses `base: './'`, so the same `dist/`
 works from any subdirectory of a static host. `npm run screenshots` is a separate
-Playwright configuration and writes only `docs/images/compare-1440-{light,dark}.png` and
-`compare-390-{light,dark}.png`; the normal browser test run never writes them.
+Playwright configuration and writes only `docs/images/compare-{1440,390}-{light,dark}.png`
+(top), `…-bottom.png` and `…-pressed.png`; the normal browser test run never writes them.
 
 Current browser coverage: barrier conclusions and exact values, t = 400 s equality and no
 finding, no part-2 request before the barrier, end outcomes, back-to-barrier equality,
