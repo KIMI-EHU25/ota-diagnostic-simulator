@@ -1,0 +1,17 @@
+node_modules/
+dist/
+.vite/
+public/
+playwright-report/
+test-results/
+coverage/
+package-lock.json
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.gif
+*.ico
+*.woff
+*.woff2
+*.tsbuildinfo
