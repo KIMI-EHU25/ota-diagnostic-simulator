@@ -1,52 +1,92 @@
 # Toolchain record
 
-Recorded on 2026-12-22. These are local development observations, not claims about
-containers that were not built on this host.
+Recorded on 2026-12-23 from the version commands below on the authoring host (macOS,
+arm64). The system Node remains installed next to the pinned Node 22 runtime.
 
 | Component | Required | Observed on this host |
 |---|---|---|
-| Python | 3.12.x | 3.12.13 |
+| Python | 3.12.x | 3.12.13 (`uv run --frozen python --version`) |
 | uv | pinned dependency manager | 0.12.3 |
-| Node.js | 22.x | 24.13.0 (does not satisfy the required major) |
-| npm | 10.9.9, shipped with Node 22.24.0 | 11.6.2 on Node 24 |
-| PostgreSQL | 16.x | 16.14 (local Homebrew server) |
-| Docker Compose | v2 | not installed (`docker` command absent) |
+| Node.js | 22.x | 22.24.0 |
+| npm | 10.9.9 | 10.9.9 |
+| PostgreSQL | 16.x | 16.14 (local Homebrew server, port 5432) |
+| Docker client | — | 29.10.2 |
+| Docker server | — | 29.5.2 (Colima aarch64 VM) |
+| Docker Compose | v2 | v2.40.3 |
+| Colima | — | 0.10.3 |
 | Git | available | 2.54.0 |
 
 The repository deliberately pins:
 
 - Python 3.12.13 in `.python-version`.
-- Node.js 22.24.0 in `.node-version`, `frontend/.nvmrc`, and `frontend/package.json`.
-- npm 10.9.9 in `frontend/package.json` and `frontend/.npmrc` (`engine-strict=true`).
+- Node.js 22.24.0 in `.node-version` and `frontend/.nvmrc`, with the `node >=22 <23`
+  engine range in `frontend/package.json`.
+- npm 10.9.9 in `frontend/package.json` (`engines` and `packageManager`), enforced by
+  `frontend/.npmrc` (`engine-strict=true`).
 - Exact Python dependency and dev-tool versions in `pyproject.toml`; `uv.lock` pins the
   resolved graph.
 - TypeScript 5.9.2 and `@playwright/test` 1.66.1 in `frontend/package.json` and
-  `frontend/package-lock.json`. No browser tests or running UI exist yet.
+  `frontend/package-lock.json`.
 
-## Local limitations
-
-Node 22.24.0 and Docker Compose v2 are not installed on this host. No system software was
-installed for this work and Node 24 was not substituted for Node 22. The committed
-`engine-strict` setting makes `npm ci` fail visibly on the installed Node 24.13.0/npm 11.6.2;
-a successful `npm ci` under the pinned Node 22 runtime has therefore not been observed.
-
-`uv sync --frozen` succeeds. Node 22 and Docker Compose remain prerequisites for the host
-setup; no container or browser evidence is claimed.
-
-## Node setup for the browser milestone
-
-Install Node 22.24.0 (which includes npm 10.9.9), for example with a version manager, then
-verify:
+Version commands used for this record:
 
 ```bash
-node --version
-npm --version
-cd frontend
-npm ci
-npm run typecheck
-npx playwright install chromium
+uv run --frozen python --version   # Python 3.12.13
+uv --version                       # uv 0.12.3
+psql --version                     # psql (PostgreSQL) 16.14 (Homebrew)
+colima version                     # colima version 0.10.3
+docker version                     # client 29.10.2, server 29.5.2
+docker compose version             # Docker Compose version v2.40.3
+git --version                      # git version 2.54.0 (Apple Git-157)
 ```
 
-The last command installs the pinned browser for the later UI milestone. It has not been
-executed because Node 22 and `npm ci` are unavailable. PostgreSQL container verification
-also remains for a later container setup; the current tests need no database service.
+## Selecting Node 22
+
+Node 22.24.0 with npm 10.9.9 is installed under `$HOME/.local/opt/node-v22.24.0/bin`.
+The default system Node is 24.13.0 with npm 11.6.2 (`/usr/local/bin`) and is not used
+for this project. Prepend the Node 22 directory to `PATH` for every frontend command:
+
+```bash
+export PATH="$HOME/.local/opt/node-v22.24.0/bin:$PATH"
+node --version   # v22.24.0
+npm --version    # 10.9.9
+```
+
+`frontend/.npmrc` sets `engine-strict=true`, so npm enforces the `engines` range.
+Running `npm ci` with the system Node 24.13.0/npm 11.6.2 fails with `EBADENGINE`
+(required `node >=22 <23` and `npm 10.9.9`) before installing; select Node 22 first.
+
+## Docker and Docker Compose
+
+Docker Engine runs in a Colima virtual machine (runtime `docker`, architecture
+`aarch64`, macOS Virtualization.Framework) in the `colima` context. Start it before
+Docker commands and stop it afterwards:
+
+```bash
+colima start
+docker version
+docker compose version
+colima stop
+```
+
+Observed: Colima 0.10.3, Docker client 29.10.2, Docker server 29.5.2, Docker Compose
+v2.40.3. `docker version` reports the client negotiating Docker API 1.54 with the
+server. Compose is the `docker compose` plugin.
+
+## Reproduction checks
+
+Run on 2026-12-23 with the Node 22 directory first on `PATH`:
+
+| Command | Observed result |
+|---|---|
+| `uv sync --frozen` | exit 0; `uv lock --check` exit 0; lock files unchanged |
+| `cd frontend && npm ci` | exit 0; added 4 packages, audited 5 packages, 0 vulnerabilities; `package-lock.json` unchanged |
+| `cd frontend && npm run typecheck` | exit 0; `tsc --noEmit` reported no errors |
+| `cd frontend && npx playwright install chromium` | exit 0; Playwright 1.66.1, Chromium 161.0.8219.4 and its headless shell installed |
+
+`npx playwright install chromium` is the documented browser installation command. The
+browser is installed for the later UI milestone: a headless Chromium launch reports
+version 161.0.8219.4 (Playwright build 1260). No browser tests or running UI exist yet.
+
+PostgreSQL 16.14 is a local Homebrew service accepting connections on port 5432; the
+current test suite needs no database service.

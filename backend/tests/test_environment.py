@@ -31,21 +31,41 @@ def test_env_01_and_02_runtime_pins_and_locks_are_committed():
     assert npmrc == "engine-strict=true"
 
 
-def test_env_01_toolchain_record_names_exact_available_versions_and_missing_dependencies():
+def test_env_01_toolchain_record_names_exact_observed_versions_and_selection_commands():
     text = (ROOT / "docs" / "toolchain.md").read_text(encoding="utf-8")
     for required in (
-        "3.12.13",
-        "0.12.3",
-        "22.24.0",
-        "10.9.9",
-        "16.14",
+        "Python | 3.12.x | 3.12.13",
+        "uv | pinned dependency manager | 0.12.3",
+        "Node.js | 22.x | 22.24.0",
+        "npm | 10.9.9 | 10.9.9",
+        "PostgreSQL | 16.x | 16.14",
+        "Docker client | — | 29.10.2",
+        "Docker server | — | 29.5.2",
+        "Docker Compose | v2 | v2.40.3",
+        "Colima | — | 0.10.3",
+        "Git | available | 2.54.0",
+        "24.13.0",
+        "11.6.2",
         "1.66.1",
+        "161.0.8219.4",
         "npx playwright install chromium",
-        "Node.js | 22.x | 24.13.0",
-        "Docker Compose | v2 | not installed",
-        "not substituted",
+        'export PATH="$HOME/.local/opt/node-v22.24.0/bin:$PATH"',
+        "colima start",
+        "colima stop",
+        "docker version",
+        "docker compose version",
+        "npm ci",
+        "npm run typecheck",
     ):
         assert required in text
+    for stale in (
+        "Node.js | 22.x | 24.13.0",
+        "Docker Compose | v2 | not installed",
+        "not installed",
+        "not substituted",
+        "does not satisfy",
+    ):
+        assert stale not in text
 
 
 def test_frontend_scaffold_is_typescript_only_and_has_no_runtime_framework_yet():
