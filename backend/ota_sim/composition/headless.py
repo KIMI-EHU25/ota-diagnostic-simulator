@@ -90,13 +90,28 @@ class HeadlessRunner:
             raise ValueError("max_ticks must be positive when supplied")
         self.config = config
         self.policy = policy if policy is not None else load_policy_v1()
+        self._require_matching_heartbeat_profile()
         self.max_ticks = max_ticks
         self.audit_clock = audit_clock
         self.engine: SimulationEngine | None = None
         self.diagnostics: DiagnosticEngine | None = None
         self.observations: list[ObservedSnapshot] = []
 
+    def _require_matching_heartbeat_profile(self) -> None:
+        """Refuse a run whose simulated heartbeat differs from its diagnostic policy."""
+
+        if self.config.heartbeat_ms == self.policy.expected_heartbeat_ms:
+            return
+        raise ValueError(
+            "simulation config heartbeat_ms="
+            f"{self.config.heartbeat_ms} does not match diagnostic policy profile "
+            f"'{self.policy.profile}' expected_heartbeat_ms="
+            f"{self.policy.expected_heartbeat_ms}; supply a matching independent "
+            "policy profile before running"
+        )
+
     def run(self) -> HeadlessResult:
+        self._require_matching_heartbeat_profile()
         config = self.config
         policy = self.policy
         engine = SimulationEngine(config)
