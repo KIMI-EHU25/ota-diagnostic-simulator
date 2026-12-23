@@ -1,4 +1,4 @@
-"""K4 regressions: the headless runner requires a heartbeat matching its policy profile."""
+"""The headless runner requires a heartbeat matching its policy profile."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from ota_sim.simulation.scenarios import core_config
     [(6000, 5000), (10000, 5000)],
     ids=["6000-vs-default-5000", "10000-vs-default-5000"],
 )
-def test_k4_1_default_policy_refuses_mismatched_heartbeat_naming_both_values(
+def test_default_policy_refuses_mismatched_heartbeat_naming_both_values(
     heartbeat_ms: int, expected_heartbeat_ms: int
 ) -> None:
     config = core_config("actual_stall").model_copy(update={"heartbeat_ms": heartbeat_ms})
@@ -33,14 +33,14 @@ def test_k4_1_default_policy_refuses_mismatched_heartbeat_naming_both_values(
 
 
 @pytest.mark.parametrize("heartbeat_ms", [6000, 10000])
-def test_k4_1_mismatched_heartbeat_is_refused_at_construction(heartbeat_ms: int) -> None:
+def test_mismatched_heartbeat_is_refused_at_construction(heartbeat_ms: int) -> None:
     config = core_config("actual_stall").model_copy(update={"heartbeat_ms": heartbeat_ms})
     with pytest.raises(ValueError):
         HeadlessRunner(config)
 
 
 @pytest.mark.parametrize("heartbeat_ms", [5000, 6000])
-def test_k4_1_ten_second_policy_refuses_5000_and_6000_heartbeats(heartbeat_ms: int) -> None:
+def test_ten_second_policy_refuses_5000_and_6000_heartbeats(heartbeat_ms: int) -> None:
     policy = load_policy_v1().model_copy(
         update={"expected_heartbeat_ms": 10_000, "profile": "heartbeat-10000"}
     )
@@ -53,7 +53,7 @@ def test_k4_1_ten_second_policy_refuses_5000_and_6000_heartbeats(heartbeat_ms: i
     assert "expected_heartbeat_ms=10000" in message
 
 
-def test_k4_2_matching_ten_second_profile_opens_stall_at_520_ends_at_700() -> None:
+def test_matching_ten_second_profile_opens_stall_at_520_ends_at_700() -> None:
     default_policy = load_policy_v1()
     policy = default_policy.model_copy(
         update={"expected_heartbeat_ms": 10_000, "profile": "heartbeat-10000"}

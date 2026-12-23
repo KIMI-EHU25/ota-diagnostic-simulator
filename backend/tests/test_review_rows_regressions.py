@@ -1,9 +1,9 @@
-"""Pytest rows for the 33 R06 review histories (DIA-13, K7).
+"""Full-history expectations for 33 diagnostic scenarios under DIA-13.
 
-The rows are transcribed from ``.handoff/to_worker/R06_rows.py``: same builders, same end
-times and the same complete expected values.  Each parametrized id is the review row id,
-e.g. ``test_review_row_holds[C01]``.  Every row asserts its whole expected value, never a
-prefix or a single event.
+Each parametrized case id names one scenario, e.g. ``test_review_row_holds[C01]``.  Every
+case asserts its complete expected value: the full (time, lifecycle) event list for the
+finding under test, the opening evidence sample references, or the complete
+fresh-valid-sample count.  No case checks a prefix or a single event alone.
 """
 
 from __future__ import annotations

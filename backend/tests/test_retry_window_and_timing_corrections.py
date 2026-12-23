@@ -1,4 +1,4 @@
-"""Named R06 regressions for retry freshness, LOW recovery, terminal retries and timing."""
+"""Regressions for retry freshness, LOW recovery, terminal retries and timing."""
 
 from __future__ import annotations
 
@@ -57,7 +57,7 @@ def _events(result) -> list[tuple[int, str, str]]:
     ]
 
 
-# ---------------------------------------------------------------- K1, K2: retries
+# ---------------------------------------------------- retry freshness, windows and recovery anchors
 
 
 def test_retry_increment_after_second_silence_is_unknown_and_does_not_open():
@@ -210,7 +210,7 @@ def test_transition_retries_before_second_recovery_do_not_open_later():
     assert result.finding("EXCESSIVE_RETRIES") is None
 
 
-# ------------------------------------------------------- K3: suspended LOW timer
+# --------------------------------------------------------------------- suspended LOW recovery timer
 
 
 def test_suspended_low_recovery_timer_resets_on_slow_window_and_recovers_at_215():
@@ -247,7 +247,7 @@ def test_suspended_low_recovery_timer_resets_on_slow_window_and_recovers_at_215(
     assert finding.resolved_sim_ms == 215_000
 
 
-# ------------------------------------------------------- K5: retries in a terminal report
+# --------------------------------------------------------------------- retries in a terminal report
 
 
 def _terminal_retry_history(stage: OtaStage, failure_code=None) -> list:
@@ -301,7 +301,7 @@ def test_terminal_completed_report_opens_but_does_not_close_excessive_retries_at
     assert result.summary.value == "ABNORMAL_OBSERVATION"
 
 
-# ---------------------------------------------- K6: three small temporal corrections
+# ------------------------------------------------ stale recovery, query ticks and mismatch progress
 
 
 def test_early_heartbeat_becomes_new_first_recovery_and_stale_closes_at_38():
