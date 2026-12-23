@@ -445,6 +445,7 @@ def assert_error(
     assert body["code"] == code, f"expected error code {code}, got {body['code']!r}"
     assert isinstance(body["message"], str) and body["message"].strip()
     assert isinstance(body["request_id"], str) and body["request_id"].strip()
+    assert response.headers.get("X-Request-ID") == body["request_id"]
     assert "details" in body
     text = response.text + "\n" + header_text(response)
     hits = leak_hits(text, extra=forbidden)
