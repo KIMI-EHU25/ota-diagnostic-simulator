@@ -9,10 +9,18 @@ description = "Deterministic core for a synthetic OTA update diagnostic simulato
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 authors = [{ name = "Honghao (Kimi) Hu" }]
-dependencies = ["pydantic==2.14.4"]
+dependencies = [
+    "alembic==1.20.1",
+    "asyncpg==0.32.0",
+    "fastapi==0.168.4",
+    "pydantic==2.14.4",
+    "sqlalchemy[asyncio]==2.1.10",
+    "uvicorn==0.58.0",
+]
 
 [dependency-groups]
 dev = [
+  "httpx==0.29.0",
   "pytest==9.2.0",
   "pytest-cov==7.1.0",
   "ruff==0.17.8",
