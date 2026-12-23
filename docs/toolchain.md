@@ -24,7 +24,9 @@ The repository deliberately pins:
 - npm 10.9.9 in `frontend/package.json` (`engines` and `packageManager`), enforced by
   `frontend/.npmrc` (`engine-strict=true`).
 - Exact Python dependency and dev-tool versions in `pyproject.toml`; `uv.lock` pins the
-  resolved graph.
+  resolved graph. The M2 runtime pins are FastAPI 0.168.4, Uvicorn 0.58.0,
+  SQLAlchemy[asyncio] 2.1.10, asyncpg 0.32.0 and Alembic 1.20.1; HTTPX 0.29.0 is the test
+  client. There is one database driver (asyncpg).
 - TypeScript 5.9.2 and `@playwright/test` 1.66.1 in `frontend/package.json` and
   `frontend/package-lock.json`.
 
@@ -88,5 +90,35 @@ Run on 2026-12-23 with the Node 22 directory first on `PATH`:
 browser is installed for the later UI milestone: a headless Chromium launch reports
 version 161.0.8219.4 (Playwright build 1260). No browser tests or running UI exist yet.
 
-PostgreSQL 16.14 is a local Homebrew service accepting connections on port 5432; the
-current test suite needs no database service.
+## Database and API checks
+
+The local PostgreSQL 16.14 installation is used only through disposable clusters; nothing
+in this repository uses the owner's server on port 5432.
+
+```bash
+./scripts/check-m1.sh                 # 352 engine tests, no database service
+./scripts/test-db.sh uv run --frozen pytest backend/tests/integration
+./scripts/check.sh                    # all static checks and all tests with a temporary PostgreSQL
+```
+
+`scripts/test-db.sh <command...>` runs `initdb` in a fresh temporary directory, starts
+PostgreSQL on a free loopback port with trust authentication, exports the four `OTA_*`
+URLs for a database ending in `_test`, runs the command, and always stops and removes the
+cluster. Tests fail rather than skip if their database is unreachable and refuse a
+database name that does not end in `_test`.
+
+```bash
+export OTA_BOOTSTRAP_DATABASE_URL=postgresql+asyncpg://postgres:pw_postgres@127.0.0.1:PORT/postgres
+export OTA_MIGRATION_DATABASE_URL=postgresql+asyncpg://ota_owner:pw_ota_owner@127.0.0.1:PORT/ota_dev_test
+export OTA_DATABASE_URL=postgresql+asyncpg://ota_app:pw_ota_app@127.0.0.1:PORT/ota_dev_test
+export OTA_TECHNICIAN_DATABASE_URL=postgresql+asyncpg://ota_technician:pw_ota_technician@127.0.0.1:PORT/ota_dev_test
+uv run --frozen python -m ota_sim.manage bootstrap
+uv run --frozen python -m ota_sim.manage migrate
+uv run --frozen python -m ota_sim.manage seed
+uv run --frozen uvicorn ota_sim.api.app:app
+```
+
+`ota_app` owns writes and Lab reads; `ota_technician` can read only the six technician
+views. The application never uses `ota_owner`, and every URL password is supplied by the
+environment. The API is documented at `/docs` and served under `/api/v1`. See
+[docs/database.md](database.md) for the schema, rights and migration/seed behaviour.

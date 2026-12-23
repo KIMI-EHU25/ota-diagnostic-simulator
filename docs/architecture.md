@@ -1,7 +1,10 @@
 # Architecture and isolation boundaries
 
-Milestone M1 is a pure Python core. It deliberately stops before the database, API and
-browser layers so that timing, state and diagnostic semantics can be tested independently.
+Milestone M1 is a pure Python core whose timing, state and diagnostic semantics are tested
+independently of any service. M2 adds PostgreSQL storage, the role-separated technician
+boundary, migration/seed commands and the first read/create API. The browser UI and the
+runner, controls, SSE, limits, Docker image and diagnostics/telemetry read endpoints are
+still later work; they are not implemented here.
 
 ## Package direction
 
@@ -12,12 +15,22 @@ flowchart LR
     O[observation<br/>allowlist and delivery]
     D[diagnostics<br/>policy and rule engine]
     P[(policy_v1.json<br/>read-only)]
+    A[api<br/>FastAPI /api/v1]
+    R[persistence<br/>two pools + event writer]
+    DB[(PostgreSQL<br/>private · runner · observed)]
+    V[(technician views<br/>security barrier)]
     C --> S
     C --> O
     C --> D
     S -->|ObservationPayload at report boundaries| O
     O -->|ObservedSnapshot only| D
     P --> D
+    A --> R
+    A -->|schemas, config validation| D
+    R --> DB
+    R --> V
+    A -->|reads via TechnicianPool only| V
+    A -->|writes and Lab reads via ApplicationPool| DB
 ```
 
 | Package | Owns | May import | Must not import |
@@ -25,7 +38,10 @@ flowchart LR
 | `ota_sim.simulation` | Private vehicle state, fault schedule, seed usage, state machine, work/counters | Own package, `observation.contracts` value types | `diagnostics`, database or web packages |
 | `ota_sim.observation` | Strict payload schema, sequencing, heartbeat delivery, suppression | Own package | `simulation`, `diagnostics`, persistence or web packages |
 | `ota_sim.diagnostics` | Versioned thresholds, evidence/finding lifecycle, summary values | Own package, `observation.contracts` | `simulation`, `composition`, database or web packages |
-| `ota_sim.composition` | Joining the three sides, headless tick runner, separate audit journal | All three domain packages | Nothing in this milestone |
+| `ota_sim.composition` | Joining the three sides, headless tick runner, separate audit journal | All three domain packages | Database or web packages |
+| `ota_sim.persistence` | Database settings, two distinct async pools, typed event payloads and the single append-only event writer | SQLAlchemy, asyncpg, domain contracts/config value types | API route modules or simulator engines |
+| `ota_sim.api` | Typed FastAPI read/create routes, validation, pagination, error envelope, readiness | persistence, domain contracts/config, FastAPI | running the simulator or diagnostics engine; technician read code imports only `TechnicianPool` |
+| `ota_sim.manage` | `bootstrap`, `migrate`, `seed` commands only | Alembic, SQLAlchemy, seed sources | API route code |
 
 `backend/tests/test_boundaries.py` scans every diagnostics module with an AST import test
 for forbidden simulator, composition, database and web imports, and calls the diagnostics
@@ -45,8 +61,12 @@ claim to enforce import direction for the other packages.
    M1. `AuditJournal` gives them their own per-session sequence and timezone-aware UTC time;
    neither is read by the simulation or diagnostic calculations.
 
-The database/API runner layer will make the third category concrete in a later milestone.
-No such table or endpoint exists yet.
+The M2 storage layer makes the third category concrete: `runner` holds update sessions,
+runner states and the typed append-only event log; `observed` holds delivered telemetry,
+findings and session summaries; `private` holds scenario presets, simulation configuration,
+checkpoints, private transitions and truth; `technician` is a six-view, explicit-column,
+security-barrier projection. The role split is enforced by PostgreSQL, not a Python filter.
+`docs/database.md` has the schema map, exact rights and commands.
 
 ## Diagnostic input contract
 
@@ -102,3 +122,28 @@ time enters only through the optional `AuditJournal` clock and never flows back 
 The headless runner's `max_ticks` is a composition limit independent of the vehicle
 watchdog. Reaching it stops the batch loop without fabricating a vehicle failure; the
 private state remains non-terminal and the observed outcome remains `PENDING`.
+
+## M2 application boundary
+
+`ota_sim.persistence` builds two unrelated pool types from two environment URLs:
+`ApplicationPool` (role `ota_app`) for every write and the Lab `/scenarios` reads, and
+`TechnicianPool` (role `ota_technician`) for responses containing only technician-visible
+fields. `ota_sim.api.technician_reads` imports and accepts only `TechnicianPool`; an import
+and type test proves it cannot reach the application pool. `ota_app` has no DELETE or
+TRUNCATE and UPDATE on only the six mutable tables; `ota_technician` has SELECT on the six
+views and nothing else. A table created later is closed to the technician role without a
+further grant.
+
+A POST is a technician response after a write: the write commits through the application
+pool, then the same technician read function used by GET reads the row through the
+technician view. A POST therefore cannot return a property a GET does not. Creating a
+session is one transaction across `runner.update_sessions`, `runner.runner_states`,
+`observed.session_summaries`, `private.simulation_configs`, `private.session_truth` and
+event 1 (`SESSION_CREATED`, ADMIN, via the typed event writer); any failure rolls all of it
+back. Nothing starts a runner in this milestone.
+
+All routes are under `/api/v1`, with `/docs` and `/openapi.json` served by FastAPI. Errors
+use exactly `{code, message, request_id, details}` and never echo submitted values, SQL,
+driver messages, a URL or a stack trace. `/health/live` does not touch the database;
+`/health/ready` checks both pools and the Alembic head and recovers without a restart.
+See [docs/database.md](database.md) for the schema, rights matrix and commands.
