@@ -166,8 +166,9 @@ npm run playwright                   # built files under /ota-demo/, Chromium
 `scripts/demo.sh` uses `frontend/e2e/support/serve-built.mjs`, a static server with no SPA
 fallback and a `/ota-demo/` subpath; the Vite build uses `base: './'`, so the same `dist/`
 works from any subdirectory of a static host. `npm run screenshots` is a separate
-Playwright configuration and writes only `docs/images/compare-{1440,390}-{light,dark}.png`
-(top), `…-bottom.png` and `…-pressed.png`; the normal browser test run never writes them.
+Playwright configuration and writes only the four `docs/images/compare-{1440,390}-{light,dark}.png`
+files. Scrolled and pressed views are written to the ignored `test-results/screenshots-extra/`
+folder for manual inspection; the normal browser test run never writes them.
 
 Current browser coverage: barrier conclusions and exact values, t = 400 s equality and no
 finding, no part-2 request before the barrier, end outcomes, back-to-barrier equality,

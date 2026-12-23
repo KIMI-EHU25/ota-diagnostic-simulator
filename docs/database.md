@@ -16,6 +16,7 @@ erDiagram
     runner_update_sessions ||--o{ observed_telemetry_samples : "session_id"
     runner_update_sessions ||--o{ observed_findings : "session_id"
     runner_update_sessions ||--|| private_session_checkpoints : "session_id"
+    runner_runner_ownership ||--o{ runner_runner_states : "fenced by epoch"
     runner_update_sessions ||--o{ private_state_transitions : "session_id"
     runner_update_sessions ||--|| private_session_truth : "session_id"
     private_scenario_presets ||--o{ private_simulation_configs : "scenario_preset_id"
@@ -42,6 +43,7 @@ erDiagram
   `speed` text (`1`,`5`,`10`,`30`,`60`,`120`,`instant`), `sim_ms bigint`, `last_event_id`,
   `owner_epoch`, `started_at`, `finished_at`. A check requires `finished_at` exactly for
   FINISHED/CANCELLED. These administrative fields are private to runner code.
+- `runner.runner_ownership`: one row (`singleton boolean PK DEFAULT true CHECK (singleton)`, `epoch bigint CHECK (epoch >= 0)`), seeded at epoch 0 by migration `0003_runner_recovery`. The runner raises `epoch` when it takes ownership; start/resume read it `FOR SHARE` and write their own epoch into the session. Only `ota_app` SELECT/UPDATE is granted; no INSERT or DELETE.
 - `runner.session_events`: PK `(session_id, event_id)`, `event_id > 0`, `sim_ms bigint`,
   `recorded_at timestamptz`, `event_type`, `visibility` (OBSERVED, ADMIN, PRIVATE),
   `schema_version`, `payload jsonb` (must be a JSON object and at most 16,384 bytes as
@@ -85,15 +87,15 @@ TRUNCATE anything.
 | Relation group | `ota_app` | `ota_technician` |
 |---|---|---|
 | `observed` tables | SELECT; INSERT on all except `diagnostic_policies`; UPDATE `vehicles`, `findings`, `session_summaries` | none |
-| `runner` tables | SELECT; INSERT on `update_sessions`, `runner_states`, `session_events`; UPDATE `runner_states`; SELECT `alembic_version` only | none |
+| `runner` tables | SELECT; INSERT on `update_sessions`, `runner_states`, `session_events`; UPDATE `runner_states`, `runner_ownership`; SELECT `alembic_version` only | none |
 | `private` tables | SELECT; INSERT all except `scenario_presets`; UPDATE `session_checkpoints`, `session_truth` | none |
 | `technician` views | SELECT all six | SELECT all six |
 | Schemas | USAGE on observed/runner/private/technician | USAGE on technician only |
 
-`ota_app` has INSERT on exactly 11 non-seed tables and SELECT on all 13 tables, the six
+`ota_app` has INSERT on exactly 11 non-seed tables and SELECT on all 14 tables, the six
 views and `runner.alembic_version`. It has UPDATE only on `observed.vehicles`,
 `observed.findings`, `observed.session_summaries`, `runner.runner_states`,
-`private.session_checkpoints` and `private.session_truth`. Neither application role has
+`runner.runner_ownership`, `private.session_checkpoints` and `private.session_truth`. Neither application role has
 DELETE, TRUNCATE, REFERENCES, TRIGGER, schema CREATE or database CREATE/TEMP. PUBLIC has no
 right in any of these schemas or the public schema; database CONNECT is granted only to the
 three `ota_*` roles. No role is a member of another, so `SET ROLE` is refused. Roles are
@@ -140,7 +142,7 @@ export OTA_DATABASE_URL=postgresql+asyncpg://ota_app:APP_PW@127.0.0.1:PORT/ota_d
 export OTA_TECHNICIAN_DATABASE_URL=postgresql+asyncpg://ota_technician:TECH_PW@127.0.0.1:PORT/ota_dev_test
 
 python -m ota_sim.manage bootstrap   # create the three roles and database if missing
-python -m ota_sim.manage migrate     # Alembic head, revision 0002_function_defaults
+python -m ota_sim.manage migrate     # Alembic head, revision 0003_runner_recovery
 python -m ota_sim.manage seed        # default policy, five presets, SYN-VEH-001 (idempotent)
 uvicorn ota_sim.api.app:app          # docs at /docs, routes under /api/v1
 ```
@@ -152,9 +154,9 @@ dollar-quoted string literal outside SQLAlchemy's `:parameter` parsing, so every
 PostgreSQL accepts works: quotes, spaces, colons, percent signs, backslashes, dollar
 signs, double quotes and non-ASCII letters. `migrate` uses the asynchronous Alembic
 environment; the version table is `runner.alembic_version`; `alembic_version` is
-readable by `ota_app` but not writable. It applies `0001_initial` and then
-`0002_function_defaults`, the database-wide default-function revoke described above;
-`0001_initial` is never edited. `seed` inserts the default policy
+readable by `ota_app` but not writable. It applies `0001_initial`, then `0002_function_defaults` (the database-wide default-function revoke
+described above) and `0003_runner_recovery` (the ownership row and checkpoint/finding
+storage); `0001_initial` is never edited. `seed` inserts the default policy
 hash/version/canonical JSON, the five version-1 presets (`healthy`, `actual_stall`,
 `stale_display`, `missing_telemetry`, `missing_telemetry_recovery`) with the engine's own
 `core_config` JSON, and `SYN-VEH-001`. It uses `ON CONFLICT DO NOTHING` and never updates
@@ -169,16 +171,23 @@ application never migrates at startup.
 free loopback port (never 5432), exports the four OTA URLs for `ota_integration_test`,
 runs the command from the repository root, and always stops and removes the cluster. Tests
 refuse a database whose name does not end in `_test` and fail (not skip) when unreachable.
-`./scripts/check-m1.sh` runs the 378-test no-database suite;
-`./scripts/check.sh` runs the static checks and all tests with the disposable database.
-The GitHub Actions workflow runs backend tests against a PostgreSQL 16.14 service, the
-migration/seed sequence twice, and the frontend typecheck; the hosted result is not visible
-from this environment.
+`./scripts/check-m1.sh` runs the no-database suite; `./scripts/check.sh` runs the static
+checks and all tests with the disposable database. The long real-process kill/restart and
+database-crash tests are marked `runner_process`; `./scripts/check.sh` includes them, while
+the normal CI backend job excludes them with `-m "not runner_process"` and a dedicated
+`runner-process` job runs them against PostgreSQL 16.14. The GitHub Actions workflow also
+runs the migration/seed sequence twice and all frontend checks; the hosted result is not
+visible from this environment.
 
 ## API boundary
 
-Two SQLAlchemy async pools live in one process: `ApplicationPool` for writes and the Lab
-`/scenarios` reads, and `TechnicianPool` for technician reads. The technician read module
+Two SQLAlchemy async pools live in one process: `ApplicationPool` (10 connections, no
+overflow) for writes, runner ticks and the Lab `/scenarios` reads, and `TechnicianPool`
+(3 connections, no overflow) for technician reads. A separate one-connection autocommit
+engine holds the ownership advisory lock. Pool connections set
+`client_connection_check_interval`; the lock connection also uses short TCP keepalives.
+`bootstrap` sets `idle_in_transaction_session_timeout` to 10 s for `ota_app` and 30 s for
+`ota_technician`. The technician read module
 imports only `TechnicianPool`; a test proves by import and type that it cannot reach the
 application pool. POST responses are re-read through the technician views after commit, so a
 POST can never return more than a GET. Every error has exactly `{code, message, request_id,
@@ -205,3 +214,23 @@ request (or a transport error after sending it) should therefore look at the lis
 `GET /api/v1/sessions`, newest first (`created_at DESC, id DESC`) — and only try again
 when its session is not in the list. `GET /api/v1/vehicles` serves the same purpose
 after a vehicle create.
+
+
+### Runner start, resume and recovery
+
+`POST /api/v1/sessions/{id}/start` starts a `CREATED` session exactly once and returns 200;
+a `RUNNING` session is returned unchanged, while paused and terminal sessions are 409.
+`POST /api/v1/sessions/{id}/resume` accepts either paused state and returns 200, returns a
+`RUNNING` session unchanged, and is 409 for `CREATED` or terminal sessions. Both read the
+ownership row `FOR SHARE` and refuse an epoch that is not the current owner's. A lost
+start/resume answer is safe to retry: a RUNNING session with this owner's epoch and no
+task gets one; retries do not add a second event or task. Start/resume end the
+transaction before their response is read through the technician view, and the response
+never contains owner epoch, stop reason, checkpoint or truth.
+
+There is no pause, cancel, speed-change or SSE endpoint yet. The speed chosen at creation
+is the only speed used. A session whose checkpoint has an unknown schema version, another
+policy hash or a failed consistency read is put back into `RESTART_PAUSED` with reason
+`STATE_UNREADABLE`; a repeated non-connection failure at one virtual second becomes
+`RESTART_PAUSED` with reason `SESSION_ERROR`. See [runner-recovery.md](runner-recovery.md)
+before operating a restart or a database outage.

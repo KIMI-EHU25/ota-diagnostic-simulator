@@ -35,14 +35,15 @@ Read [docs/frontend.md](docs/frontend.md) for the folder boundaries, data flow, 
 ## What exists
 
 - The deterministic Python engine: state machine, virtual clock, measurement model, observation allowlist, diagnostic policy 1.0.0 and explainable findings. See [docs/architecture.md](docs/architecture.md), [docs/state-machine.md](docs/state-machine.md), [docs/clock-and-tick.md](docs/clock-and-tick.md) and [docs/diagnostic-policy.md](docs/diagnostic-policy.md).
-- PostgreSQL storage, owner/app/technician roles, six security-barrier technician views, migrations `0001_initial` and `0002_function_defaults`, seed and read/create HTTP API. See [docs/database.md](docs/database.md).
+- PostgreSQL storage, owner/app/technician roles, six security-barrier technician views, migrations `0001_initial`, `0002_function_defaults` and `0003_runner_recovery`, seed and read/create HTTP API. See [docs/database.md](docs/database.md).
+- A durable runner: one database owner epoch, one atomic transaction per simulated second, checkpoint and rule memory at every tick, `POST /sessions/{id}/start` and `/resume`, and restart/database-loss recovery with explicit `RESTART_PAUSED` reasons. A second server fails safely on the ownership lock. It runs one Uvicorn worker and restores accepted reports, findings and events from their rows rather than from the checkpoint. See [docs/runner-recovery.md](docs/runner-recovery.md).
 - The recorded comparison page described above, built with React 19, TypeScript, Vite and small SVG charts.
 
 The engine regression suite is separate from the recorded page. Executed 200 deterministic regression sessions across four predefined OTA scenarios, validating 2,400 expected conditions. Each scenario runs 50 times with identical results; this is a regression test, not 200 operating conditions and not a concurrency test. See [docs/batch-run.md](docs/batch-run.md).
 
 ## What does not exist yet
 
-There is no live runner, no control endpoint, no Server-Sent Events stream, no session history/live/overview/report pages, no fleet analytics, no Lab UI and no browser workflow beyond the recorded comparison. The recorded page does not connect to the API, a vehicle, hardware or the network. The database and first API exist but this page reads committed files only. See [docs/frontend.md](docs/frontend.md) for the live-adapter seam a future live source would use.
+There is no pause, cancel or speed-change control, no resource-limit handling, no Server-Sent Events stream, no history/live/overview/report pages, no fleet analytics, no Lab UI and no browser workflow beyond the recorded comparison. The runner has start and resume only; controls and limits are later work. The recorded page does not connect to the API, a vehicle, hardware or the network; it reads committed files only. See [docs/frontend.md](docs/frontend.md) for the live-adapter seam a future live source would use.
 
 ## Run the checks
 
@@ -59,9 +60,9 @@ npx playwright install chromium         # once per machine
 npm run playwright                      # browser tests against built files
 ```
 
-`./scripts/check.sh` runs Ruff, the lock check and the complete backend suite against a temporary PostgreSQL. It does not measure coverage, and CI does not call it; CI runs its own coverage command. The suite includes the recorded-export byte comparison. Frontend lint, formatting, typecheck, unit tests, build and Chromium browser tests run in the frontend CI job.
+`./scripts/check.sh` runs Ruff, the lock check and the complete backend suite against a temporary PostgreSQL, including the long real-process `kill -9` and database-crash tests. It does not measure coverage, and CI does not call it; CI runs its own coverage command and puts those long process tests in a dedicated `runner-process` job (the normal backend job selects `-m "not runner_process"`). The suite includes the recorded-export byte comparison. Frontend lint, formatting, typecheck, unit tests, build and Chromium browser tests run in the frontend CI job.
 
-The local API is documented at `/docs` and served under `/api/v1` once the database commands in [docs/database.md](docs/database.md) are run. The deterministic engine fixtures and the recorded page need no database, server, browser or network service. Timing examples are in [docs/clock-and-tick.md](docs/clock-and-tick.md); the requirement-to-test map is [docs/test-matrix.md](docs/test-matrix.md).
+The local API is documented at `/docs` and served under `/api/v1` once the database commands in [docs/database.md](docs/database.md) are run. Start one Uvicorn worker only: the ownership advisory lock and epoch refuse a second owner against the same database. The runner's single-process limit, restart and database-outage procedure are documented in [docs/runner-recovery.md](docs/runner-recovery.md). The deterministic engine fixtures and the recorded page need no database, server, browser or network service. Timing examples are in [docs/clock-and-tick.md](docs/clock-and-tick.md); the requirement-to-test map is [docs/test-matrix.md](docs/test-matrix.md).
 
 ## Synthetic data and scope
 

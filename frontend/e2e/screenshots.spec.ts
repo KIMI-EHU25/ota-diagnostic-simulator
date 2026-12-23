@@ -5,13 +5,19 @@ import { expect, test, type Page } from '@playwright/test';
 
 // `npm run screenshots` writes unedited screenshots of the built page to
 // docs/images/: desktop and phone, light and dark. The page opens at the
-// t = 600 s checkpoint, paused, so both themes show the same evidence.
+// t = 600 s checkpoint, paused, so both themes show the same evidence. Scrolled
+// and pressed views go to an ignored folder for manual inspection.
 //
 // Theme: the page is expected to follow the system colour scheme on first load
 // (the accepted prototype does). If the real page only switches by its theme
 // button, use that button here instead of emulateMedia.
 const outDir =
   process.env.SCREENSHOT_DIR ?? fileURLToPath(new URL('../../docs/images/', import.meta.url));
+// The scrolled and pressed views are useful for manual inspection but no document
+// embeds them, so they go to the ignored test-results folder instead of docs/images/.
+const extraDir =
+  process.env.SCREENSHOT_EXTRA_DIR ??
+  fileURLToPath(new URL('../test-results/screenshots-extra/', import.meta.url));
 
 async function openAtBarrier(page: Page, colorScheme: 'light' | 'dark') {
   await page.emulateMedia({ colorScheme });
@@ -22,6 +28,7 @@ async function openAtBarrier(page: Page, colorScheme: 'light' | 'dark') {
 
 test.beforeAll(async () => {
   await mkdir(outDir, { recursive: true });
+  await mkdir(extraDir, { recursive: true });
 });
 
 test.describe('desktop', () => {
@@ -36,7 +43,7 @@ test.describe('desktop', () => {
       });
       await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
       await page.screenshot({
-        path: path.join(outDir, `compare-1440-${scheme}-bottom.png`),
+        path: path.join(extraDir, `compare-1440-${scheme}-bottom.png`),
         animations: 'disabled',
       });
       await page.evaluate(() => window.scrollTo(0, 0));
@@ -44,7 +51,7 @@ test.describe('desktop', () => {
       await page.getByRole('button', { name: '10x', exact: true }).click();
       await page.getByRole('button', { name: '400 s', exact: true }).hover();
       await page.screenshot({
-        path: path.join(outDir, `compare-1440-${scheme}-pressed.png`),
+        path: path.join(extraDir, `compare-1440-${scheme}-pressed.png`),
         animations: 'disabled',
       });
     });
@@ -68,7 +75,7 @@ test.describe('phone', () => {
       });
       await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
       await page.screenshot({
-        path: path.join(outDir, `compare-390-${scheme}-bottom.png`),
+        path: path.join(extraDir, `compare-390-${scheme}-bottom.png`),
         animations: 'disabled',
       });
       await page.evaluate(() => window.scrollTo(0, 0));
@@ -76,7 +83,7 @@ test.describe('phone', () => {
       await page.getByRole('button', { name: '10x', exact: true }).click();
       await page.getByRole('button', { name: '400 s', exact: true }).hover();
       await page.screenshot({
-        path: path.join(outDir, `compare-390-${scheme}-pressed.png`),
+        path: path.join(extraDir, `compare-390-${scheme}-pressed.png`),
         animations: 'disabled',
       });
     });

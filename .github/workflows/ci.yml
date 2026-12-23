@@ -46,7 +46,38 @@ jobs:
       - name: Ruff format check
         run: uv run --frozen ruff format --check backend scripts
       - name: Full test suite with PostgreSQL 16.14 and coverage
-        run: uv run --frozen pytest --cov=ota_sim --cov-report=term-missing
+        run: uv run --frozen pytest -m "not runner_process" --cov=ota_sim --cov-report=term-missing
+
+  runner-process:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16.14@sha256:95206741a5b214807675e14165369d05b93a9cf692223b616d07cca227e74b0b
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      OTA_BOOTSTRAP_DATABASE_URL: postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/postgres
+      OTA_MIGRATION_DATABASE_URL: postgresql+asyncpg://ota_owner:pw_ota_owner@127.0.0.1:5432/ota_runner_ci_test
+      OTA_DATABASE_URL: postgresql+asyncpg://ota_app:pw_ota_app@127.0.0.1:5432/ota_runner_ci_test
+      OTA_TECHNICIAN_DATABASE_URL: postgresql+asyncpg://ota_technician:pw_ota_technician@127.0.0.1:5432/ota_runner_ci_test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install uv
+        run: pip install uv==0.12.3
+      - name: Sync frozen dependencies
+        run: uv sync --frozen
+      - name: Real-process kill, restart and database-crash recovery tests
+        run: uv run --frozen pytest -m runner_process -o addopts=""
 
   migration:
     runs-on: ubuntu-latest
@@ -117,7 +148,7 @@ jobs:
                   kept = await connection.fetchval(
                       "select count(*) from observed.vehicles where synthetic_code = 'SYN-MIGRATE-KEEP'"
                   )
-                  assert revision == "0002_function_defaults", revision
+                  assert revision == "0003_runner_recovery", revision
                   assert presets == 5, presets
                   assert vehicles == 2, vehicles
                   assert kept == 1, kept

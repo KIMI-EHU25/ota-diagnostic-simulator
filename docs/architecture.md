@@ -2,11 +2,13 @@
 
 Milestone M1 is a pure Python core whose timing, state and diagnostic semantics are tested
 independently of any service. M2 adds PostgreSQL storage, the role-separated technician
-boundary, migration/seed commands and the first read/create API. A recorded comparison page is also
-included: it replays committed engine output and does not call the API. The live
-runner, controls, SSE, limits, Docker image, other pages and diagnostics/telemetry read
-endpoints are still later work; they are not implemented here. The page's folders,
-data flow and live-adapter seam are documented in [docs/frontend.md](frontend.md).
+boundary, migration/seed commands and the first read/create API. It also includes a
+durable runner: one owner, atomic checkpoints at every virtual second, start/resume and
+crash recovery. A recorded comparison page replays committed engine output and does not
+call the API. Pause, cancel, speed changes, limits, SSE, the Docker image, other pages and
+diagnostics/telemetry read endpoints are still later work. The page's folders, data
+flow and live-adapter seam are documented in [docs/frontend.md](frontend.md); the runner
+recovery procedure is in [docs/runner-recovery.md](runner-recovery.md).
 
 ## Package direction
 
@@ -132,7 +134,8 @@ private state remains non-terminal and the observed outcome remains `PENDING`.
 `TechnicianPool` (role `ota_technician`) for responses containing only technician-visible
 fields. `ota_sim.api.technician_reads` imports and accepts only `TechnicianPool`; an import
 and type test proves it cannot reach the application pool. `ota_app` has no DELETE or
-TRUNCATE and UPDATE on only the six mutable tables; `ota_technician` has SELECT on the six
+TRUNCATE and UPDATE on only the mutable tables listed in [docs/database.md](database.md);
+`ota_technician` has SELECT on the six
 views and nothing else. A table created later is closed to the technician role without a
 further grant.
 
@@ -158,3 +161,41 @@ use exactly `{code, message, request_id, details}` and never echo submitted valu
 driver messages, a URL or a stack trace. `/health/live` does not touch the database;
 `/health/ready` checks both pools and the Alembic head and recovers without a restart.
 See [docs/database.md](database.md) for the schema, rights matrix and commands.
+
+
+## Durable runner, ownership and recovery
+
+`ota_sim.runner` owns the administrative lifecycle, virtual clock, playback speed and owner
+epoch as a typed `RunnerState`, separate from `SimulationState` (private) and
+`ObservedSnapshot` (delivered). It starts no work at session creation. `POST
+/sessions/{id}/start` moves `CREATED` to `RUNNING` and stores the t = 0 report, events and
+checkpoint in the same transaction; `POST /sessions/{id}/resume` moves either paused state
+back to `RUNNING` without advancing virtual time.
+
+A dedicated autocommit connection holds one PostgreSQL advisory lock and a one-row
+`runner.runner_ownership.epoch` fences every start, resume and tick. A second process
+retries for 20 s and exits before takeover; it never changes a session. On acquiring
+ownership the runner raises the epoch and turns every `RUNNING` session into
+`RESTART_PAUSED`, with one event and a reason (`BACKEND_RESTART` after a process restart,
+`DATABASE_LOST` after losing the lock, `SESSION_ERROR`, or `STATE_UNREADABLE`). Other
+sessions are untouched. There is no automatic resume.
+
+Each tick computes its next state in memory, counts its events, then starts its transaction
+with a conditional update of the runner row (`session_id`, `owner_epoch`, previous
+`sim_ms`, `RUNNING`) that adds that count to `last_event_id`. The returned high-water mark
+is the only source of event ids. Telemetry, events, transitions, changed findings,
+checkpoint, summary and truth commit atomically. The checkpoint's simulator memory includes
+every `SimulationState` field, fractional carry, deterministic RNG record (no random draw,
+the seed), delivery state and diagnostic rule memory. Accepted reports, findings and
+diagnostic events are restored from their rows; no report payload is copied into the
+checkpoint. `DiagnosticEngine.restore` replays the engine's own late/repeated-report
+acceptance rule. The engine attribute guard tests name every attribute and its source.
+
+After any error, including cancellation or a lost COMMIT answer, the task discards its
+memory copy and reads the runner row with `FOR UPDATE` before the other reads. If the tick
+committed, the next step starts from the new checkpoint; if not, the same second is retried
+once and then paused with `SESSION_ERROR`. A broken connection is different: it is followed
+by a read-back and a short pause while the lock watcher decides whether ownership is lost.
+The database and runner-state pools and the lock connection are described in
+[docs/database.md](database.md); the operator procedure is in
+[docs/runner-recovery.md](runner-recovery.md).

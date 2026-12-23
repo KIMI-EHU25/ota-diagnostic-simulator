@@ -1,4 +1,4 @@
-"""Generate real-engine fixtures for the R10A corrections (page outcome cases).
+"""Generate real-engine fixtures for the page outcome cases.
 
 Run from the repository root:
 
