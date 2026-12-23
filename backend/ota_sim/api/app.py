@@ -1,0 +1,291 @@
+"""FastAPI application: health, Lab scenarios, vehicles and session creation.
+
+Run with ``uvicorn ota_sim.api.app:app``. Every route lives under ``/api/v1`` and
+documentation is at ``/docs``. Technician responses (vehicles, sessions) are read
+with the technician pool; Lab scenarios and every write use the application pool.
+A POST response is read back through the technician view.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from typing import Annotated, Any
+from uuid import UUID
+
+from fastapi import FastAPI, Query, Request
+
+from ota_sim import ENGINE_VERSION
+from ota_sim.api import lab_reads, pagination, readiness, schemas, technician_reads, writes
+from ota_sim.api.errors import (
+    ApiError,
+    SafeApiMiddleware,
+    install_exception_handlers,
+)
+from ota_sim.api.pagination import InvalidCursor, ScenarioCursor, SessionCursor, VehicleCursor
+from ota_sim.persistence.pools import ApplicationPool, TechnicianPool, create_pools
+from ota_sim.persistence.settings import load_settings
+
+_ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
+    422: {
+        "model": schemas.ErrorEnvelope,
+        "description": "Malformed input, bad cursor or a reference that does not exist.",
+    },
+    500: {"model": schemas.ErrorEnvelope, "description": "Unexpected server error."},
+    503: {
+        "model": schemas.ErrorEnvelope,
+        "description": "Database unavailable or the schema is not at the expected revision.",
+    },
+}
+
+
+def _responses(
+    *, not_found: bool = False, conflict: bool = False
+) -> dict[int | str, dict[str, Any]]:
+    responses = dict(_ERROR_RESPONSES)
+    if not_found:
+        responses[404] = {"model": schemas.ErrorEnvelope, "description": "Resource not found."}
+    if conflict:
+        responses[409] = {"model": schemas.ErrorEnvelope, "description": "Resource already exists."}
+    return responses
+
+
+def _check_query(request: Request, allowed: frozenset[str]) -> None:
+    """Refuse unknown or repeated query parameters without echoing their names."""
+
+    seen: set[str] = set()
+    for key, _value in request.query_params.multi_items():
+        if key not in allowed:
+            raise ApiError.validation("query", "unknown_parameter")
+        if key in seen:
+            raise ApiError.validation("query", "duplicate_parameter")
+        seen.add(key)
+
+
+def _decode_cursor[CursorT: (SessionCursor, VehicleCursor, ScenarioCursor)](
+    decoder: Callable[[str], CursorT], raw: str | None
+) -> CursorT | None:
+    if raw is None:
+        return None
+    try:
+        return decoder(raw)
+    except InvalidCursor:
+        raise ApiError.validation("query.cursor", "invalid_cursor") from None
+
+
+class _DropAccessLog(logging.Filter):
+    """Drop Uvicorn's access line, which would include a raw query string."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return False
+
+
+def _configure_logging() -> None:
+    """Keep submitted values out of the server log.
+
+    Errors are logged by the API boundary with only the exception type, request ID
+    and path. Uvicorn's access line prints the full request target including the
+    query string, so it is dropped rather than risk echoing a cursor or other value.
+    """
+
+    access = logging.getLogger("uvicorn.access")
+    access.disabled = True
+    if not any(isinstance(item, _DropAccessLog) for item in access.filters):
+        access.addFilter(_DropAccessLog())
+
+
+def create_app(app_pool: ApplicationPool, technician_pool: TechnicianPool) -> FastAPI:
+    """Build the app around exactly one application pool and one technician pool."""
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            await app_pool.dispose()
+            await technician_pool.dispose()
+
+    app = FastAPI(
+        title="OTA Diagnostic Simulator API",
+        version=ENGINE_VERSION,
+        docs_url="/docs",
+        redoc_url=None,
+        openapi_url="/openapi.json",
+        lifespan=lifespan,
+    )
+    app.state.app_pool = app_pool
+    app.state.technician_pool = technician_pool
+    install_exception_handlers(app)
+    app.add_middleware(SafeApiMiddleware)
+
+    @app.get("/api/v1/health/live", response_model=schemas.LiveOut, tags=["health"])
+    async def health_live() -> schemas.LiveOut:
+        """200 while the process runs, with or without a database."""
+
+        return schemas.LiveOut(status="alive")
+
+    @app.get(
+        "/api/v1/health/ready",
+        response_model=schemas.ReadyOut,
+        responses={503: _ERROR_RESPONSES[503]},
+        tags=["health"],
+    )
+    async def health_ready() -> schemas.ReadyOut:
+        """Both pools reachable and Alembic at the head revision; recovers on its own."""
+
+        await readiness.check_ready(app_pool, technician_pool)
+        return schemas.ReadyOut(status="ready")
+
+    @app.get(
+        "/api/v1/vehicles",
+        response_model=schemas.VehicleList,
+        responses=_responses(),
+        tags=["vehicles"],
+    )
+    async def list_vehicles(
+        request: Request,
+        limit: Annotated[int, Query(ge=1, le=200)] = 50,
+        cursor: str | None = None,
+    ) -> schemas.VehicleList:
+        _check_query(request, frozenset({"limit", "cursor"}))
+        after = _decode_cursor(pagination.decode_vehicle_cursor, cursor)
+        rows, more = await technician_reads.list_vehicles(technician_pool, limit=limit, after=after)
+        items = [schemas.VehicleOut.model_validate(row) for row in rows]
+        next_cursor = None
+        if more and rows:
+            last = rows[-1]
+            next_cursor = pagination.encode_vehicle_cursor(last["created_at"], last["id"])
+        return schemas.VehicleList(items=items, next_cursor=next_cursor)
+
+    @app.get(
+        "/api/v1/vehicles/{vehicle_id}",
+        response_model=schemas.VehicleOut,
+        responses=_responses(not_found=True),
+        tags=["vehicles"],
+    )
+    async def read_vehicle(vehicle_id: UUID, request: Request) -> schemas.VehicleOut:
+        _check_query(request, frozenset())
+        row = await technician_reads.get_vehicle(technician_pool, vehicle_id)
+        if row is None:
+            raise ApiError.not_found()
+        return schemas.VehicleOut.model_validate(row)
+
+    @app.post(
+        "/api/v1/vehicles",
+        response_model=schemas.VehicleOut,
+        status_code=201,
+        responses=_responses(conflict=True),
+        tags=["vehicles"],
+    )
+    async def create_vehicle(request: Request, body: schemas.VehicleCreate) -> schemas.VehicleOut:
+        _check_query(request, frozenset())
+        vehicle_id = await writes.create_vehicle(
+            app_pool,
+            synthetic_code=body.synthetic_code,
+            profile=body.profile,
+            last_confirmed_version=body.last_confirmed_version,
+        )
+        row = await technician_reads.get_vehicle(technician_pool, vehicle_id)
+        if row is None:
+            raise ApiError(500, "INTERNAL_ERROR")
+        return schemas.VehicleOut.model_validate(row)
+
+    @app.get(
+        "/api/v1/scenarios",
+        response_model=schemas.ScenarioList,
+        responses=_responses(),
+        tags=["scenarios"],
+    )
+    async def list_scenarios(
+        request: Request,
+        limit: Annotated[int, Query(ge=1, le=200)] = 50,
+        cursor: str | None = None,
+    ) -> schemas.ScenarioList:
+        _check_query(request, frozenset({"limit", "cursor"}))
+        after = _decode_cursor(pagination.decode_scenario_cursor, cursor)
+        rows, more = await lab_reads.list_scenarios(app_pool, limit=limit, after=after)
+        items = [schemas.ScenarioOut.model_validate(row) for row in rows]
+        next_cursor = None
+        if more and rows:
+            last = rows[-1]
+            next_cursor = pagination.encode_scenario_cursor(last["slug"], last["version"])
+        return schemas.ScenarioList(items=items, next_cursor=next_cursor)
+
+    @app.get(
+        "/api/v1/scenarios/{scenario_id}",
+        response_model=schemas.ScenarioOut,
+        responses=_responses(not_found=True),
+        tags=["scenarios"],
+    )
+    async def read_scenario(scenario_id: UUID, request: Request) -> schemas.ScenarioOut:
+        _check_query(request, frozenset())
+        row = await lab_reads.get_scenario(app_pool, scenario_id)
+        if row is None:
+            raise ApiError.not_found()
+        return schemas.ScenarioOut.model_validate(row)
+
+    @app.get(
+        "/api/v1/sessions",
+        response_model=schemas.SessionList,
+        responses=_responses(),
+        tags=["sessions"],
+    )
+    async def list_sessions(
+        request: Request,
+        limit: Annotated[int, Query(ge=1, le=200)] = 50,
+        cursor: str | None = None,
+    ) -> schemas.SessionList:
+        _check_query(request, frozenset({"limit", "cursor"}))
+        after = _decode_cursor(pagination.decode_session_cursor, cursor)
+        rows, more = await technician_reads.list_sessions(technician_pool, limit=limit, after=after)
+        items = [schemas.SessionOut.model_validate(row) for row in rows]
+        next_cursor = None
+        if more and rows:
+            last = rows[-1]
+            next_cursor = pagination.encode_session_cursor(last["created_at"], last["id"])
+        return schemas.SessionList(items=items, next_cursor=next_cursor)
+
+    @app.get(
+        "/api/v1/sessions/{session_id}",
+        response_model=schemas.SessionOut,
+        responses=_responses(not_found=True),
+        tags=["sessions"],
+    )
+    async def read_session(session_id: UUID, request: Request) -> schemas.SessionOut:
+        _check_query(request, frozenset())
+        row = await technician_reads.get_session(technician_pool, session_id)
+        if row is None:
+            raise ApiError.not_found()
+        return schemas.SessionOut.model_validate(row)
+
+    @app.post(
+        "/api/v1/sessions",
+        response_model=schemas.SessionOut,
+        status_code=201,
+        responses=_responses(),
+        tags=["sessions"],
+    )
+    async def create_session(request: Request, body: schemas.SessionCreate) -> schemas.SessionOut:
+        _check_query(request, frozenset())
+        session_id = await writes.create_session(
+            app_pool,
+            vehicle_id=body.vehicle_id,
+            scenario_id=body.scenario_id,
+            target_version=body.target_version,
+            seed=body.seed,
+            speed=body.speed,
+        )
+        # The response is read back through the technician view, never from write
+        # values, so a POST cannot reveal more than a GET.
+        row = await technician_reads.get_session(technician_pool, session_id)
+        if row is None:
+            raise ApiError(500, "INTERNAL_ERROR")
+        return schemas.SessionOut.model_validate(row)
+
+    return app
+
+
+_configure_logging()
+application_pool, technician_pool = create_pools(load_settings())
+app = create_app(application_pool, technician_pool)
