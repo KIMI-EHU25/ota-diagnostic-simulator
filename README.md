@@ -27,6 +27,7 @@ engine. It does not yet include the database, HTTP API or browser UI.
 - Policy thresholds, recovery and limitations: [docs/diagnostic-policy.md](docs/diagnostic-policy.md)
 - Requirement-to-test map: [docs/test-matrix.md](docs/test-matrix.md)
 - Local toolchain facts: [docs/toolchain.md](docs/toolchain.md)
+- Batch regression over 200 synthetic sessions: [docs/batch-run.md](docs/batch-run.md)
 
 ## Reproduce M1
 
@@ -46,10 +47,10 @@ recovery. Timing examples are in [docs/clock-and-tick.md](docs/clock-and-tick.md
 
 ## Local toolchain
 
-Python 3.12.13, uv 0.12.3 and PostgreSQL 16.14 are available on the authoring host. Node
-22.24.0 and Docker Compose v2 were not installed; no system software was installed and Node
-24 was not substituted. See [docs/toolchain.md](docs/toolchain.md) for the exact observed
-versions and host limitations.
+CPython 3.12.13, uv 0.12.3, Node 22.24.0 with npm 10.9.9, PostgreSQL 16.14, Docker client
+29.10.2 with server 29.5.2, and Docker Compose v2.40.3 are available on the authoring host.
+Node 22 is selected with a PATH prefix; Docker runs through Colima 0.10.3. See
+[docs/toolchain.md](docs/toolchain.md) for exact versions and commands.
 
 ## Design invariants
 

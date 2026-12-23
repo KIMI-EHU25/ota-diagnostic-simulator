@@ -4,7 +4,6 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 uv lock --check
-uv run --frozen ruff check backend
-uv run --frozen ruff format --check backend
+uv run --frozen ruff check backend scripts
+uv run --frozen ruff format --check backend scripts
 uv run --frozen pytest
-

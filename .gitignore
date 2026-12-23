@@ -22,9 +22,12 @@ node_modules/
 frontend/dist/
 frontend/.vite/
 
+# Batch runner output (never commit generated results)
+/batch-out/
+/batch-out-*/
+
 # Local environment and editor data
 .env
 .DS_Store
 .idea/
 .vscode/
-
