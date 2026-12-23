@@ -2,14 +2,24 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
+from collections.abc import Iterator, Mapping
 from decimal import Decimal
 from functools import lru_cache
 from importlib.resources import files
-from typing import Literal, Self
+from types import MappingProxyType
+from typing import Any, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
 
 from ota_sim.diagnostics.contracts import (
     EvidenceGrade,
@@ -34,6 +44,48 @@ class RuleDefinition(BaseModel):
     evidence_grade: EvidenceGrade
     suggested_next_check: str = Field(min_length=1)
     uncertainty: str = Field(min_length=1)
+
+
+class _ReadOnlyRules(Mapping[str, RuleDefinition]):
+    """An immutable view over a private copy of the rule definitions."""
+
+    __slots__ = ("_rules",)
+
+    def __init__(self, rules: Mapping[str, RuleDefinition]) -> None:
+        object.__setattr__(self, "_rules", MappingProxyType(dict(rules)))
+
+    def __getitem__(self, code: str) -> RuleDefinition:
+        return self._rules[code]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._rules)
+
+    def __len__(self) -> int:
+        return len(self._rules)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError(f"{type(self).__name__} is read-only")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError(f"{type(self).__name__} is read-only")
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}({dict(self._rules)!r})"
+
+    def __copy__(self) -> Self:
+        return self
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> Self:
+        copied = type(self)({code: copy.deepcopy(rule, memo) for code, rule in self._rules.items()})
+        memo[id(self)] = copied
+        return copied
+
+    def __reduce__(self) -> tuple[type[Self], tuple[dict[str, RuleDefinition]]]:
+        return type(self), (dict(self._rules),)
+
+    def copy(self) -> dict[str, RuleDefinition]:
+        """Return a plain dict that is not linked to the policy."""
+        return dict(self._rules)
 
 
 class DiagnosticPolicy(BaseModel):
@@ -64,6 +116,15 @@ class DiagnosticPolicy(BaseModel):
     excessive_retries_clear_quiet_ms: int = Field(gt=0)
     evidence_sample_limit: int = Field(default=16, ge=2)
     rules: dict[str, RuleDefinition]
+
+    @field_validator("rules", mode="after")
+    @classmethod
+    def freeze_rules(cls, rules: dict[str, RuleDefinition]) -> _ReadOnlyRules:
+        return _ReadOnlyRules(rules)
+
+    @field_serializer("rules")
+    def serialize_rules(self, rules: Mapping[str, RuleDefinition]) -> dict[str, RuleDefinition]:
+        return dict(rules)
 
     @model_validator(mode="after")
     def validate_policy(self) -> Self:
@@ -96,6 +157,20 @@ class DiagnosticPolicy(BaseModel):
 
     def rule(self, code: str) -> RuleDefinition:
         return self.rules[code]
+
+    def model_copy(self, *, update: Mapping[str, Any] | None = None, deep: bool = False) -> Self:
+        """Copy the policy, re-freezing and validating rules replaced by ``update``."""
+        if update is not None and "rules" in update:
+            return type(self).model_validate({**self.__dict__, **update})
+        return super().model_copy(update=update, deep=deep)
+
+    @classmethod
+    def model_construct(cls, _fields_set: set[str] | None = None, **values: Any) -> Self:
+        """Construct without validation while still freezing any rules mapping."""
+        policy = super().model_construct(_fields_set=_fields_set, **values)
+        if "rules" in policy.__dict__ and not isinstance(policy.__dict__["rules"], _ReadOnlyRules):
+            policy.__dict__["rules"] = _ReadOnlyRules(policy.__dict__["rules"])
+        return policy
 
 
 def _load_policy_bytes(raw: bytes) -> DiagnosticPolicy:
