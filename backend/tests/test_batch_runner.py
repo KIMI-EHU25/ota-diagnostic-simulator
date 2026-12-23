@@ -9,8 +9,9 @@ import json
 import os
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -18,6 +19,20 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "run_batch.py"
 CASES = ("healthy", "actual_stall", "stale_display", "missing_telemetry")
 COLUMNS = 19  # session, vehicle_id, seed, case, 12 checks, history_sha256, result, mismatches
+EXPECTED_FIELDS = (
+    "last_reported_bytes",
+    "last_displayed_pct",
+    "report_age_s",
+    "current_bytes",
+    "current_connected",
+    "current_throughput_mbps",
+    "checkpoint_summary",
+    "checkpoint_findings",
+    "observed_outcome",
+    "last_report_s",
+    "final_summary",
+    "all_events",
+)
 
 
 def _load_runner() -> ModuleType:
@@ -178,6 +193,34 @@ def test_wrong_expectation_exits_one_names_expected_and_actual_and_keeps_session
     ]
 
 
+@pytest.mark.parametrize("field", EXPECTED_FIELDS)
+def test_wrong_expectation_for_each_expected_field_is_reported(
+    field: str,
+    runner: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    actual = runner.EXPECTED["healthy"][field]
+    wrong = f"wrong-{field}"
+    monkeypatch.setitem(runner.EXPECTED["healthy"], field, wrong)
+    output = tmp_path / field
+
+    exit_code = runner.main(["--sessions", "1", "--seed", "1000", "--output", str(output)])
+
+    assert exit_code == 1
+    rows = _read_rows(output)
+    assert len(rows) == 1
+    assert rows[0]["result"] == "FAIL"
+    message = f"{field}: expected {wrong!r}, got {actual!r}"
+    assert rows[0]["mismatches"] == message
+    assert message in capsys.readouterr().out
+    summary = _read_summary(output)
+    assert summary["problems"] == [
+        {"vehicle_id": "SYN-VEH-001", "case": "healthy", "mismatches": message}
+    ]
+
+
 def test_session_exception_is_counted_as_error_and_other_sessions_still_run(
     runner: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -220,6 +263,131 @@ def test_session_exception_is_counted_as_error_and_other_sessions_still_run(
             "case": "actual_stall",
             "mismatches": "RuntimeError: injected session failure",
         }
+    ]
+
+
+def _duplicate_vehicle_ids(runner: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+    original = runner.run_session
+
+    def duplicate_session(index: int, seed: int, case: str) -> dict[str, object]:
+        row = original(index, seed, case)
+        row["vehicle_id"] = "SYN-VEH-001"
+        return row
+
+    monkeypatch.setattr(runner, "run_session", duplicate_session)
+
+
+def test_batch_error_alone_exits_one_when_every_session_passes(
+    runner: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _duplicate_vehicle_ids(runner, monkeypatch)
+    hashes = iter(("policy-before", "policy-after"))
+    monkeypatch.setattr(runner, "load_policy_v1", lambda: SimpleNamespace(policy_hash=next(hashes)))
+    output = tmp_path / "batch-errors"
+
+    # Both batch errors are present; either one alone still leaves the exit code under test.
+    exit_code = runner.main(["--sessions", "2", "--seed", "1000", "--output", str(output)])
+
+    assert exit_code == 1
+    rows = _read_rows(output)
+    assert [row["result"] for row in rows] == ["PASS", "PASS"]
+    assert [row["vehicle_id"] for row in rows] == ["SYN-VEH-001", "SYN-VEH-001"]
+    summary = _read_summary(output)
+    assert summary["problems"] == []
+    assert summary["batch_errors"]
+
+
+def test_policy_hash_change_during_the_batch_is_reported_as_a_batch_error(
+    runner: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hashes = iter(("policy-before", "policy-after"))
+    monkeypatch.setattr(runner, "load_policy_v1", lambda: SimpleNamespace(policy_hash=next(hashes)))
+    output = tmp_path / "policy-changed"
+
+    runner.main(["--sessions", "1", "--seed", "1000", "--output", str(output)])
+
+    rows = _read_rows(output)
+    assert [row["result"] for row in rows] == ["PASS"]
+    summary = _read_summary(output)
+    assert summary["policy_hash"] == "policy-before"
+    assert summary["problems"] == []
+    assert summary["batch_errors"] == [
+        "the policy hash changed during the batch: policy-before -> policy-after"
+    ]
+
+
+def test_duplicate_vehicle_ids_are_reported_as_a_batch_error(
+    runner: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _duplicate_vehicle_ids(runner, monkeypatch)
+    output = tmp_path / "duplicate-ids"
+
+    runner.main(["--sessions", "2", "--seed", "1000", "--output", str(output)])
+
+    rows = _read_rows(output)
+    assert [row["result"] for row in rows] == ["PASS", "PASS"]
+    assert [row["vehicle_id"] for row in rows] == ["SYN-VEH-001", "SYN-VEH-001"]
+    summary = _read_summary(output)
+    assert summary["problems"] == []
+    assert summary["batch_errors"] == ["vehicle IDs are not unique"]
+
+
+def test_report_with_a_foreign_vehicle_id_fails_its_session(
+    runner: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = runner.HeadlessRunner
+
+    class ForeignVehicleRunner(base):
+        def run(self):
+            result = super().run()
+            reports = list(result.observations)
+            reports[-1] = reports[-1].model_copy(update={"vehicle_id": "SYN-VEH-999"})
+            return replace(result, observations=tuple(reports))
+
+    monkeypatch.setattr(runner, "HeadlessRunner", ForeignVehicleRunner)
+    output = tmp_path / "foreign-id"
+
+    exit_code = runner.main(["--sessions", "1", "--seed", "1000", "--output", str(output)])
+
+    assert exit_code == 1
+    rows = _read_rows(output)
+    assert [row["result"] for row in rows] == ["ERROR"]
+    assert rows[0]["vehicle_id"] == "SYN-VEH-001"
+    message = "RuntimeError: reports carry unexpected vehicle IDs: SYN-VEH-999"
+    assert rows[0]["mismatches"] == message
+    summary = _read_summary(output)
+    assert summary["problems"] == [
+        {"vehicle_id": "SYN-VEH-001", "case": "healthy", "mismatches": message}
+    ]
+
+
+def test_live_events_must_match_the_checkpoint_replay(
+    runner: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = runner.evaluate
+
+    def replay_without_events(observations, policy, now):
+        return original(observations, policy, now).model_copy(update={"events": ()})
+
+    monkeypatch.setattr(runner, "evaluate", replay_without_events)
+    output = tmp_path / "replay-mismatch"
+
+    exit_code = runner.main(
+        ["--sessions", "1", "--seed", "1000", "--case-offset", "1", "--output", str(output)]
+    )
+
+    assert exit_code == 1
+    rows = _read_rows(output)
+    assert [row["result"] for row in rows] == ["ERROR"]
+    assert rows[0]["case"] == "actual_stall"
+    message = (
+        "RuntimeError: the live run and the checkpoint replay disagree at 640000 ms: "
+        "1 live events vs 0 replayed"
+    )
+    assert rows[0]["mismatches"] == message
+    summary = _read_summary(output)
+    assert summary["problems"] == [
+        {"vehicle_id": "SYN-VEH-001", "case": "actual_stall", "mismatches": message}
     ]
 
 
