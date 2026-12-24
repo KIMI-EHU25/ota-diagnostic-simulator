@@ -127,6 +127,13 @@ unknown state schema version, another policy hash, or a failed consistency check
 resume be accepted and then immediately put the session back into `RESTART_PAUSED` with
 reason `STATE_UNREADABLE`.
 
+The ownership check is cancellation-safe: its SQL is serialized and runs shielded from
+the command or request waiting for it. A command reaching its 5 s limit (for example
+while another command still holds the session row) or a cancelled `/health/ready` check
+therefore does not cancel the check or close the lock connection; the advisory lock
+stays held and the other sessions keep running. Only a real connection failure makes
+the check fail, and the watcher notices that within a second.
+
 ## Database died (restart, failover, cut connection)
 
 1. The process stays alive. The lock connection notices the loss (checked at least every

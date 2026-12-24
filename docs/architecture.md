@@ -188,6 +188,13 @@ ownership the runner raises the epoch and turns every `RUNNING` session into
 `RUNNING` session at the event-row budget ends as `FINISHED` with `RESOURCE_LIMIT` in the
 same transaction instead. Other sessions are untouched. There is no automatic resume.
 
+The frequent ownership check is cancellation-safe: its SQL is serialized and runs in a
+task shielded from the command or request that is waiting, so a command reaching its
+time limit (or a cancelled `/health/ready` check) never cancels the call or closes the
+lock connection; the advisory lock stays held and other sessions keep running. A real
+connection failure still returns a failed check, and the watcher notices it within a
+second, stops the tasks and takes over as above.
+
 Each tick computes its next state in memory, counts its events, then starts its transaction
 by locking the session row `FOR UPDATE` and checking the per-session limits. It rejects a
 runtime whose stored owner epoch, `sim_ms` or speed no longer matches the locked row (for

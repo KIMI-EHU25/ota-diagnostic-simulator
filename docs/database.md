@@ -343,6 +343,9 @@ overflow) for writes, runner ticks and the Lab `/scenarios` reads, and `Technici
 (3 connections, no overflow) for technician reads. A separate one-connection autocommit
 engine holds the ownership advisory lock. Pool connections set
 `client_connection_check_interval`; the lock connection also uses short TCP keepalives.
+Ownership checks are serialized and their SQL is shielded from the caller, so a command
+timeout or a cancelled readiness check cannot cancel it and close the lock connection;
+a real connection failure is still reported and noticed by the watcher within a second.
 `bootstrap` sets `idle_in_transaction_session_timeout` to 10 s for `ota_app` and 30 s for
 `ota_technician`. The technician read module
 imports only `TechnicianPool`; a test proves by import and type that it cannot reach the
