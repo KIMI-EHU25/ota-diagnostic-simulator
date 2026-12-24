@@ -1238,14 +1238,16 @@ def test_a_timed_out_command_during_ownership_check_keeps_other_sessions_running
 ) -> None:
     """Two commands at the row lock: the second's 5 s limit cancels an ownership check.
 
-    The real API server talks to PostgreSQL through a small proxy that answers every
-    reply 30 ms late.  A transaction holds one session row; the first pause waits on
-    that row and gives up at 5 s.  A speed command sent 15 ms later gets the control
-    lock just as the first gives up and reaches its own 5 s limit during the 30 ms
-    ownership check of the one connection that holds the advisory lock.  That
-    cancellation must not close the connection: both commands answer 503, the other
-    sessions keep running, the epoch stays the same, no RESTART_PAUSED event appears,
-    and the next command works.
+    The real API server talks to PostgreSQL through a small proxy whose replies on
+    the ownership connection are 30 ms late.  A transaction holds one session row;
+    the first pause waits on that row and gives up at 5 s.  A speed command sent
+    15 ms later gets the control lock just as the first gives up and reaches its own
+    5 s limit during the ownership check of the one connection that holds the
+    advisory lock.  That cancellation must not close the connection: both commands
+    answer 503, the other sessions keep running, the epoch stays the same, no
+    RESTART_PAUSED event appears, and the next command works.  The same
+    two-command race is repeated three times on fresh sessions so that a run which
+    happens to miss the narrow cancellation window still exercises the defect.
     """
 
     with _SlowDbProxy(control_urls.host, control_urls.port, delay=0.03) as proxy:
@@ -1259,89 +1261,103 @@ def test_a_timed_out_command_during_ownership_check_keeps_other_sessions_running
             proxy_urls, tmp_path / "slow-ownership-server.log", timeout=60.0
         )
         try:
-            with httpx.Client(base_url=server.api_url, timeout=30.0) as setup:
-                blocked = _api_start_running(setup, speed=1)
-                others = [_api_start_running(setup, speed=1) for _ in range(3)]
-                before_epoch = _ownership_epoch(control_urls)
+            initial_epoch = _ownership_epoch(control_urls)
+            for _round in range(3):
+                with httpx.Client(base_url=server.api_url, timeout=30.0) as setup:
+                    blocked = _api_start_running(setup, speed=1)
+                    others = [_api_start_running(setup, speed=1) for _ in range(2)]
+                    before_epoch = _ownership_epoch(control_urls)
+                assert before_epoch == initial_epoch, (initial_epoch, before_epoch)
 
-            async def race() -> None:
-                connection = await asyncpg.connect(control_urls.owner_dsn)
-                transaction = connection.transaction()
-                await transaction.start()
-                try:
-                    # Hold the one session row: the pause has to wait on it.
-                    await connection.fetchval(
-                        "SELECT 1 FROM runner.runner_states WHERE session_id = $1 FOR UPDATE",
-                        UUID(blocked),
-                    )
-                    before_rows = {
-                        sid: dict(
-                            await connection.fetchrow(
-                                "SELECT sim_ms, runner_state, owner_epoch "
-                                "FROM runner.runner_states WHERE session_id = $1",
-                                UUID(sid),
-                            )
-                        )
-                        for sid in others
-                    }
-                    async with httpx.AsyncClient(base_url=server.api_url, timeout=30.0) as client:
-                        first = asyncio.create_task(client.post(f"/sessions/{blocked}/pause"))
-                        await asyncio.sleep(0.015)
-                        second = asyncio.create_task(
-                            client.patch(f"/sessions/{blocked}/speed", json={"speed": 30})
-                        )
-                        first_response, second_response = await asyncio.gather(first, second)
-                    for response in (first_response, second_response):
-                        assert_error(response, 503, "DATABASE_UNAVAILABLE")
-
-                    # Let the watcher run if the check did close the lock connection.
-                    await asyncio.sleep(1.2)
-                    epoch_after = int(
-                        await connection.fetchval("SELECT epoch FROM runner.runner_ownership")
-                    )
-                    assert epoch_after == before_epoch, (before_epoch, epoch_after)
-                    for sid in others:
-                        row = dict(
-                            await connection.fetchrow(
-                                "SELECT sim_ms, runner_state, owner_epoch, pause_reason "
-                                "FROM runner.runner_states WHERE session_id = $1",
-                                UUID(sid),
-                            )
-                        )
-                        assert row["runner_state"] == "RUNNING", (sid, row)
-                        assert row["pause_reason"] is None, (sid, row)
-                        assert row["sim_ms"] > before_rows[sid]["sim_ms"], (
-                            sid,
-                            before_rows[sid],
-                            row,
-                        )
-                        paused = await connection.fetchval(
-                            "SELECT count(*) FROM runner.session_events "
-                            "WHERE session_id = $1 AND event_type = 'RESTART_PAUSED'",
-                            UUID(sid),
-                        )
-                        assert paused == 0, (sid, paused)
-                    blocked_row = dict(
-                        await connection.fetchrow(
-                            "SELECT runner_state, owner_epoch, pause_reason, sim_ms "
-                            "FROM runner.runner_states WHERE session_id = $1",
+                async def race(
+                    blocked: str = blocked,
+                    others: tuple[str, ...] = tuple(others),
+                    before_epoch: int = before_epoch,
+                ) -> None:
+                    connection = await asyncpg.connect(control_urls.owner_dsn)
+                    transaction = connection.transaction()
+                    await transaction.start()
+                    try:
+                        # Hold the one session row: the pause has to wait on it.
+                        await connection.fetchval(
+                            "SELECT 1 FROM runner.runner_states WHERE session_id = $1 FOR UPDATE",
                             UUID(blocked),
                         )
-                    )
-                    assert blocked_row["runner_state"] == "RUNNING", blocked_row
-                    assert blocked_row["owner_epoch"] == before_epoch, blocked_row
-                    assert blocked_row["pause_reason"] is None, blocked_row
-                finally:
-                    await transaction.rollback()
-                    await connection.close()
+                        before_rows = {
+                            sid: dict(
+                                await connection.fetchrow(
+                                    "SELECT sim_ms, runner_state, owner_epoch "
+                                    "FROM runner.runner_states WHERE session_id = $1",
+                                    UUID(sid),
+                                )
+                            )
+                            for sid in others
+                        }
+                        async with httpx.AsyncClient(
+                            base_url=server.api_url, timeout=30.0
+                        ) as client:
+                            first = asyncio.create_task(client.post(f"/sessions/{blocked}/pause"))
+                            await asyncio.sleep(0.015)
+                            second = asyncio.create_task(
+                                client.patch(f"/sessions/{blocked}/speed", json={"speed": 30})
+                            )
+                            first_response, second_response = await asyncio.gather(first, second)
+                        for response in (first_response, second_response):
+                            assert_error(response, 503, "DATABASE_UNAVAILABLE")
 
-            _run(race())
+                        # Let the watcher run if the check did close the lock connection.
+                        await asyncio.sleep(1.2)
+                        epoch_after = int(
+                            await connection.fetchval("SELECT epoch FROM runner.runner_ownership")
+                        )
+                        assert epoch_after == before_epoch, (before_epoch, epoch_after)
+                        for sid in others:
+                            row = dict(
+                                await connection.fetchrow(
+                                    "SELECT sim_ms, runner_state, owner_epoch, pause_reason "
+                                    "FROM runner.runner_states WHERE session_id = $1",
+                                    UUID(sid),
+                                )
+                            )
+                            assert row["runner_state"] == "RUNNING", (sid, row)
+                            assert row["pause_reason"] is None, (sid, row)
+                            assert row["sim_ms"] > before_rows[sid]["sim_ms"], (
+                                sid,
+                                before_rows[sid],
+                                row,
+                            )
+                            paused = await connection.fetchval(
+                                "SELECT count(*) FROM runner.session_events "
+                                "WHERE session_id = $1 AND event_type = 'RESTART_PAUSED'",
+                                UUID(sid),
+                            )
+                            assert paused == 0, (sid, paused)
+                        blocked_row = dict(
+                            await connection.fetchrow(
+                                "SELECT runner_state, owner_epoch, pause_reason, sim_ms "
+                                "FROM runner.runner_states WHERE session_id = $1",
+                                UUID(blocked),
+                            )
+                        )
+                        assert blocked_row["runner_state"] == "RUNNING", blocked_row
+                        assert blocked_row["owner_epoch"] == before_epoch, blocked_row
+                        assert blocked_row["pause_reason"] is None, blocked_row
+                    finally:
+                        await transaction.rollback()
+                        await connection.close()
 
-            # The row lock is gone: an ordinary command still works.
-            with httpx.Client(base_url=server.api_url, timeout=30.0) as client:
-                next_command = client.post(f"/sessions/{others[0]}/pause")
-                assert next_command.status_code == 200, next_command.text[:400]
-                assert next_command.json()["runner_state"] == "OPERATOR_PAUSED"
+                _run(race())
+
+                # The row lock is gone: an ordinary command still works, and all
+                # four sessions can be cancelled to leave the next round free.
+                with httpx.Client(base_url=server.api_url, timeout=30.0) as client:
+                    next_command = client.post(f"/sessions/{others[0]}/pause")
+                    assert next_command.status_code == 200, next_command.text[:400]
+                    assert next_command.json()["runner_state"] == "OPERATOR_PAUSED"
+                    for session_id in (blocked, *others):
+                        cancelled = client.post(f"/sessions/{session_id}/cancel")
+                        assert cancelled.status_code == 200, cancelled.text[:400]
+                        assert cancelled.json()["runner_state"] == "CANCELLED"
         finally:
             server.stop()
 
