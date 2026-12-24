@@ -1625,3 +1625,120 @@ def test_a_cut_query_before_the_tick_update_is_not_a_session_error(
         if installed:
             with contextlib.suppress(Exception):
                 _execute(urls, DROP_PRECOMMIT_CUT_DDL)
+
+
+# --------------------------------------------------------------------------------------
+# Cancellation must pass through the transaction opening and end the task
+# --------------------------------------------------------------------------------------
+
+
+def _waiting_for_pool_connection(pool: ApplicationPool) -> int:
+    """How many callers are queued for a pooled connection right now."""
+
+    queue = getattr(pool.engine.pool._pool, "_queue", None)
+    return len(getattr(queue, "_getters", ()))
+
+
+def test_a_cancelled_task_ends_and_returns_all_ten_pool_connections(
+    correction_urls: DatabaseUrls, tmp_path: Path
+) -> None:
+    from ota_sim.persistence.pools import TechnicianPool
+    from ota_sim.runner.db import app_transaction
+    from ota_sim.runner.service import RunnerSupervisor
+
+    urls = correction_urls
+    server = support.start_api_server(urls, tmp_path / "cancel-create.log")
+    client = httpx.Client(base_url=server.api_url, timeout=30.0)
+    try:
+        _, session = _create_case_session(client, "healthy", code="SYN-CANCEL-POOL", speed=1)
+        session_id = UUID(session["id"])
+    finally:
+        client.close()
+        server.stop()
+
+    async def scenario() -> None:
+        app_pool = ApplicationPool(urls.app.render_as_string(hide_password=False))
+        technician_pool = TechnicianPool(urls.technician.render_as_string(hide_password=False))
+        supervisor = RunnerSupervisor(app_pool, technician_pool)
+        held = contextlib.AsyncExitStack()
+        held_open = False
+        cancel_waiter: asyncio.Task[None] | None = None
+        await supervisor.start()
+        try:
+            deadline = time.monotonic() + 10.0
+            while not supervisor.ready:
+                assert time.monotonic() < deadline, "supervisor did not become ready"
+                await asyncio.sleep(0.02)
+            await supervisor.start_session(session_id)
+            task = supervisor._tasks[session_id]
+            started = time.monotonic()
+            for _ in range(10):
+                await held.enter_async_context(app_pool.begin())
+            held_open = True
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline:
+                # speed 1: wait past one tick so the waiter is the session task, not
+                # just the supervisor's one-second sweep.
+                if _waiting_for_pool_connection(app_pool) and time.monotonic() - started >= 1.2:
+                    break
+                await asyncio.sleep(0.02)
+            else:
+                raise AssertionError("the session task never waited for a pool connection")
+
+            cancel_waiter = asyncio.create_task(supervisor._cancel_task(session_id))
+            await asyncio.sleep(0.05)
+            await held.aclose()
+            held_open = False
+            try:
+                await asyncio.wait_for(asyncio.shield(cancel_waiter), timeout=8.0)
+            except TimeoutError:
+                raise AssertionError(
+                    "a cancelled task that waited for a pool connection did not end within 8 s"
+                ) from None
+            assert task.done() and task.cancelled(), "the cancelled task did not end"
+            async with connected(urls.owner_dsn) as conn:
+                cancelled_state = await session_state(conn, session_id)
+            assert cancelled_state["runner"]["runner_state"] == "RUNNING"
+
+            await supervisor.stop()
+            # No task may run now, so every connection must be back in the pool.
+            assert app_pool.engine.pool.checkedout() == 0
+            assert app_pool.engine.pool.size() == 10
+
+            # The direct opening reproduces the reported result: cancellation, not a
+            # ConnectionLayerError, and the held connection comes back to the pool.
+            for _ in range(10):
+                await held.enter_async_context(app_pool.begin())
+            held_open = True
+
+            async def open_transaction() -> None:
+                async with app_transaction(app_pool):
+                    pass
+
+            direct = asyncio.create_task(open_transaction())
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if _waiting_for_pool_connection(app_pool):
+                    break
+                await asyncio.sleep(0.01)
+            else:
+                raise AssertionError("opening a transaction did not wait for a connection")
+            direct.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(direct), timeout=3.0)
+            await held.aclose()
+            held_open = False
+            assert app_pool.engine.pool.checkedout() == 0
+            assert app_pool.engine.pool.size() == 10
+        finally:
+            if held_open:
+                await held.aclose()
+            if cancel_waiter is not None and not cancel_waiter.done():
+                cancel_waiter.cancel()
+                with contextlib.suppress(BaseException):
+                    await cancel_waiter
+            await supervisor.stop()
+            await app_pool.dispose()
+            await technician_pool.dispose()
+
+    _run(scenario())

@@ -29,12 +29,17 @@ async def app_transaction(pool: ApplicationPool) -> AsyncIterator[AsyncConnectio
     manager = pool.begin()
     try:
         connection = await manager.__aenter__()
-    except BaseException as error:
+    except Exception as error:
+        # CancelledError, KeyboardInterrupt and SystemExit are BaseException but not
+        # Exception: they must pass through unchanged, never become a lost connection.
         raise ConnectionLayerError() from error
     try:
         yield connection
     except BaseException as error:
-        with contextlib.suppress(BaseException):
+        # Roll back for any failure, including cancellation, and re-raise that same
+        # item. Suppress only an ordinary cleanup error so it cannot replace it;
+        # CancelledError, KeyboardInterrupt and SystemExit from cleanup must pass.
+        with contextlib.suppress(Exception):
             await manager.__aexit__(type(error), error, error.__traceback__)
         raise
     else:
