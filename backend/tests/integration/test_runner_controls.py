@@ -1520,6 +1520,265 @@ def test_a_really_cut_ownership_connection_still_pauses_sessions(
 
 
 # --------------------------------------------------------------------------------------
+# The ownership check before a command, and the periodic sweep, both matter
+# --------------------------------------------------------------------------------------
+
+
+def test_all_five_commands_refuse_when_the_lock_connection_is_gone_before_takeover(
+    control_urls: DatabaseUrls,
+) -> None:
+    """Kill the lock connection, hold the watcher still: every command is 503.
+
+    Nobody has taken over yet and the database row still names the old epoch, so
+    only ``_command_epoch``'s ping of the exact ownership connection can tell
+    that this process has lost the lock.  The watcher task is held cancelled (a
+    hook, not a race with its speed); all five commands must answer 503 and
+    leave every row and event untouched.
+    """
+
+    async def scenario() -> None:
+        from ota_sim.api.app import create_app
+        from ota_sim.persistence.settings import Settings, load_settings
+
+        app_pool, tech_pool = _pools(control_urls)
+        runner = None
+        try:
+            base = load_settings()
+            settings = Settings(
+                app_database_url=control_urls.app.render_as_string(hide_password=False),
+                technician_database_url=control_urls.technician.render_as_string(
+                    hide_password=False
+                ),
+                limits=base.limits,
+            )
+            app = create_app(app_pool, tech_pool, settings)
+            runner = app.state.runner
+            runner._clock = ManualClock()
+            await runner.start()
+            await _ready(runner)
+
+            async with connected(control_urls.admin_dsn) as admin:
+                scenario_id = await _scenario_id(admin)
+                ids = {
+                    name: await _new_session(
+                        app_pool,
+                        scenario_id,
+                        f"SYN-LOCK-GONE-{index}",
+                        speed=SPEED,
+                        limits=MATRIX_LIMITS,
+                    )
+                    for index, name in enumerate(COMMANDS)
+                }
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://testserver",
+                    timeout=30.0,
+                ) as client:
+                    for name in ("pause", "resume", "cancel"):
+                        response = await client.post(f"/api/v1/sessions/{ids[name]}/start")
+                        assert response.status_code == 200, response.text[:400]
+                    response = await client.post(f"/api/v1/sessions/{ids['resume']}/pause")
+                    assert response.status_code == 200, response.text[:400]
+                    before = {
+                        session_id: await _full_state(admin, session_id)
+                        for session_id in ids.values()
+                    }
+                    epoch_before = int(
+                        await admin.fetchval("SELECT epoch FROM runner.runner_ownership")
+                    )
+
+                    # Hook: hold the watcher still, so while the lock is dead it
+                    # cannot notice or take over.  No speed or sleep is involved.
+                    watcher = runner._supervisor_task
+                    assert watcher is not None
+                    watcher.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await watcher
+                    assert runner.ready is True
+                    assert runner.epoch == epoch_before
+
+                    lock_connection = runner._lock._conn
+                    assert lock_connection is not None
+                    backend_pid = int(await lock_connection.scalar(text("SELECT pg_backend_pid()")))
+                    terminated = await admin.fetchval(
+                        "SELECT pg_terminate_backend($1)", backend_pid
+                    )
+                    assert terminated is True
+                    await asyncio.sleep(0.1)
+                    assert runner.ready is True, "the held watcher was not the only observer"
+                    assert runner.epoch == epoch_before
+
+                    for name in COMMANDS:
+                        if name == "speed":
+                            response = await client.patch(
+                                f"/api/v1/sessions/{ids[name]}/speed",
+                                json={"speed": 30},
+                            )
+                        else:
+                            response = await client.post(f"/api/v1/sessions/{ids[name]}/{name}")
+                        assert_error(response, 503, "DATABASE_UNAVAILABLE")
+
+                    for session_id in ids.values():
+                        assert await _full_state(admin, session_id) == before[session_id]
+                    assert (
+                        int(await admin.fetchval("SELECT epoch FROM runner.runner_ownership"))
+                        == epoch_before
+                    )
+                    assert runner.ready is True
+        finally:
+            if runner is not None:
+                await runner.stop()
+            await app_pool.dispose()
+            await tech_pool.dispose()
+
+    _run(scenario())
+
+
+def test_a_lost_start_and_resume_answer_get_one_swept_task_each(
+    control_urls: DatabaseUrls,
+) -> None:
+    """The periodic sweep gives a RUNNING session its task when no answer arrives.
+
+    The start and resume transactions commit and then their answer is lost
+    before the task is made (a hook raises right after the commit).  Nobody
+    repeats the command: the watcher's periodic sweep must find the RUNNING
+    session, give it exactly one task, and that task must go on ticking.
+    """
+
+    async def scenario() -> None:
+        app_pool, tech_pool = _pools(control_urls)
+        clock = ManualClock()
+        supervisor = RunnerSupervisor(app_pool, tech_pool, limits=MATRIX_LIMITS, clock=clock)
+        await supervisor.start()
+        await _ready(supervisor)
+        original_ensure = supervisor.ensure_task
+
+        def live_task_count(session_id: UUID) -> int:
+            return sum(
+                1
+                for task in asyncio.all_tasks()
+                if task.get_name() == f"runner-session-{session_id}" and not task.done()
+            )
+
+        try:
+            async with connected(control_urls.admin_dsn) as admin:
+                scenario_id = await _scenario_id(admin)
+
+                def lose_the_answer(session_id: UUID) -> None:
+                    raise RuntimeError("the answer was lost after the commit")
+
+                start_id = await _new_session(
+                    app_pool,
+                    scenario_id,
+                    "SYN-SWEEP-START",
+                    speed=1,
+                    limits=MATRIX_LIMITS,
+                )
+                supervisor.ensure_task = lose_the_answer
+                try:
+                    with pytest.raises(RuntimeError):
+                        await supervisor.start_session(start_id)
+                finally:
+                    supervisor.ensure_task = original_ensure
+                row = await _runner_row(admin, start_id)
+                assert row["runner_state"] == "RUNNING", row
+                assert start_id not in supervisor._tasks, "the start made its task despite the hook"
+
+                await _wait_until(
+                    lambda: start_id in supervisor._tasks,
+                    timeout=5.0,
+                    what="the periodic sweep to adopt the RUNNING start session",
+                )
+                await _wait_until(
+                    lambda: clock.pending_sleeps == 1,
+                    timeout=5.0,
+                    what="the swept start task to park on the manual clock",
+                )
+                assert live_task_count(start_id) == 1
+                await _assert_tasks(supervisor, {start_id}, what="after the lost start")
+                clock.advance(1.0)
+                await _wait_until_async(
+                    lambda: _sim_at_least(admin, start_id, 1000),
+                    timeout=5.0,
+                    what="the swept start task to tick",
+                )
+                assert live_task_count(start_id) == 1
+
+                resume_id = await _new_session(
+                    app_pool,
+                    scenario_id,
+                    "SYN-SWEEP-RESUME",
+                    speed=1,
+                    limits=MATRIX_LIMITS,
+                )
+                await supervisor.start_session(resume_id)
+                await _wait_until(
+                    lambda: resume_id in supervisor._tasks and clock.pending_sleeps == 2,
+                    timeout=5.0,
+                    what="the resume candidate running",
+                )
+                paused = await supervisor.pause_session(resume_id)
+                assert paused.state is RunnerStatus.OPERATOR_PAUSED
+                await _wait_until(
+                    lambda: resume_id not in supervisor._tasks and clock.pending_sleeps == 1,
+                    timeout=5.0,
+                    what="the paused resume candidate to have no task",
+                )
+                supervisor.ensure_task = lose_the_answer
+                try:
+                    with pytest.raises(RuntimeError):
+                        await supervisor.resume_session(resume_id)
+                finally:
+                    supervisor.ensure_task = original_ensure
+                row = await _runner_row(admin, resume_id)
+                assert row["runner_state"] == "RUNNING", row
+                assert resume_id not in supervisor._tasks, (
+                    "the resume made its task despite the hook"
+                )
+                await _wait_until(
+                    lambda: resume_id in supervisor._tasks,
+                    timeout=5.0,
+                    what="the periodic sweep to adopt the RUNNING resume session",
+                )
+                await _wait_until(
+                    lambda: clock.pending_sleeps == 2,
+                    timeout=5.0,
+                    what="the swept resume task to park on the manual clock",
+                )
+                assert live_task_count(resume_id) == 1
+                await _assert_tasks(supervisor, {start_id, resume_id}, what="after the lost resume")
+                clock.advance(1.0)
+                await _wait_until_async(
+                    lambda: _sim_at_least(admin, resume_id, 1000),
+                    timeout=5.0,
+                    what="the swept resume task to tick",
+                )
+                assert live_task_count(resume_id) == 1
+                assert live_task_count(start_id) == 1
+
+                # More than one sweep interval later still exactly one task each.
+                await asyncio.sleep(1.2)
+                assert live_task_count(start_id) == 1
+                assert live_task_count(resume_id) == 1
+                await _assert_tasks(
+                    supervisor, {start_id, resume_id}, what="after another sweep interval"
+                )
+        finally:
+            await supervisor.stop()
+            await app_pool.dispose()
+            await tech_pool.dispose()
+
+    _run(scenario())
+
+
+async def _sim_at_least(owner: asyncpg.Connection, session_id: UUID, sim_ms: int) -> bool:
+    value = await owner.fetchval(
+        "SELECT sim_ms FROM runner.runner_states WHERE session_id = $1", session_id
+    )
+    return value is not None and int(value) >= sim_ms
+
+
+# --------------------------------------------------------------------------------------
 # A damaged event cursor: cancel still works, speed is a conflict, one log line
 # --------------------------------------------------------------------------------------
 
