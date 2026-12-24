@@ -7,6 +7,10 @@ OWNERSHIP_BUSY_TIMEOUT_SECONDS = 20.0
 LOCK_CHECK_INTERVAL_SECONDS = 0.5
 LOCK_RETRY_INTERVAL_SECONDS = 1.0
 TASK_SWEEP_INTERVAL_SECONDS = 1.0
+# How long a command may wait for a cancelled session task before the rest of
+# that cleanup continues in the background.  The answer must not wait for a
+# database that stopped answering.
+TASK_CLEANUP_GRACE_SECONDS = 0.25
 CHECKPOINT_SCHEMA_VERSION = 1
 CONFIG_SCHEMA_VERSION = 1
 MAX_TIME_MS = 2_147_483_647

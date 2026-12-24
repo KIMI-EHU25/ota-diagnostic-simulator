@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Annotated, Any
@@ -23,6 +24,7 @@ from ota_sim.api import lab_reads, pagination, readiness, schemas, technician_re
 from ota_sim.api.errors import (
     COMMAND_RESULT_UNAVAILABLE_MESSAGE,
     MAX_REQUEST_BODY_BYTES,
+    REQUEST_TIMEOUT_MESSAGE,
     ApiError,
     RequestBodyLimitMiddleware,
     SafeApiMiddleware,
@@ -50,8 +52,13 @@ _PAYLOAD_TOO_LARGE_RESPONSE = {
     "model": schemas.ErrorEnvelope,
     "description": f"The request body exceeds the {MAX_REQUEST_BODY_BYTES}-byte limit.",
 }
+_REQUEST_TIMEOUT_RESPONSE = {
+    "model": schemas.ErrorEnvelope,
+    "description": REQUEST_TIMEOUT_MESSAGE,
+}
 
 _ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
+    408: _REQUEST_TIMEOUT_RESPONSE,
     413: _PAYLOAD_TOO_LARGE_RESPONSE,
     422: {
         "model": schemas.ErrorEnvelope,
@@ -201,28 +208,50 @@ def create_app(
 
         The command keeps its own 5 s transaction timeout. This outer limit covers
         the whole HTTP answer, including the session read through the technician pool
-        after the commit. If the change is stored but its answer cannot be read in
-        time, the request is 503 DATABASE_UNAVAILABLE and says that the result could
-        not be confirmed, the change may have been stored and repeating the command
-        is safe; the retry then returns the stored state as a 200 no-op. The same
-        message is used where a command certainly did not commit, so a client never
-        has to tell the two 503 cases apart.
+        after the commit. The read is a task: if the database freezes, the deadline
+        answers 503 without waiting for the read's cancellation to unwind; the one
+        per-session cleanup task waits for it in the background. The session task
+        cleanup is likewise bounded (see ``RunnerSupervisor._retire_task``). If the
+        change is stored but its answer cannot be read in time, the request is 503
+        DATABASE_UNAVAILABLE and says that the result could not be confirmed, the
+        change may have been stored and repeating the command is safe; the retry
+        then returns the stored state as a 200 no-op. The same message is used
+        where a command certainly did not commit, so a client never has to tell the
+        two 503 cases apart.
         """
 
+        deadline = time.monotonic() + COMMAND_ANSWER_TIMEOUT_SECONDS
         try:
-            async with asyncio.timeout(COMMAND_ANSWER_TIMEOUT_SECONDS):
-                await command
-                try:
-                    row = await technician_reads.get_session(technician_pool, session_id)
-                except Exception:
-                    raise unavailable() from None
-                if row is None:
-                    raise unavailable()
-                try:
-                    return session_out(row)
-                except Exception:
-                    raise unavailable() from None
+            await command
         except TimeoutError:
+            raise unavailable() from None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise unavailable()
+        read_task = asyncio.create_task(
+            technician_reads.get_session(technician_pool, session_id),
+            name=f"runner-answer-read-{session_id}",
+        )
+        try:
+            done, _ = await asyncio.wait({read_task}, timeout=remaining)
+        except asyncio.CancelledError:
+            runner.retire_command_task(session_id, read_task)
+            raise
+        if read_task not in done:
+            # Do not await the cancelled SQLAlchemy read: a frozen database must
+            # not hold the answer past its deadline.  One per-session cleanup
+            # task reaps the read and consumes its exception.
+            runner.retire_command_task(session_id, read_task)
+            raise unavailable()
+        try:
+            row = read_task.result()
+        except Exception:
+            raise unavailable() from None
+        if row is None:
+            raise unavailable()
+        try:
+            return session_out(row)
+        except Exception:
             raise unavailable() from None
 
     @asynccontextmanager
@@ -255,7 +284,7 @@ def create_app(
     @app.get(
         "/api/v1/health/live",
         response_model=schemas.LiveOut,
-        responses={413: _PAYLOAD_TOO_LARGE_RESPONSE},
+        responses={408: _REQUEST_TIMEOUT_RESPONSE, 413: _PAYLOAD_TOO_LARGE_RESPONSE},
         tags=["health"],
     )
     async def health_live() -> schemas.LiveOut:
@@ -266,7 +295,11 @@ def create_app(
     @app.get(
         "/api/v1/health/ready",
         response_model=schemas.ReadyOut,
-        responses={413: _PAYLOAD_TOO_LARGE_RESPONSE, 503: _ERROR_RESPONSES[503]},
+        responses={
+            408: _REQUEST_TIMEOUT_RESPONSE,
+            413: _PAYLOAD_TOO_LARGE_RESPONSE,
+            503: _ERROR_RESPONSES[503],
+        },
         tags=["health"],
     )
     async def health_ready() -> schemas.ReadyOut:

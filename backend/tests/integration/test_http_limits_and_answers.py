@@ -14,12 +14,19 @@ import contextlib
 import gzip
 import http.client
 import json
+import os
+import pathlib
 import re
+import signal
+import socket
+import subprocess
+import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
 from urllib.parse import urlsplit
+from uuid import UUID
 
 import asyncpg
 import httpx
@@ -62,6 +69,7 @@ SESSION_STATE_CONFLICT = (
 STORED_SESSION_LIMIT = "The stored-session limit is reached; nothing is stored."
 LIVE_SESSION_LIMIT = "The live-session limit is reached; the state is unchanged."
 PAYLOAD_TOO_LARGE = "The request body exceeds the 65536-byte limit."
+REQUEST_TIMEOUT = "The request body was not received within 10 seconds."
 
 EXPECTED_ANSWERS: dict[tuple[str, str], dict[str, str]] = {
     ("/api/v1/health/live", "get"): {
@@ -182,6 +190,10 @@ EXPECTED_ANSWERS: dict[tuple[str, str], dict[str, str]] = {
         "503": UNAVAILABLE,
     },
 }
+
+# The body-receive deadline exists on every route, exactly where the 413 does.
+for _answers in EXPECTED_ANSWERS.values():
+    _answers["408"] = REQUEST_TIMEOUT
 
 SUCCESS_SCHEMAS: dict[tuple[str, str], str] = {
     ("/api/v1/health/live", "get"): "LiveOut",
@@ -1014,6 +1026,9 @@ def test_openapi_documents_each_route_and_its_answer_statuses(
     assert {key for key, answers in EXPECTED_ANSWERS.items() if "413" in answers} == set(
         EXPECTED_ANSWERS
     )
+    assert {key for key, answers in EXPECTED_ANSWERS.items() if "408" in answers} == set(
+        EXPECTED_ANSWERS
+    )
     assert {key for key, answers in EXPECTED_ANSWERS.items() if "429" in answers} == (
         _LIVE_LIMIT_ROUTES
     )
@@ -1025,8 +1040,539 @@ def test_openapi_documents_each_route_and_its_answer_statuses(
         assert "state" in EXPECTED_ANSWERS[key]["409"]
     assert EXPECTED_ANSWERS[("/api/v1/vehicles", "post")]["409"] == "Resource already exists."
 
-    # 413 is the only new answer on the two health routes; readiness keeps its 503.
-    assert set(EXPECTED_ANSWERS[("/api/v1/health/live", "get")]) == {"200", "413"}
-    assert set(EXPECTED_ANSWERS[("/api/v1/health/ready", "get")]) == {"200", "413", "503"}
+    # The two health routes keep 503 only on readiness; every route documents 408.
+    assert set(EXPECTED_ANSWERS[("/api/v1/health/live", "get")]) == {"200", "408", "413"}
+    assert set(EXPECTED_ANSWERS[("/api/v1/health/ready", "get")]) == {
+        "200",
+        "408",
+        "413",
+        "503",
+    }
 
     assert MAX_REQUEST_BODY_BYTES == LIMIT
+
+
+# --------------------------------------------------------------------------------------
+# A body that never completes is bounded to 10 s from the start of the request
+# --------------------------------------------------------------------------------------
+
+
+def _incomplete_body_request(
+    base_url: str,
+    method: str,
+    path: str,
+    *,
+    mode: str,
+) -> dict[str, Any]:
+    """Send headers and an incomplete body on a raw socket; return the 408 answer."""
+
+    parsed = urlsplit(base_url)
+    assert parsed.hostname is not None and parsed.port is not None
+    body = b"x" * 20
+    connection = socket.create_connection((parsed.hostname, parsed.port), timeout=16.0)
+    connection.settimeout(15.0)
+    sender: threading.Thread | None = None
+    try:
+        head = (
+            f"{method} {path} HTTP/1.1\r\n"
+            f"Host: {parsed.hostname}:{parsed.port}\r\n"
+            "Content-Type: application/json\r\n"
+        )
+        if mode == "chunked":
+            head += "Transfer-Encoding: chunked\r\n"
+        else:
+            head += "Content-Length: 20\r\n"
+        head += "\r\n"
+        started = time.monotonic()
+        connection.sendall(head.encode("ascii"))
+        if mode == "none":
+            pass
+        elif mode == "trickle":
+
+            def trickle() -> None:
+                for byte in body:
+                    time.sleep(1.0)
+                    try:
+                        connection.sendall(bytes([byte]))
+                    except OSError:
+                        return
+
+            sender = threading.Thread(target=trickle, daemon=True)
+            sender.start()
+        else:
+            # A complete chunk, then the terminating zero-length chunk never comes.
+            connection.sendall(b"1\r\nx\r\n")
+
+        chunks: list[bytes] = []
+        while True:
+            chunk = connection.recv(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        elapsed = time.monotonic() - started
+        raw = b"".join(chunks)
+        header_bytes, _, response_body = raw.partition(b"\r\n\r\n")
+        lines = header_bytes.decode("iso-8859-1").split("\r\n")
+        status = int(lines[0].split()[1])
+        headers: dict[str, str] = {}
+        for line in lines[1:]:
+            if ":" in line:
+                name, value = line.split(":", 1)
+                headers[name.strip().lower()] = value.strip()
+        # The server must close this connection after the 408, not wait for a body.
+        connection.settimeout(1.0)
+        closed = connection.recv(1) == b""
+        return {
+            "status": status,
+            "headers": headers,
+            "body": response_body,
+            "elapsed": elapsed,
+            "closed": closed,
+        }
+    finally:
+        connection.close()
+        if sender is not None:
+            sender.join(timeout=2.0)
+
+
+def _assert_408(raw: dict[str, Any], label: str) -> None:
+    assert raw["status"] == 408, (label, raw)
+    assert 9.0 <= raw["elapsed"] < 12.0, (label, raw["elapsed"])
+    assert raw["headers"].get("connection", "").lower() == "close", (label, raw["headers"])
+    assert raw["headers"].get("content-type", "").startswith("application/json"), label
+    assert "x-request-id" in raw["headers"], label
+    assert raw["closed"] is True, (label, "the connection was not closed after 408")
+    body = json.loads(raw["body"])
+    assert set(body) == support.ERROR_FIELDS, (label, body)
+    assert body["code"] == "REQUEST_TIMEOUT", (label, body)
+    assert body["message"] == "The request body was not received within 10 seconds."
+    assert body["details"] == {}, (label, body)
+    assert body["request_id"] == raw["headers"]["x-request-id"], label
+
+
+def test_incomplete_request_bodies_answer_408_within_ten_seconds(
+    api_server: support.ApiServer, api_client: httpx.Client, db_urls: DatabaseUrls
+) -> None:
+    """Both routes, three incomplete-body shapes, all six answered 408 near 10 s."""
+
+    vehicle = support.create_vehicle(api_client)
+    scenario = support.scenario_id_by_slug(api_client, "healthy")
+    session = support.create_session(api_client, vehicle["id"], scenario, speed=60)
+    session_id = session["id"]
+    before_sessions = len(support.list_items(api_client, "/sessions"))
+    before_events = asyncio.run(
+        _owner_scalar(
+            db_urls.owner_dsn,
+            "SELECT count(*) FROM runner.session_events WHERE session_id = $1",
+            UUID(session_id),
+        )
+    )
+    cases = [
+        ("command-none", "POST", f"/api/v1/sessions/{session_id}/start", "none"),
+        ("command-trickle", "POST", f"/api/v1/sessions/{session_id}/start", "trickle"),
+        ("command-chunked", "POST", f"/api/v1/sessions/{session_id}/start", "chunked"),
+        ("create-none", "POST", "/api/v1/sessions", "none"),
+        ("create-trickle", "POST", "/api/v1/sessions", "trickle"),
+        ("create-chunked", "POST", "/api/v1/sessions", "chunked"),
+    ]
+    results: dict[str, dict[str, Any]] = {}
+    errors: list[tuple[str, BaseException]] = []
+
+    def run(label: str, method: str, path: str, mode: str) -> None:
+        try:
+            results[label] = _incomplete_body_request(api_server.base_url, method, path, mode=mode)
+        except BaseException as exc:
+            errors.append((label, exc))
+
+    threads = [threading.Thread(target=run, args=case, daemon=True) for case in cases]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=20.0)
+    assert not errors, errors
+    assert set(results) == {case[0] for case in cases}, results
+    for label, raw in results.items():
+        _assert_408(raw, label)
+
+    # The command has not begun: the session is still CREATED with only its create event.
+    assert api_client.get(f"/sessions/{session_id}").json()["runner_state"] == "CREATED"
+    after_events = asyncio.run(
+        _owner_scalar(
+            db_urls.owner_dsn,
+            "SELECT count(*) FROM runner.session_events WHERE session_id = $1",
+            UUID(session_id),
+        )
+    )
+    assert after_events == before_events, (before_events, after_events)
+    assert len(support.list_items(api_client, "/sessions")) == before_sessions
+
+
+async def _owner_scalar(dsn: str, query: str, *args: object) -> Any:
+    connection = await asyncpg.connect(dsn)
+    try:
+        return await connection.fetchval(query, *args)
+    finally:
+        await connection.close()
+
+
+def test_sigterm_ends_the_server_with_a_body_timeout_request_open(
+    db_urls: DatabaseUrls, tmp_path: Any
+) -> None:
+    # Its own database: the shared api_server fixture may already own the configured one.
+    database = support.derived_database_name(db_urls, "sigterm_body_timeout")
+    urls = db_urls.with_database(database)
+    support.drop_database(db_urls, database)
+    support.bootstrap_session_database(urls)
+    server = support.start_api_server(urls, tmp_path / "sigterm-body.log")
+    connection = socket.create_connection(
+        (urlsplit(server.base_url).hostname, urlsplit(server.base_url).port), timeout=16.0
+    )
+    try:
+        connection.sendall(
+            (
+                "POST /api/v1/sessions HTTP/1.1\r\n"
+                f"Host: {urlsplit(server.base_url).netloc}\r\n"
+                "Content-Type: application/json\r\n"
+                "Content-Length: 5\r\n\r\n"
+            ).encode("ascii")
+        )
+        time.sleep(0.4)  # the server has the incomplete request open
+        process = server.process
+        assert process is not None
+        started = time.monotonic()
+        process.send_signal(signal.SIGTERM)
+        try:
+            code = process.wait(timeout=15.0)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5.0)
+            raise AssertionError("SIGTERM did not end the server within 15 s") from None
+        elapsed = time.monotonic() - started
+        assert elapsed < 15.0, elapsed
+        assert code is not None
+    finally:
+        connection.close()
+        server.stop()
+        support.drop_database(db_urls, database)
+
+
+# --------------------------------------------------------------------------------------
+# A frozen PostgreSQL must not hold a command answer beyond ten seconds
+# --------------------------------------------------------------------------------------
+
+
+class _DatabaseFreezer:
+    """SIGSTOP every backend of this disposable cluster, and SIGCONT it again."""
+
+    def __init__(self, urls: DatabaseUrls) -> None:
+        self.urls = urls
+        self.data_dir = ""
+        self.pids: list[int] = []
+        self.frozen = False
+
+    async def prepare(self) -> None:
+        connection = await asyncpg.connect(self.urls.admin_dsn)
+        try:
+            data_dir = await connection.fetchval("SHOW data_directory")
+            backends = await connection.fetch(
+                "SELECT pid FROM pg_stat_activity WHERE pid <> pg_backend_pid()"
+            )
+        finally:
+            await connection.close()
+        self.data_dir = str(data_dir)
+        pids = {int(row["pid"]) for row in backends}
+        postmaster = pathlib.Path(self.data_dir) / "postmaster.pid"
+        if postmaster.is_file():
+            pids.add(int(postmaster.read_text().splitlines()[0]))
+        self.pids = sorted(pids)
+        assert self.pids, self.data_dir
+
+    def freeze(self) -> None:
+        for pid in self.pids:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGSTOP)
+        time.sleep(0.05)
+        self.frozen = True
+
+    def thaw(self) -> None:
+        if not self.frozen:
+            return
+        for pid in reversed(self.pids):
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGCONT)
+        time.sleep(0.05)
+        self.frozen = False
+
+
+async def _wait_for_lock_waiter(urls: DatabaseUrls, *, timeout: float = 6.0) -> None:
+    connection = await asyncpg.connect(urls.admin_dsn)
+    deadline = time.monotonic() + timeout
+    try:
+        while time.monotonic() < deadline:
+            waiting = await connection.fetchval(
+                "SELECT count(*) FROM pg_stat_activity "
+                "WHERE pid <> pg_backend_pid() AND wait_event_type = 'Lock' "
+                "AND query LIKE '%runner.runner_states%'"
+            )
+            if waiting:
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("the command never waited on the locked session row")
+    finally:
+        await connection.close()
+
+
+def test_every_command_answers_within_ten_seconds_when_the_database_freezes(
+    answer_database: DatabaseUrls,
+) -> None:
+    """Frozen before the command, while it waits for the row, and just after a commit.
+
+    All five commands run while PostgreSQL is stopped: each answers 503 in under
+    10 s, the rows and events do not change, and the same commands after the thaw
+    are 200 and store the right states.  A pause waiting on a held session row and
+    a pause frozen directly after its commit also answer in under 10 s after their
+    request started; the lingering task cleanup runs in one background task per
+    session.  After everything is thawed the stored state is right, a repeat is a
+    200 no-op, the session has exactly its one task when RUNNING, the cleanup set
+    is empty and no pool connection is checked out.
+    """
+
+    urls = answer_database
+
+    async def scenario() -> None:
+        from ota_sim.api.app import create_app
+        from ota_sim.runner import service as runner_service
+
+        app_pool = ApplicationPool(urls.app.render_as_string(hide_password=False))
+        tech_pool = TechnicianPool(urls.technician.render_as_string(hide_password=False))
+        runner = None
+        freezer = _DatabaseFreezer(urls)
+        original_pause_transaction = runner_service.pause_session_transaction
+        try:
+            base = load_settings()
+            settings = Settings(
+                app_database_url=urls.app.render_as_string(hide_password=False),
+                technician_database_url=urls.technician.render_as_string(hide_password=False),
+                limits=base.limits,
+            )
+            app = create_app(app_pool, tech_pool, settings)
+            runner = app.state.runner
+            runner._clock = ManualClock()
+            await runner.start()
+            await _wait_until(lambda: runner.ready, timeout=20.0, what="the runner ownership")
+
+            async with support.connected(urls.owner_dsn) as owner:
+                scenario_id = await owner.fetchval(
+                    "SELECT id FROM private.scenario_presets WHERE slug = 'healthy'"
+                )
+                vehicle_id = await owner.fetchval(
+                    "SELECT id FROM observed.vehicles WHERE synthetic_code = 'SYN-VEH-001'"
+                )
+                assert scenario_id is not None and vehicle_id is not None
+
+                async def new_session(speed: int | str = 120) -> uuid.UUID:
+                    return await writes.create_session(
+                        app_pool,
+                        vehicle_id=vehicle_id,
+                        scenario_id=scenario_id,
+                        target_version=TARGET_VERSION,
+                        seed=42,
+                        speed=speed,
+                    )
+
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://testserver",
+                    timeout=30.0,
+                ) as client:
+
+                    async def command(session_id: uuid.UUID, name: str) -> httpx.Response:
+                        if name == "speed":
+                            return await client.patch(
+                                f"/api/v1/sessions/{session_id}/speed", json={"speed": 30}
+                            )
+                        return await client.post(f"/api/v1/sessions/{session_id}/{name}")
+
+                    # Phase A: the database is frozen before all five commands run.
+                    ids = {name: await new_session() for name in COMMANDS}
+                    for name in ("pause", "resume", "cancel"):
+                        started = await client.post(f"/api/v1/sessions/{ids[name]}/start")
+                        assert started.status_code == 200, started.text[:300]
+                    paused = await client.post(f"/api/v1/sessions/{ids['resume']}/pause")
+                    assert paused.status_code == 200, paused.text[:300]
+                    before = await _runner_rows(owner, list(ids.values()))
+                    before_events = {sid: await _event_count(owner, sid) for sid in ids.values()}
+                    assert set(runner._tasks) == {ids["pause"], ids["cancel"]}
+
+                    await freezer.prepare()
+                    await _wait_until(
+                        lambda: app_pool.engine.pool.checkedout() == 0,
+                        timeout=10.0,
+                        what="connections returned before freezing the database",
+                    )
+                    freezer.freeze()
+                    try:
+
+                        async def timed(name: str) -> tuple[str, float, httpx.Response]:
+                            started_at = time.monotonic()
+                            response = await command(ids[name], name)
+                            return name, time.monotonic() - started_at, response
+
+                        outcomes = await asyncio.gather(*(timed(name) for name in COMMANDS))
+                    finally:
+                        freezer.thaw()
+                    for name, elapsed, response in outcomes:
+                        assert elapsed < 10.0, (name, elapsed)
+                        assert_error(response, 503, "DATABASE_UNAVAILABLE")
+                    assert await _runner_rows(owner, list(ids.values())) == before
+                    assert {
+                        sid: await _event_count(owner, sid) for sid in ids.values()
+                    } == before_events
+                    assert set(runner._tasks) == {ids["pause"], ids["cancel"]}
+
+                    expected_retry = {
+                        "start": ("RUNNING", 120),
+                        "pause": ("OPERATOR_PAUSED", 120),
+                        "resume": ("RUNNING", 120),
+                        "cancel": ("CANCELLED", 120),
+                        "speed": ("CREATED", 30),
+                    }
+                    for name in COMMANDS:
+                        response = await command(ids[name], name)
+                        assert response.status_code == 200, (name, response.text[:400])
+                        state, speed = expected_retry[name]
+                        assert response.json()["runner_state"] == state, (name, response.json())
+                        assert response.json()["speed"] == speed, (name, response.json())
+                    await _wait_until(
+                        lambda: set(runner._tasks) == {ids["start"], ids["resume"]},
+                        timeout=10.0,
+                        what="one task for the two RUNNING sessions after the retries",
+                    )
+
+                    # Phase B: frozen while a pause waits for a held session row.
+                    row_wait = await new_session()
+                    started = await client.post(f"/api/v1/sessions/{row_wait}/start")
+                    assert started.status_code == 200, started.text[:300]
+                    row_tx = owner.transaction()
+                    await row_tx.start()
+                    await owner.fetchval(
+                        "SELECT 1 FROM runner.runner_states WHERE session_id = $1 FOR UPDATE",
+                        row_wait,
+                    )
+                    before_row_wait = await _runner_rows(owner, [row_wait])
+                    command_started = time.monotonic()
+                    waiting_task = asyncio.create_task(
+                        client.post(f"/api/v1/sessions/{row_wait}/pause")
+                    )
+                    try:
+                        await _wait_for_lock_waiter(urls)
+                        await freezer.prepare()
+                        freezer.freeze()
+                        try:
+                            response = await waiting_task
+                        finally:
+                            freezer.thaw()
+                        elapsed = time.monotonic() - command_started
+                        assert elapsed < 10.0, elapsed
+                        assert_error(response, 503, "DATABASE_UNAVAILABLE")
+                    finally:
+                        with contextlib.suppress(Exception):
+                            await row_tx.rollback()
+                    assert await _runner_rows(owner, [row_wait]) == before_row_wait
+                    retried = await client.post(f"/api/v1/sessions/{row_wait}/pause")
+                    assert retried.status_code == 200, retried.text[:400]
+                    assert retried.json()["runner_state"] == "OPERATOR_PAUSED"
+                    assert row_wait not in runner._tasks
+
+                    # Phase C: frozen directly after a pause commits.
+                    after_commit = await new_session()
+                    started = await client.post(f"/api/v1/sessions/{after_commit}/start")
+                    assert started.status_code == 200, started.text[:300]
+                    await freezer.prepare()
+                    commit_done = asyncio.Event()
+                    continue_after_commit = asyncio.Event()
+
+                    async def pause_then_hook(*args: object, **kwargs: object) -> object:
+                        outcome = await original_pause_transaction(*args, **kwargs)
+                        commit_done.set()
+                        await continue_after_commit.wait()
+                        return outcome
+
+                    runner_service.pause_session_transaction = pause_then_hook
+                    row_tx = owner.transaction()
+                    await row_tx.start()
+                    await owner.fetchval(
+                        "SELECT 1 FROM runner.runner_states WHERE session_id = $1 FOR UPDATE",
+                        after_commit,
+                    )
+                    command_started = time.monotonic()
+                    commit_task = asyncio.create_task(
+                        client.post(f"/api/v1/sessions/{after_commit}/pause")
+                    )
+                    try:
+                        await asyncio.sleep(4.6)
+                        await row_tx.rollback()
+                        await asyncio.wait_for(commit_done.wait(), timeout=3.0)
+                        freezer.freeze()
+                        continue_after_commit.set()
+                        try:
+                            response = await commit_task
+                        finally:
+                            freezer.thaw()
+                        elapsed = time.monotonic() - command_started
+                        assert elapsed < 10.0, elapsed
+                        assert_error(response, 503, "DATABASE_UNAVAILABLE")
+                    finally:
+                        runner_service.pause_session_transaction = original_pause_transaction
+                    await _wait_until(
+                        lambda: not runner._cleanup_tasks and after_commit not in runner._tasks,
+                        timeout=10.0,
+                        what="the post-commit task cleanup to finish after the thaw",
+                    )
+                    row_after_commit = await _runner_rows(owner, [after_commit])
+                    assert row_after_commit[after_commit]["runner_state"] == "OPERATOR_PAUSED"
+                    assert row_after_commit[after_commit]["pause_reason"] == "OPERATOR"
+                    events = await _event_types(owner, [after_commit])
+                    assert events[after_commit].count("SESSION_PAUSED") == 1, events
+                    repeated = await client.post(f"/api/v1/sessions/{after_commit}/pause")
+                    assert repeated.status_code == 200, repeated.text[:500]
+                    assert repeated.json()["runner_state"] == "OPERATOR_PAUSED"
+                    assert after_commit not in runner._tasks
+
+                    assert set(runner._tasks) == {ids["start"], ids["resume"]}
+                    assert not runner._cleanup_tasks
+                    await _wait_until(
+                        lambda: (
+                            app_pool.engine.pool.checkedout() == 0
+                            and tech_pool.engine.pool.checkedout() == 0
+                        ),
+                        timeout=10.0,
+                        what="all connections returned after the commands",
+                    )
+                    assert _session_task_names() == {str(ids["start"]), str(ids["resume"])}
+        finally:
+            runner_service.pause_session_transaction = original_pause_transaction
+            freezer.thaw()
+            if runner is not None:
+                await runner.stop()
+            await app_pool.dispose()
+            await tech_pool.dispose()
+
+    asyncio.run(scenario())
+
+
+def _session_task_names() -> set[str]:
+    """Names of live runner-session tasks; the cleanup tasks have other names."""
+
+    return {
+        task.get_name().removeprefix("runner-session-")
+        for task in asyncio.all_tasks()
+        if task.get_name().startswith("runner-session-") and not task.done()
+    }
+
+
+async def _event_count(owner: asyncpg.Connection, session_id: uuid.UUID) -> int:
+    value = await owner.fetchval(
+        "SELECT count(*) FROM runner.session_events WHERE session_id = $1", session_id
+    )
+    return int(value)

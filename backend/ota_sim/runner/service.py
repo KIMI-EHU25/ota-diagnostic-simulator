@@ -16,6 +16,7 @@ from ota_sim.runner.clock import Clock, SystemClock
 from ota_sim.runner.config import (
     COMMAND_TIMEOUT_SECONDS,
     LOCK_CHECK_INTERVAL_SECONDS,
+    TASK_CLEANUP_GRACE_SECONDS,
     TASK_SWEEP_INTERVAL_SECONDS,
 )
 from ota_sim.runner.controls import (
@@ -101,6 +102,13 @@ class RunnerSupervisor:
         self._stop = asyncio.Event()
         self._supervisor_task: asyncio.Task[None] | None = None
         self._tasks: dict[UUID, asyncio.Task[None]] = {}
+        # At most one background cleanup task per session.  A command cancels
+        # its session task, waits a short bounded grace, then lets the rest of
+        # the cancellation finish here so a frozen database cannot hold the
+        # HTTP answer.
+        self._cleanup_tasks: dict[UUID, asyncio.Task[None]] = {}
+        self._cleanup_waiters: dict[UUID, set[asyncio.Task[object]]] = {}
+        self._cleanup_restart: set[UUID] = set()
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -229,7 +237,13 @@ class RunnerSupervisor:
         if not self.ready:
             return
         existing = self._tasks.get(session_id)
-        if existing is not None and not existing.done():
+        if existing is not None:
+            if not existing.done():
+                return
+            if self._tasks.get(session_id) is existing:
+                self._tasks.pop(session_id, None)
+        cleanup = self._cleanup_tasks.get(session_id)
+        if cleanup is not None and not cleanup.done():
             return
         task = asyncio.create_task(
             self._run_session(session_id), name=f"runner-session-{session_id}"
@@ -255,11 +269,17 @@ class RunnerSupervisor:
 
     async def _stop_all_tasks(self) -> None:
         tasks = list(self._tasks.values())
-        self._tasks.clear()
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        cleanups = list(self._cleanup_tasks.values())
+        if cleanups:
+            await asyncio.gather(*cleanups, return_exceptions=True)
+        self._tasks.clear()
+        self._cleanup_tasks.clear()
+        self._cleanup_waiters.clear()
+        self._cleanup_restart.clear()
 
     async def _best_effort_readback(self, session_id: UUID) -> None:
         with contextlib.suppress(BaseException):
@@ -536,7 +556,7 @@ class RunnerSupervisor:
                     limits=self.limits,
                 )
                 if outcome.changed:
-                    await self._cancel_task(session_id)
+                    await self._retire_task(session_id)
                     self._speed.reset(session_id)
                 return outcome.state
 
@@ -548,7 +568,7 @@ class RunnerSupervisor:
                     self.app_pool, session_id=session_id, owner_epoch=epoch
                 )
                 if outcome.state.state is RunnerStatus.CANCELLED:
-                    await self._cancel_task(session_id)
+                    await self._retire_task(session_id)
                     self._speed.reset(session_id)
                 return outcome.state
 
@@ -568,26 +588,128 @@ class RunnerSupervisor:
                     if outcome.state.state is RunnerStatus.RUNNING:
                         self._record_progress(session_id, outcome.state.speed, outcome.state.sim_ms)
                         # Fence the old speed out of the next tick, then give the
-                        # session a fresh waiting loop at the new interval.
-                        await self._cancel_task(session_id)
+                        # session a fresh waiting loop at the new interval.  A
+                        # frozen database can leave the old task's unwind in the
+                        # background; the cleanup gives the running session its
+                        # one new task when the old one has ended.
+                        await self._retire_task(session_id, restart=True)
                         self.ensure_task(session_id)
                     else:
                         # A speed change at the event budget ends the session; its
                         # old waiting task must not outlive the command.
-                        await self._cancel_task(session_id)
+                        await self._retire_task(session_id)
                 elif outcome.state.state is RunnerStatus.RUNNING:
                     # A retried no-op after a 503 must still have its one task.
                     self.ensure_task(session_id)
                 return outcome.state
 
     async def _cancel_task(self, session_id: UUID) -> None:
+        """Wait for this session's task to finish (used by tests and stop helpers)."""
+
+        task = self._tasks.get(session_id)
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        if task is not None and self._tasks.get(session_id) is task:
+            self._tasks.pop(session_id, None)
+        cleanup = self._cleanup_tasks.get(session_id)
+        if cleanup is not None and not cleanup.done():
+            with contextlib.suppress(BaseException):
+                await asyncio.shield(cleanup)
+
+    async def _retire_task(self, session_id: UUID, *, restart: bool = False) -> None:
+        """Cancel this session's task; put a slow unwind in the background.
+
+        A command may not wait for a task whose database call is stuck (for
+        example PostgreSQL frozen directly after the command committed).  The
+        task is cancelled and the command waits only a short bounded grace for
+        the normal case.  If it has not finished, at most one
+        ``runner-cleanup-<session>`` task waits for it and removes it when it
+        ends (the periodic sweep then gives a RUNNING session its one new task;
+        a speed change asks that cleanup to do the same promptly).  No
+        exception from the old task is lost: its own done callback logs it, and
+        the cleanup gathers with ``return_exceptions=True``.
+        """
+
         task = self._tasks.get(session_id)
         if task is None or task.done():
+            if task is not None and self._tasks.get(session_id) is task:
+                self._tasks.pop(session_id, None)
+            cleanup = self._cleanup_tasks.get(session_id)
+            if restart and (cleanup is None or cleanup.done()):
+                self.ensure_task(session_id)
             return
         task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-        if self._tasks.get(session_id) is task:
-            self._tasks.pop(session_id, None)
+        try:
+            await asyncio.wait({task}, timeout=TASK_CLEANUP_GRACE_SECONDS)
+        except asyncio.CancelledError:
+            self._add_cleanup_waiter(session_id, task, restart=restart)
+            raise
+        if task.done():
+            await asyncio.gather(task, return_exceptions=True)
+            if self._tasks.get(session_id) is task:
+                self._tasks.pop(session_id, None)
+            if restart:
+                self.ensure_task(session_id)
+            return
+        self._add_cleanup_waiter(session_id, task, restart=restart)
+
+    def retire_command_task(self, session_id: UUID, task: asyncio.Task[object]) -> None:
+        """Cancel a timed-out answer/read task and let the one cleanup task reap it."""
+
+        task.cancel()
+        self._add_cleanup_waiter(session_id, task)
+
+    def _add_cleanup_waiter(
+        self,
+        session_id: UUID,
+        task: asyncio.Task[object],
+        *,
+        restart: bool = False,
+    ) -> asyncio.Task[None]:
+        """Add work to the one background cleanup task allowed for this session."""
+
+        if restart:
+            self._cleanup_restart.add(session_id)
+        self._cleanup_waiters.setdefault(session_id, set()).add(task)
+        existing = self._cleanup_tasks.get(session_id)
+        if existing is not None and not existing.done():
+            return existing
+        cleanup_task = asyncio.create_task(
+            self._run_cleanup(session_id), name=f"runner-cleanup-{session_id}"
+        )
+        self._cleanup_tasks[session_id] = cleanup_task
+
+        def _cleanup_done(done: asyncio.Task[None], sid: UUID = session_id) -> None:
+            if self._cleanup_tasks.get(sid) is done:
+                self._cleanup_tasks.pop(sid, None)
+            if not done.cancelled():
+                with contextlib.suppress(BaseException):
+                    done.exception()
+
+        cleanup_task.add_done_callback(_cleanup_done)
+        return cleanup_task
+
+    async def _run_cleanup(self, session_id: UUID) -> None:
+        """Wait for every registered unwind of one session; then start one task if asked."""
+
+        try:
+            while True:
+                waiters = set(self._cleanup_waiters.get(session_id, set()))
+                if not waiters:
+                    break
+                await asyncio.gather(*waiters, return_exceptions=True)
+                self._cleanup_waiters.get(session_id, set()).difference_update(waiters)
+                if self._tasks.get(session_id) in waiters:
+                    self._tasks.pop(session_id, None)
+        finally:
+            self._cleanup_waiters.pop(session_id, None)
+            if self._cleanup_tasks.get(session_id) is asyncio.current_task():
+                self._cleanup_tasks.pop(session_id, None)
+            if session_id in self._cleanup_restart:
+                self._cleanup_restart.discard(session_id)
+                if self.ready:
+                    self.ensure_task(session_id)
 
     async def _current_state(self, session_id: UUID) -> str | None:
         try:
@@ -614,7 +736,7 @@ class RunnerSupervisor:
                 current = await self._current_state(session_id)
                 was_paused = current in {"OPERATOR_PAUSED", "RESTART_PAUSED"}
                 if was_paused:
-                    await self._cancel_task(session_id)
+                    await self._retire_task(session_id)
                 state = await resume_session_transaction(
                     self.app_pool,
                     session_id=session_id,

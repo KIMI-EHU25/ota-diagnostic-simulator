@@ -8,8 +8,10 @@ Logs may name the exception type, the request ID and the request path only.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
+import time
 import uuid
 from typing import Any
 
@@ -35,6 +37,8 @@ MAX_REQUEST_BODY_BYTES = 64 * 1024
 PAYLOAD_TOO_LARGE_MESSAGE = (
     f"The request body exceeds the 64 KiB ({MAX_REQUEST_BODY_BYTES}-byte) limit."
 )
+REQUEST_BODY_TIMEOUT_SECONDS = 10.0
+REQUEST_TIMEOUT_MESSAGE = "The request body was not received within 10 seconds."
 # A 503 from a control command cannot promise that nothing was stored: the commit
 # may have happened before its answer was lost. Other routes keep the default text.
 COMMAND_RESULT_UNAVAILABLE_MESSAGE = (
@@ -52,6 +56,7 @@ ERROR_MESSAGES: dict[str, str] = {
     "INTERNAL_ERROR": "An unexpected error occurred.",
     "METHOD_NOT_ALLOWED": "The method is not allowed for this resource.",
     "PAYLOAD_TOO_LARGE": PAYLOAD_TOO_LARGE_MESSAGE,
+    "REQUEST_TIMEOUT": REQUEST_TIMEOUT_MESSAGE,
 }
 
 _REQUEST_ID_HEADER = "X-Request-ID"
@@ -356,6 +361,11 @@ class RequestBodyLimitMiddleware:
     over the limit. An accepted body (at most the limit) is buffered and replayed to
     the application through a replacement ``receive``, so the route sees exactly the
     bytes that were counted. No submitted byte is echoed or logged.
+
+    The complete body is also bounded in time: at most 10 s from the start of the
+    request, including every small part and a chunked body that never ends. After
+    that the request answers 408 ``REQUEST_TIMEOUT`` with ``Connection: close``;
+    the route never runs (so a command has not begun and nothing is stored).
     """
 
     def __init__(self, app: ASGIApp) -> None:
@@ -370,11 +380,22 @@ class RequestBodyLimitMiddleware:
             details={"limit": MAX_REQUEST_BODY_BYTES},
         )
 
+    @staticmethod
+    def _timed_out() -> ApiError:
+        return ApiError(
+            408,
+            "REQUEST_TIMEOUT",
+            message=REQUEST_TIMEOUT_MESSAGE,
+            headers={"Connection": "close"},
+        )
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
 
+        started = time.monotonic()
+        deadline = started + REQUEST_BODY_TIMEOUT_SECONDS
         declared = _declared_content_length(scope.get("headers"))
         if declared is not None and declared > MAX_REQUEST_BODY_BYTES:
             raise self._too_large()
@@ -382,7 +403,13 @@ class RequestBodyLimitMiddleware:
         replay: list[Message] = []
         received = 0
         while True:
-            message = await receive()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise self._timed_out()
+            try:
+                message = await asyncio.wait_for(receive(), timeout=remaining)
+            except TimeoutError:
+                raise self._timed_out() from None
             if message["type"] != "http.request":
                 # A disconnect (or any other event) ends the read and is handed to the
                 # application unchanged after the body bytes already received.
