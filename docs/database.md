@@ -377,8 +377,14 @@ with `details: {"limit": 65536}` and a message naming the 65536-byte limit; body
 neither echoed nor logged. A body at the limit is replayed to the route unchanged.
 Compressed bodies are not unpacked: a gzip body is rejected as malformed JSON (422), and
 `Content-Encoding` alone is ignored. OpenAPI
-documents 413 on every API route, 429 on create/start/resume, and a 409 at the five
+documents 408 and 413 on every API route, 429 on create/start/resume, and a 409 at the five
 commands as the session-state conflict (not a duplicate resource).
+
+The complete body must arrive within **10 s from the start of the request**, on every
+route and across all its parts: a byte at a time or an endless chunked body does not
+extend the deadline. After it the request answers 408 `REQUEST_TIMEOUT` in the usual
+envelope with `Connection: close`; the route never runs, so a command has not begun and
+nothing is stored. SIGTERM ends the server within 15 s even with such a request open.
 
 ### A committed create whose response cannot be read
 
@@ -411,6 +417,15 @@ safe: it is now the unchanged/no-op
 200 answer and starts no second task (start/resume), while the stored pause, cancel or
 speed is already in effect. A command that cannot obtain an application connection is
 stopped by its 5 s transaction timeout before committing and also answers 503.
+
+Cancellation of a session task and of the technician read is bounded: the command waits
+only a short grace after cancelling its old task (`TASK_CLEANUP_GRACE_SECONDS`), and the
+read is awaited in its own task only until the answer deadline. Whatever is still
+unwinding — the old runner task, a stuck read — is reaped by **one background cleanup
+task per session**; its exception is consumed, no second runner task is made while it
+runs, the periodic sweep gives a running session its one task once it is gone, and
+`stop()` waits for the cleanup. A frozen PostgreSQL therefore still gets a 503 within
+10 s from the request start, and a retry after it thaws is a 200 no-op.
 
 ### Runner controls and recovery
 

@@ -173,6 +173,17 @@ the check fail, and the watcher notices that within a second.
   message saying the result could not be confirmed, the change may have been stored and
   repeating the command is safe. The change stands; repeating the command is a 200 no-op
   (start/resume creates no second task).
+- When the database itself stops answering, a command still answers within 10 s: the
+  old session task's cancellation and a stuck technician read continue in one background
+  cleanup task per session. Whatever they still have to clean up finishes there without
+  holding the answer; the task's exception is consumed, no second runner task is made,
+  the periodic sweep gives a RUNNING session its one task again afterwards, and `stop()`
+  waits for that cleanup. A retry after the database thaws is a 200 no-op with the
+  stored state.
+- An incomplete request body — none, a byte at a time, or chunked without an end — has
+  at most 10 s from the start of the request on every route. After that the answer is
+  408 `REQUEST_TIMEOUT` with `Connection: close`; the command has not begun and nothing
+  is stored. SIGTERM ends the server within 15 s even with such a request open.
 - A command that returns 503 after a lost answer may or may not have committed. Do not
   guess from the error: repeat the request. The state table makes the second answer final
   and no second task is created.

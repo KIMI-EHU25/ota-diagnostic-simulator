@@ -336,13 +336,23 @@ and reading stops at the first byte over. Oversized requests get 413
 `PAYLOAD_TOO_LARGE` with `details: {"limit": 65536}` in the usual error envelope, naming
 the limit, with no body content echoed or logged. Compressed bodies are not unpacked: a
 gzip body is rejected as malformed JSON (422), and `Content-Encoding` alone is ignored.
-A control command and its post-commit
-technician read share one 9 s answer deadline (`COMMAND_ANSWER_TIMEOUT_SECONDS`); its
-transaction keeps the 5 s `COMMAND_TIMEOUT_SECONDS`. If the change committed but the
-answer cannot be read, the request answers 503 `DATABASE_UNAVAILABLE` with "The result
-could not be confirmed; the change may have been stored. Repeating the command is
-safe."; the change stands and a retry is a safe no-op 200. Other routes keep the plain
-"The database is unavailable." text.
+The complete body must arrive within **10 s from the start of the request** on every
+route; a byte at a time or an endless chunked body does not extend that deadline. After
+it the request answers 408 `REQUEST_TIMEOUT` in the usual envelope with
+`Connection: close`; the route never runs (a command has not begun and nothing is
+stored). OpenAPI documents 408 wherever it documents 413, and SIGTERM ends the server
+within 15 s even with such a request open.
+
+A control command and its post-commit technician read share one 9 s answer deadline
+(`COMMAND_ANSWER_TIMEOUT_SECONDS`); its transaction keeps the 5 s
+`COMMAND_TIMEOUT_SECONDS`. Cancelling a session task or the technician read is bounded
+by a short grace and the rest of the unwind continues in **one background cleanup task
+per session**, so a database that stops answering cannot hold the HTTP answer; the
+periodic sweep later gives a running session its one task again, and `stop()` waits for
+that cleanup. If the change committed but the answer cannot be read, the request
+answers 503 `DATABASE_UNAVAILABLE` with "The result could not be confirmed; the change
+may have been stored. Repeating the command is safe."; the change stands and a retry
+is a safe no-op 200. Other routes keep the plain "The database is unavailable." text.
 
 ## Version numbers
 
