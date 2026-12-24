@@ -199,3 +199,20 @@ by a read-back and a short pause while the lock watcher decides whether ownershi
 The database and runner-state pools and the lock connection are described in
 [docs/database.md](database.md); the operator procedure is in
 [docs/runner-recovery.md](runner-recovery.md).
+
+## Version numbers
+
+Six numbers describe different things and do not have to be equal.
+
+| Number | Value | Changes when |
+|---|---|---|
+| Release of the repository | `v0.2.0-beta.1` | a state is published |
+| Python distribution, frontend package | `0.2.0b1`, `0.2.0-beta.1` | with each release |
+| Diagnostic engine (`ENGINE_VERSION`) | `0.1.0` | equal reports could lead to another conclusion |
+| Diagnostic policy | `1.0.0` | a rule or a threshold changes |
+| Recording format | `ota-recording/1` | the structure of the recorded files changes |
+| Database schema | `0003_runner_recovery` | a migration is added |
+
+Sessions and recordings store the engine version to say which rules judged them. Storing and
+restoring the state for recovery changed no conclusion: the batch run and the recording are
+byte for byte the same as before. So the engine keeps its number and the recording stays valid.

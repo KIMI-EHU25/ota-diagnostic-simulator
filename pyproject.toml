@@ -4,10 +4,12 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ota-diagnostic-simulator"
-version = "0.1.0"
+version = "0.2.0b1"
 description = "Deterministic core for a synthetic OTA update diagnostic simulator."
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "Honghao (Kimi) Hu" }]
 dependencies = [
     "alembic==1.20.1",
