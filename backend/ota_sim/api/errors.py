@@ -29,6 +29,14 @@ from ota_sim.persistence.errors import (
 
 logger = logging.getLogger("ota_sim.api")
 
+# DAT-06 also bounds request bodies. Every HTTP route, including a route without a
+# body, refuses a body larger than this many bytes.
+MAX_REQUEST_BODY_BYTES = 64 * 1024
+PAYLOAD_TOO_LARGE_MESSAGE = (
+    f"The request body exceeds the 64 KiB ({MAX_REQUEST_BODY_BYTES}-byte) limit."
+)
+
+
 ERROR_MESSAGES: dict[str, str] = {
     "NOT_FOUND": "The requested resource was not found.",
     "VALIDATION_ERROR": "The request is invalid.",
@@ -37,6 +45,7 @@ ERROR_MESSAGES: dict[str, str] = {
     "SCHEMA_MISMATCH": "The database schema is not at the expected revision.",
     "INTERNAL_ERROR": "An unexpected error occurred.",
     "METHOD_NOT_ALLOWED": "The method is not allowed for this resource.",
+    "PAYLOAD_TOO_LARGE": PAYLOAD_TOO_LARGE_MESSAGE,
 }
 
 _REQUEST_ID_HEADER = "X-Request-ID"
@@ -294,15 +303,104 @@ class SafeApiMiddleware:
             if response_started:
                 _log_failure(request_id, scope, exc)
                 raise
+            if isinstance(exc, ApiError):
+                details: dict[str, Any] | None = exc.details
+                headers = exc.headers
+            else:
+                details = None
+                headers = None
             status, code, message = _classify(exc)
-            _log_failure(request_id, scope, exc)
+            # An expected client error raised by a middleware (the body limit) is not
+            # an unexpected failure; every other exception is still logged safely.
+            if not isinstance(exc, ApiError) or exc.status_code >= 500:
+                _log_failure(request_id, scope, exc)
             response = error_response(
                 status,
                 code,
                 request_id=request_id,
                 message=message,
+                details=details,
+                headers=headers,
             )
             await response(scope, receive, send_with_request_id)
+
+
+def _declared_content_length(headers: object) -> int | None:
+    """The one declared Content-Length, or None when absent, ambiguous or malformed."""
+
+    values: set[bytes] = set()
+    for name, value in headers or ():
+        if name.lower() == b"content-length":
+            values.add(value.strip())
+    if len(values) != 1:
+        return None
+    raw = next(iter(values))
+    if not raw.isdigit():
+        return None
+    return int(raw)
+
+
+class RequestBodyLimitMiddleware:
+    """Refuse a request body over ``MAX_REQUEST_BODY_BYTES`` on every HTTP route.
+
+    This is a pure ASGI middleware so that it also covers routes without a body and
+    routes that never read one. The declared ``Content-Length`` is checked before any
+    byte of the body is read; a missing, ambiguous or too-small declaration does not
+    help, because every received byte is counted and reading stops at the first byte
+    over the limit. An accepted body (at most the limit) is buffered and replayed to
+    the application through a replacement ``receive``, so the route sees exactly the
+    bytes that were counted. No submitted byte is echoed or logged.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    @staticmethod
+    def _too_large() -> ApiError:
+        return ApiError(
+            413,
+            "PAYLOAD_TOO_LARGE",
+            message=PAYLOAD_TOO_LARGE_MESSAGE,
+            details={"limit": MAX_REQUEST_BODY_BYTES},
+        )
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        declared = _declared_content_length(scope.get("headers"))
+        if declared is not None and declared > MAX_REQUEST_BODY_BYTES:
+            raise self._too_large()
+
+        replay: list[Message] = []
+        received = 0
+        while True:
+            message = await receive()
+            if message["type"] != "http.request":
+                # A disconnect (or any other event) ends the read and is handed to the
+                # application unchanged after the body bytes already received.
+                replay.append(message)
+                break
+            received += len(message.get("body", b""))
+            if received > MAX_REQUEST_BODY_BYTES:
+                raise self._too_large()
+            replay.append(message)
+            if not message.get("more_body", False):
+                break
+
+        position = 0
+
+        async def replay_receive() -> Message:
+            nonlocal position
+            if position < len(replay):
+                message = replay[position]
+                position += 1
+                return message
+            # The body is complete; anything later is the real connection state.
+            return await receive()
+
+        await self.app(scope, replay_receive, send)
 
 
 def install_exception_handlers(app: FastAPI) -> None:

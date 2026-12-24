@@ -14,3 +14,6 @@ MAX_TIME_MS = 2_147_483_647
 LIMIT_LOCK_KEY = 0x4F54415F4C494D49  # "OTA_LIMI"
 # Every control command is bounded: a pool wait or a stuck task cannot hold an API answer.
 COMMAND_TIMEOUT_SECONDS = 5.0
+# The HTTP answer also reads the session through the technician pool after the commit;
+# the whole command, with that read, answers within 10 s.
+COMMAND_ANSWER_TIMEOUT_SECONDS = 9.0

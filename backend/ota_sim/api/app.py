@@ -8,8 +8,9 @@ A POST response is read back through the technician view.
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Annotated, Any
 from uuid import UUID
@@ -20,13 +21,16 @@ from sqlalchemy.exc import DisconnectionError, InterfaceError, OperationalError
 from ota_sim import ENGINE_VERSION
 from ota_sim.api import lab_reads, pagination, readiness, schemas, technician_reads, writes
 from ota_sim.api.errors import (
+    MAX_REQUEST_BODY_BYTES,
     ApiError,
+    RequestBodyLimitMiddleware,
     SafeApiMiddleware,
     install_exception_handlers,
 )
 from ota_sim.api.pagination import InvalidCursor, ScenarioCursor, SessionCursor, VehicleCursor
 from ota_sim.persistence.pools import ApplicationPool, TechnicianPool, create_pools
 from ota_sim.persistence.settings import Settings, load_settings
+from ota_sim.runner.config import COMMAND_ANSWER_TIMEOUT_SECONDS
 from ota_sim.runner.db import ConnectionLayerError
 from ota_sim.runner.service import RunnerSupervisor, RunnerUnavailable
 from ota_sim.runner.store import (
@@ -41,7 +45,13 @@ from ota_sim.runner.store import (
 # mid-command raises a SQLAlchemy DBAPI error rather than ConnectionLayerError.
 _COMMAND_DB_ERRORS = (OperationalError, InterfaceError, DisconnectionError)
 
+_PAYLOAD_TOO_LARGE_RESPONSE = {
+    "model": schemas.ErrorEnvelope,
+    "description": f"The request body exceeds the {MAX_REQUEST_BODY_BYTES}-byte limit.",
+}
+
 _ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
+    413: _PAYLOAD_TOO_LARGE_RESPONSE,
     422: {
         "model": schemas.ErrorEnvelope,
         "description": "Malformed input, bad cursor or a reference that does not exist.",
@@ -53,15 +63,29 @@ _ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
     },
 }
 
+# A 409 from POST /vehicles is a duplicate resource; a 409 from a control command is
+# the session state. The two must not share their documented meaning.
+_RESOURCE_ALREADY_EXISTS = "Resource already exists."
+_SESSION_STATE_CONFLICT = (
+    "The session state does not allow this command; details name the state and allowed commands."
+)
+_STORED_SESSION_LIMIT = "The stored-session limit is reached; nothing is stored."
+_LIVE_SESSION_LIMIT = "The live-session limit is reached; the state is unchanged."
+
 
 def _responses(
-    *, not_found: bool = False, conflict: bool = False
+    *,
+    not_found: bool = False,
+    conflict: str | None = None,
+    limit: str | None = None,
 ) -> dict[int | str, dict[str, Any]]:
     responses = dict(_ERROR_RESPONSES)
     if not_found:
         responses[404] = {"model": schemas.ErrorEnvelope, "description": "Resource not found."}
-    if conflict:
-        responses[409] = {"model": schemas.ErrorEnvelope, "description": "Resource already exists."}
+    if conflict is not None:
+        responses[409] = {"model": schemas.ErrorEnvelope, "description": conflict}
+    if limit is not None:
+        responses[429] = {"model": schemas.ErrorEnvelope, "description": limit}
     return responses
 
 
@@ -167,6 +191,32 @@ def create_app(
     def unavailable() -> ApiError:
         return ApiError(503, "DATABASE_UNAVAILABLE")
 
+    async def command_answer(command: Awaitable[Any], session_id: UUID) -> schemas.SessionOut:
+        """Await one control command and its technician read under one answer deadline.
+
+        The command keeps its own 5 s transaction timeout. This outer limit covers
+        the whole HTTP answer, including the session read through the technician pool
+        after the commit. If the change is stored but its answer cannot be read in
+        time, the request is 503 DATABASE_UNAVAILABLE; every control command is safe
+        to retry, and the retry then returns the stored state as a 200 no-op.
+        """
+
+        try:
+            async with asyncio.timeout(COMMAND_ANSWER_TIMEOUT_SECONDS):
+                await command
+                try:
+                    row = await technician_reads.get_session(technician_pool, session_id)
+                except Exception:
+                    raise unavailable() from None
+                if row is None:
+                    raise unavailable()
+                try:
+                    return session_out(row)
+                except Exception:
+                    raise unavailable() from None
+        except TimeoutError:
+            raise unavailable() from None
+
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         await runner.start()
@@ -189,9 +239,17 @@ def create_app(
     app.state.technician_pool = technician_pool
     app.state.runner = runner
     install_exception_handlers(app)
+    # Added first, so SafeApiMiddleware wraps it: the request ID and the envelope are
+    # owned by SafeApiMiddleware, and the body limit covers every HTTP route.
+    app.add_middleware(RequestBodyLimitMiddleware)
     app.add_middleware(SafeApiMiddleware)
 
-    @app.get("/api/v1/health/live", response_model=schemas.LiveOut, tags=["health"])
+    @app.get(
+        "/api/v1/health/live",
+        response_model=schemas.LiveOut,
+        responses={413: _PAYLOAD_TOO_LARGE_RESPONSE},
+        tags=["health"],
+    )
     async def health_live() -> schemas.LiveOut:
         """200 while the process runs, with or without a database."""
 
@@ -200,7 +258,7 @@ def create_app(
     @app.get(
         "/api/v1/health/ready",
         response_model=schemas.ReadyOut,
-        responses={503: _ERROR_RESPONSES[503]},
+        responses={413: _PAYLOAD_TOO_LARGE_RESPONSE, 503: _ERROR_RESPONSES[503]},
         tags=["health"],
     )
     async def health_ready() -> schemas.ReadyOut:
@@ -254,7 +312,7 @@ def create_app(
         "/api/v1/vehicles",
         response_model=schemas.VehicleOut,
         status_code=201,
-        responses=_responses(conflict=True),
+        responses=_responses(conflict=_RESOURCE_ALREADY_EXISTS),
         tags=["vehicles"],
     )
     async def create_vehicle(request: Request, body: schemas.VehicleCreate) -> schemas.VehicleOut:
@@ -342,7 +400,7 @@ def create_app(
         "/api/v1/sessions",
         response_model=schemas.SessionOut,
         status_code=201,
-        responses=_responses(),
+        responses=_responses(limit=_STORED_SESSION_LIMIT),
         tags=["sessions"],
     )
     async def create_session(request: Request, body: schemas.SessionCreate) -> schemas.SessionOut:
@@ -366,13 +424,17 @@ def create_app(
     @app.post(
         "/api/v1/sessions/{session_id}/start",
         response_model=schemas.SessionOut,
-        responses=_responses(not_found=True, conflict=True),
+        responses=_responses(
+            not_found=True,
+            conflict=_SESSION_STATE_CONFLICT,
+            limit=_LIVE_SESSION_LIMIT,
+        ),
         tags=["sessions"],
     )
     async def start_session(session_id: UUID, request: Request) -> schemas.SessionOut:
         _check_query(request, frozenset())
         try:
-            await runner.start_session(session_id)
+            return await command_answer(runner.start_session(session_id), session_id)
         except SessionNotFound:
             raise ApiError.not_found() from None
         except StateUnreadable:
@@ -397,22 +459,20 @@ def create_app(
             *_COMMAND_DB_ERRORS,
             StaleOwner,
             RunnerUnavailable,
-            TimeoutError,
             ConnectionLayerError,
         ):
             raise unavailable() from None
-        return await session_response(session_id)
 
     @app.post(
         "/api/v1/sessions/{session_id}/pause",
         response_model=schemas.SessionOut,
-        responses=_responses(not_found=True, conflict=True),
+        responses=_responses(not_found=True, conflict=_SESSION_STATE_CONFLICT),
         tags=["sessions"],
     )
     async def pause_session(session_id: UUID, request: Request) -> schemas.SessionOut:
         _check_query(request, frozenset())
         try:
-            await runner.pause_session(session_id)
+            return await command_answer(runner.pause_session(session_id), session_id)
         except SessionNotFound:
             raise ApiError.not_found() from None
         except SessionConflict as error:
@@ -421,22 +481,24 @@ def create_app(
             *_COMMAND_DB_ERRORS,
             StaleOwner,
             RunnerUnavailable,
-            TimeoutError,
             ConnectionLayerError,
         ):
             raise unavailable() from None
-        return await session_response(session_id)
 
     @app.post(
         "/api/v1/sessions/{session_id}/resume",
         response_model=schemas.SessionOut,
-        responses=_responses(not_found=True, conflict=True),
+        responses=_responses(
+            not_found=True,
+            conflict=_SESSION_STATE_CONFLICT,
+            limit=_LIVE_SESSION_LIMIT,
+        ),
         tags=["sessions"],
     )
     async def resume_session(session_id: UUID, request: Request) -> schemas.SessionOut:
         _check_query(request, frozenset())
         try:
-            await runner.resume_session(session_id)
+            return await command_answer(runner.resume_session(session_id), session_id)
         except SessionNotFound:
             raise ApiError.not_found() from None
         except SessionConflict as error:
@@ -447,22 +509,20 @@ def create_app(
             *_COMMAND_DB_ERRORS,
             StaleOwner,
             RunnerUnavailable,
-            TimeoutError,
             ConnectionLayerError,
         ):
             raise unavailable() from None
-        return await session_response(session_id)
 
     @app.post(
         "/api/v1/sessions/{session_id}/cancel",
         response_model=schemas.SessionOut,
-        responses=_responses(not_found=True, conflict=True),
+        responses=_responses(not_found=True, conflict=_SESSION_STATE_CONFLICT),
         tags=["sessions"],
     )
     async def cancel_session(session_id: UUID, request: Request) -> schemas.SessionOut:
         _check_query(request, frozenset())
         try:
-            await runner.cancel_session(session_id)
+            return await command_answer(runner.cancel_session(session_id), session_id)
         except SessionNotFound:
             raise ApiError.not_found() from None
         except SessionConflict as error:
@@ -471,16 +531,14 @@ def create_app(
             *_COMMAND_DB_ERRORS,
             StaleOwner,
             RunnerUnavailable,
-            TimeoutError,
             ConnectionLayerError,
         ):
             raise unavailable() from None
-        return await session_response(session_id)
 
     @app.patch(
         "/api/v1/sessions/{session_id}/speed",
         response_model=schemas.SessionOut,
-        responses=_responses(not_found=True, conflict=True),
+        responses=_responses(not_found=True, conflict=_SESSION_STATE_CONFLICT),
         tags=["sessions"],
     )
     async def set_session_speed(
@@ -488,7 +546,7 @@ def create_app(
     ) -> schemas.SessionOut:
         _check_query(request, frozenset())
         try:
-            await runner.set_speed(session_id, body.speed)
+            return await command_answer(runner.set_speed(session_id, body.speed), session_id)
         except SessionNotFound:
             raise ApiError.not_found() from None
         except SessionConflict as error:
@@ -497,11 +555,9 @@ def create_app(
             *_COMMAND_DB_ERRORS,
             StaleOwner,
             RunnerUnavailable,
-            TimeoutError,
             ConnectionLayerError,
         ):
             raise unavailable() from None
-        return await session_response(session_id)
 
     return app
 
