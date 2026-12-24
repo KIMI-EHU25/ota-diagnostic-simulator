@@ -1001,11 +1001,24 @@ def test_public_files_have_no_internal_process_vocabulary():
         "backend/ota_sim/composition/headless.py",
         "backend/tests/test_environment.py",
     ]
-    forbidden = re.compile(r"\b(Worker|Manager|R01|ledger)\b")
+    # Public documentation and tests describe behavior, not an internal process, a
+    # round name, a task note or an evidence directory.  Async task objects in the
+    # code are ordinary program vocabulary and are not what this scan is about.
+    process_words = re.compile(
+        r"\b(Worker|Manager|R1[0-9]|ledger)\b|\.handoff|to_worker|from_worker"
+    )
+    task_notes = re.compile(r"task's clarification|this task|the assignment|clarification")
+    files += [
+        str(path.relative_to(ROOT))
+        for path in sorted((ROOT / "backend" / "tests").rglob("*.py"))
+        if path.name != "test_edge_regressions.py"
+    ]
+    files += [str(path.relative_to(ROOT)) for path in sorted((ROOT / "docs").glob("*.md"))]
     for relative in files:
         text = (ROOT / relative).read_text(encoding="utf-8")
-        match = forbidden.search(text)
-        assert match is None, (relative, match.group(0) if match else "")
+        for forbidden in (process_words, task_notes):
+            match = forbidden.search(text)
+            assert match is None, (relative, match.group(0) if match else "")
 
 
 def test_document_claims_match_what_is_actually_checked():

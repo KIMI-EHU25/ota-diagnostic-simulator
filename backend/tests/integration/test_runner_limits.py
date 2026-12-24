@@ -4,9 +4,8 @@ Every test here runs against a disposable database derived from the configured t
 database, so the tests may start and stop their own API server with small limit
 overrides and drive the store directly with a deterministic tick loop.
 
-The event-row rule under test is the one written down in the task's clarification:
-a living session never has only the reserved final row left, so limit N with last
-event number L means:
+The event-row rule under test is: a living session never has only the reserved final
+row left, so limit N with last event number L means:
 
 * a tick executes only if all its events fit up to N - 1;
 * if a tick or a command (including start, pause, resume, a speed change, a restart
@@ -27,7 +26,7 @@ import json
 import time
 from collections import Counter
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
@@ -55,6 +54,7 @@ from ota_sim.runner.ownership import take_over
 from ota_sim.runner.state import RunnerStatus
 from ota_sim.runner.store import (
     LimitExceeded,
+    TickRejected,
     commit_next_tick,
     load_runtime,
     mark_restart_paused,
@@ -180,6 +180,40 @@ async def _database_snapshot(urls: DatabaseUrls) -> dict[str, str]:
 
     async with connected(urls.owner_dsn) as connection:
         return await support.snapshot_tables(connection)
+
+
+@contextlib.asynccontextmanager
+async def _slow_state_transition(
+    urls: DatabaseUrls, *, name: str, when: str, seconds: float = 0.5
+) -> AsyncIterator[None]:
+    """Delay one runner-state transition after its transaction has counted live sessions.
+
+    A BEFORE UPDATE trigger on runner.runner_states sleeps only for the transition under
+    test.  It is installed after the limit edge has been arranged and before the
+    concurrent commands start; trigger and function are always dropped in ``finally``.
+    The live count runs before the UPDATE, so without the transaction-scoped limit
+    advisory lock every command that counted before the first commit also passes the
+    limit and reaches its delayed UPDATE; with the lock only the first one commits.
+    """
+
+    function = f"private.ota_test_{name}_sleep"
+    trigger = f"ota_test_{name}_sleep"
+    async with connected(urls.admin_dsn) as admin:
+        await admin.execute(
+            f"CREATE OR REPLACE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS "
+            f"$$ BEGIN PERFORM pg_sleep({seconds}); RETURN NEW; END $$"
+        )
+        await admin.execute(f"DROP TRIGGER IF EXISTS {trigger} ON runner.runner_states")
+        await admin.execute(
+            f"CREATE TRIGGER {trigger} BEFORE UPDATE ON runner.runner_states FOR EACH ROW "
+            f"WHEN ({when}) EXECUTE FUNCTION {function}()"
+        )
+    try:
+        yield
+    finally:
+        async with connected(urls.admin_dsn) as admin:
+            await admin.execute(f"DROP TRIGGER IF EXISTS {trigger} ON runner.runner_states")
+            await admin.execute(f"DROP FUNCTION IF EXISTS {function}()")
 
 
 # --------------------------------------------------------------------------------------
@@ -636,9 +670,7 @@ def test_telemetry_limit_at_the_limit_rejects_the_next_sample_without_running_th
             assert before["runner"]["last_event_id"] == 8
             assert before["runner"]["runner_state"] == "RUNNING"
 
-            started_at = datetime.now(UTC)
             written = await commit_next_tick(pool, runtime, limits=limits)
-            finished_at = datetime.now(UTC)
             assert written.finished is True
             assert written.last_event_id == 9
 
@@ -672,8 +704,9 @@ def test_telemetry_limit_at_the_limit_rejects_the_next_sample_without_running_th
                 limit=4,
                 observed_outcome="UNCONFIRMED",
             )
-            assert started_at - timedelta(seconds=5) <= after["events"][-1]["recorded_at"]
-            assert after["events"][-1]["recorded_at"] <= finished_at + timedelta(seconds=5)
+            # recorded_at is only the UTC start time of the writing transaction, not an
+            # ordering key: it is checked to be a UTC datetime, never compared to a
+            # wall-clock reading taken around the call.
 
             # PENDING becomes UNCONFIRMED; no failure is invented and no SESSION_FINISHED
             # is written beside the limit event.
@@ -2934,9 +2967,17 @@ def test_twenty_parallel_starts_at_the_edge_start_exactly_the_limit(
                     snapshot["runner"]["runner_state"] == "CREATED" for snapshot in before.values()
                 )
 
-                responses = await asyncio.gather(
-                    *(client.post(f"/sessions/{session_id}/start") for session_id in candidates)
-                )
+                # Delay CREATED -> RUNNING after the transaction's live count. Without the
+                # limit advisory lock every concurrent start counts 1 before any of these
+                # UPDATEs commits, so more than one is accepted and the edge is not safe.
+                async with _slow_state_transition(
+                    limits_urls,
+                    name="twenty_starts_edge",
+                    when="OLD.runner_state = 'CREATED' AND NEW.runner_state = 'RUNNING'",
+                ):
+                    responses = await asyncio.gather(
+                        *(client.post(f"/sessions/{session_id}/start") for session_id in candidates)
+                    )
                 accepted = [response for response in responses if response.status_code == 200]
                 refused = [response for response in responses if response.status_code == 429]
                 assert len(accepted) == 1, [
@@ -3054,9 +3095,23 @@ def test_twenty_parallel_resumes_at_the_edge_resume_exactly_one(
                     session_id: await _read_session(pool, UUID(session_id))
                     for session_id in paused_ids
                 }
-                responses = await asyncio.gather(
-                    *(client.post(f"/sessions/{session_id}/resume") for session_id in paused_ids)
-                )
+                # Delay the paused -> RUNNING update after the transaction's live count.
+                # Without the limit advisory lock every concurrent resume counts 1 before
+                # any of these UPDATEs commits, so more than one is accepted.
+                async with _slow_state_transition(
+                    limits_urls,
+                    name="twenty_resumes_edge",
+                    when=(
+                        "OLD.runner_state IN ('OPERATOR_PAUSED', 'RESTART_PAUSED') "
+                        "AND NEW.runner_state = 'RUNNING'"
+                    ),
+                ):
+                    responses = await asyncio.gather(
+                        *(
+                            client.post(f"/sessions/{session_id}/resume")
+                            for session_id in paused_ids
+                        )
+                    )
                 accepted = [response for response in responses if response.status_code == 200]
                 refused = [response for response in responses if response.status_code == 429]
                 assert len(accepted) == 1, [
@@ -3107,6 +3162,81 @@ def test_twenty_parallel_resumes_at_the_edge_resume_exactly_one(
 
 
 # --------------------------------------------------------------------------------------
+# A stale runtime cannot commit a tick after a speed change
+# --------------------------------------------------------------------------------------
+
+
+def test_a_stale_runtime_cannot_tick_after_a_speed_change(limits_urls: DatabaseUrls) -> None:
+    """A runtime loaded before a speed change cannot commit a tick at its old speed.
+
+    ``commit_next_tick`` compares the stored runner row's speed with the runtime's
+    speed before planning writes, and the conditional reservation in ``_reserve``
+    repeats the speed predicate in its UPDATE. Together they reject a runtime that
+    became stale when ``set_speed_transaction`` committed a new speed: with either
+    check alone the other still refuses the tick, and without both the old runtime's
+    tick would commit at the speed the row no longer has. A runtime loaded after the
+    change carries the stored speed and ticks normally.
+    """
+
+    async def scenario() -> None:
+        async with _app_pool(limits_urls) as pool:
+            session_id, epoch, stale_runtime = await _started_session(pool, speed=60)
+            assert stale_runtime.speed == 60
+            stale_sim_ms = stale_runtime.runner.sim_ms
+
+            changed = await set_speed_transaction(
+                pool, session_id=session_id, owner_epoch=epoch, speed=30
+            )
+            assert changed.changed is True
+            assert changed.state.speed == 30
+            before = await _read_session(pool, session_id)
+            assert before["runner"]["speed"] == "30"
+            assert before["runner"]["sim_ms"] == stale_sim_ms
+            assert [
+                event["payload"]
+                for event in before["events"]
+                if event["event_type"] == "SPEED_CHANGED"
+            ] == [{"old_speed": 60, "new_speed": 30}]
+
+            # The stale runtime still has speed 60. Its tick must be refused before any
+            # write: no sim_ms move, event, checkpoint, telemetry, truth or vehicle change.
+            with pytest.raises(TickRejected):
+                await commit_next_tick(pool, stale_runtime)
+            after = await _read_session(pool, session_id)
+            assert after == before
+            assert after["runner"]["sim_ms"] == before["runner"]["sim_ms"] == stale_sim_ms
+            assert after["runner"]["last_event_id"] == before["runner"]["last_event_id"]
+            assert after["events"] == before["events"]
+            assert after["checkpoint"] == before["checkpoint"]
+            assert after["telemetry"] == before["telemetry"]
+            assert after["truth"] == before["truth"]
+            assert after["vehicle"] == before["vehicle"]
+            assert stale_runtime.runner.sim_ms == stale_sim_ms
+
+            # A runtime loaded from the stored row has the new speed and ticks normally.
+            loaded = await load_runtime(pool, session_id, expected_epoch=epoch)
+            fresh = loaded.runtime
+            assert fresh is not None
+            assert fresh.speed == 30
+            written = await commit_next_tick(pool, fresh)
+            assert written.finished is False
+            final = await _read_session(pool, session_id)
+            assert final["runner"]["speed"] == "30"
+            assert final["runner"]["sim_ms"] == before["runner"]["sim_ms"] + 1_000
+            assert final["runner"]["last_event_id"] == written.last_event_id
+            assert final["runner"]["last_event_id"] > before["runner"]["last_event_id"]
+            assert _event_types(final["events"])[: len(before["events"])] == _event_types(
+                before["events"]
+            )
+            _assert_contiguous_event_ids(final["events"])
+            assert len(final["telemetry"]) == len(before["telemetry"]) + 1
+            assert final["checkpoint"] is not None
+            assert final["checkpoint"]["sim_ms"] == final["runner"]["sim_ms"]
+
+    _run(scenario())
+
+
+# --------------------------------------------------------------------------------------
 # DAT-02: the complete event log, its typed payloads and the technician projection
 # --------------------------------------------------------------------------------------
 
@@ -3127,7 +3257,6 @@ def test_the_complete_session_event_log_is_contiguous_typed_ordered_and_visible_
     limits_urls: DatabaseUrls,
 ) -> None:
     async def scenario() -> None:
-        started_wall = datetime.now(UTC)
         async with _app_pool(limits_urls) as pool:
             sessions: dict[str, UUID] = {}
 
@@ -3263,8 +3392,6 @@ def test_the_complete_session_event_log_is_contiguous_typed_ordered_and_visible_
                 name: await _read_session(pool, session_id) for name, session_id in sessions.items()
             }
 
-        finished_wall = datetime.now(UTC)
-
         # ---- every log: contiguous ids, order, time, visibility, version and typed payload
         for name, data in raw.items():
             events = data["events"]
@@ -3273,15 +3400,13 @@ def test_the_complete_session_event_log_is_contiguous_typed_ordered_and_visible_
             assert events[0]["event_id"] == 1, name
             sims = [int(event["sim_ms"]) for event in events]
             assert sims == sorted(sims), f"{name}: sim_ms is not nondecreasing: {sims}"
-            recorded = [event["recorded_at"] for event in events]
-            assert recorded == sorted(recorded), f"{name}: recorded_at is not nondecreasing"
+            # Event order is event_id (the log is read ORDER BY event_id, and the ids are
+            # contiguous) with nondecreasing sim_ms. recorded_at is only the UTC time at
+            # which the writing transaction started: it is not an ordering key, so two
+            # rows may tie or a later row may carry an earlier recorded_at after the
+            # wall clock steps back. Only its UTC datetime type is asserted.
             for event in events:
                 _assert_recorded_at_is_utc(event)
-                assert (
-                    started_wall - timedelta(seconds=5)
-                    <= event["recorded_at"]
-                    <= finished_wall + timedelta(seconds=5)
-                ), (name, event["event_id"], event["recorded_at"])
                 assert event["schema_version"] == 1, (name, event)
                 _assert_typed_payload(event)
                 event_type = event["event_type"]

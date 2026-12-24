@@ -1,6 +1,6 @@
-"""R12 runner controls: the state table, races, versions and the busy pool.
+"""Runner controls: the state table, races, versions and the busy pool.
 
-The 30 cells of the R12 state table are exercised against the real
+The 30 cells of the state table are exercised against the real
 ``RunnerSupervisor`` with a :class:`ManualClock`, so the runner cannot tick between
 a command and its snapshot.  The HTTP error envelopes, ownership loss and the
 damaged event log use a real ``uvicorn`` subprocess or the shared API server.
@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import json
 import random
 import time
@@ -35,7 +36,7 @@ from ota_sim.runner.limits import Limits
 from ota_sim.runner.ownership import take_over
 from ota_sim.runner.service import RunnerSupervisor
 from ota_sim.runner.state import RunnerStatus
-from ota_sim.runner.store import LimitExceeded, SessionConflict
+from ota_sim.runner.store import LimitExceeded, SessionConflict, SessionNotFound
 
 from . import support
 from .support import DatabaseUrls, assert_error, connected
@@ -63,7 +64,7 @@ STATES: tuple[str, ...] = (
 )
 COMMANDS: tuple[str, ...] = ("start", "pause", "resume", "cancel", "speed")
 
-# The commands a 409 names as allowed, copied from the R12 A table (not imported).
+# The commands a 409 names as allowed, copied from the control state table (not imported).
 ALLOWED: dict[str, tuple[str, ...]] = {
     "CREATED": ("start", "cancel", "speed"),
     "RUNNING": ("start", "pause", "resume", "cancel", "speed"),
@@ -371,7 +372,7 @@ async def _assert_tasks(
 
 
 # --------------------------------------------------------------------------------------
-# The 30 cells of the A table
+# The 30 cells of the control state table
 # --------------------------------------------------------------------------------------
 
 
@@ -633,7 +634,7 @@ async def _check_cell(
         )
         return state
 
-    # ---- a change: exactly one lifecycle event with the R12 payload ----------------
+    # ---- a change: exactly one lifecycle event with the documented payload ----------
     lifecycle = [event for event in delta if event["event_type"] in LIFECYCLE_EVENTS]
     assert [event["event_type"] for event in lifecycle] == [rule.event], (
         f"{where}: lifecycle events {[item['event_type'] for item in lifecycle]} != [{rule.event}]"
@@ -835,7 +836,7 @@ SIMULATION_WORDS = (
     "COMPLETED",
 )
 
-# 409 cases of the A table other than RUNNING (which accepts all five commands).  The
+# 409 cases of the control state table other than RUNNING (which accepts all five commands).  The
 # terminal rows also refuse the speed that is already stored.
 API_CONFLICTS: dict[str, list[tuple[str, int | str | None]]] = {
     "CREATED": [("pause", None), ("resume", None)],
@@ -1168,7 +1169,7 @@ def test_damaged_event_log_is_cancelled_without_an_event_and_speed_conflicts(
                 )
                 before = await _full_state(owner, session_id)
                 assert len(before["events"]) >= 4
-                # The cursor no longer names a contiguous 1..n log: R11 STATE_UNREADABLE.
+                # The cursor no longer names a contiguous 1..n log: the state is unreadable.
                 await owner.execute(
                     "UPDATE runner.runner_states SET last_event_id = 1 WHERE session_id = $1",
                     session_id,
@@ -2396,7 +2397,7 @@ def test_busy_pool_every_command_times_out_without_loss_or_change(
     The commands cannot take a connection, so each waits for the 5 s command limit and
     raises TimeoutError (the API maps it to 503 DATABASE_UNAVAILABLE).  Afterwards every
     row and every task is unchanged, the ten connections come back, and the retried
-    commands perform the exact A-table transition.
+    commands perform the exact control state table transition.
     """
 
     async def scenario() -> None:
@@ -2489,7 +2490,7 @@ def test_busy_pool_every_command_times_out_without_loss_or_change(
                 )
                 await _assert_tasks(supervisor, expected_running, "after releasing the pool")
 
-                # Retry the same 30 commands: each now performs its A-table transition.
+                # Retry the same 30 commands: each now performs its state-table transition.
                 for state, command in order:
                     session_id = cells[(state, command)]
                     next_state = await _check_cell(
@@ -2525,6 +2526,545 @@ def test_busy_pool_every_command_times_out_without_loss_or_change(
         finally:
             if held_open:
                 await held.aclose()
+            if supervisor is not None:
+                await supervisor.stop()
+            await app_pool.dispose()
+            await tech_pool.dispose()
+
+    asyncio.run(scenario())
+
+
+# --------------------------------------------------------------------------------------
+# An uncommitted takeover holds the ownership row an old-epoch command has to read
+# --------------------------------------------------------------------------------------
+
+
+def _squash_sql(query: object) -> str:
+    return " ".join(str(query).split())
+
+
+def _is_session_row_select(waiter: dict[str, Any]) -> bool:
+    """The session-row SELECT FOR UPDATE of a command's lock and of a tick are the same."""
+
+    query = _squash_sql(waiter["query"])
+    return (
+        query.startswith("SELECT * FROM runner.runner_states WHERE session_id =")
+        and query.endswith("FOR UPDATE")
+        and "ORDER BY" not in query
+    )
+
+
+async def _lock_waiting_queries(admin: asyncpg.Connection) -> list[dict[str, Any]]:
+    """Every application backend waiting for a lock right now, with the pids blocking it."""
+
+    rows = await admin.fetch(
+        "SELECT pid, query, pg_blocking_pids(pid) AS blockers FROM pg_stat_activity "
+        "WHERE datname = current_database() AND usename = 'ota_app' "
+        "AND state = 'active' AND wait_event_type = 'Lock'"
+    )
+    return [dict(row) for row in rows]
+
+
+async def _wait_for_pg_waiter(
+    admin: asyncpg.Connection,
+    classify: Callable[[dict[str, Any]], Any],
+    *,
+    what: str,
+    timeout: float = 8.0,
+) -> tuple[Any, dict[str, Any]]:
+    """Poll pg_stat_activity until a waiting application backend satisfies ``classify``."""
+
+    deadline = time.monotonic() + timeout
+    last: list[dict[str, Any]] = []
+    while True:
+        last = await _lock_waiting_queries(admin)
+        for waiter in last:
+            verdict = classify(waiter)
+            if verdict:
+                return verdict, waiter
+        if time.monotonic() > deadline:
+            raise AssertionError(
+                f"timed out after {timeout}s waiting for {what}; lock waiters: {last}"
+            )
+        await asyncio.sleep(0.005)
+
+
+async def _sim_ms_at_least(
+    connection: asyncpg.Connection, session_id: UUID, threshold: int
+) -> bool:
+    sim_ms = await connection.fetchval(
+        "SELECT sim_ms FROM runner.runner_states WHERE session_id = $1", session_id
+    )
+    return sim_ms is not None and int(sim_ms) >= threshold
+
+
+async def _async_control_request(
+    client: httpx.AsyncClient,
+    session_id: UUID,
+    command: str,
+    *,
+    speed: int | str | None = None,
+) -> httpx.Response:
+    if command == "speed":
+        return await client.patch(f"/sessions/{session_id}/speed", json={"speed": speed})
+    return await client.post(f"/sessions/{session_id}/{command}")
+
+
+@pytest.mark.parametrize(
+    ("command", "new_speed"),
+    [("pause", None), ("cancel", None), ("speed", 30)],
+    ids=["pause", "cancel", "speed"],
+)
+def test_an_old_epoch_command_waits_for_an_uncommitted_takeover_and_answers_503(
+    control_urls: DatabaseUrls,
+    tmp_path: Path,
+    command: str,
+    new_speed: int | None,
+) -> None:
+    """A whole takeover holds the ownership row before it commits the raised epoch.
+
+    The old-epoch pause, cancel or speed may not read the old epoch and go on: it waits
+    for the ownership row, the takeover commits, and the command answers 503 without
+    changing anything beyond the takeover's own restart pause.
+    """
+
+    async def scenario(session_id: UUID) -> None:
+        takeover_pool = ApplicationPool(control_urls.app.render_as_string(hide_password=False))
+        async_client = httpx.AsyncClient(base_url=server.api_url, timeout=30.0)
+        admin: asyncpg.Connection | None = None
+        owner: asyncpg.Connection | None = None
+        takeover_task: asyncio.Task[int] | None = None
+        command_task: asyncio.Task[httpx.Response] | None = None
+        blocker_held = False
+        try:
+            admin = await asyncpg.connect(control_urls.admin_dsn)
+            owner = await asyncpg.connect(control_urls.owner_dsn)
+            # Warm the HTTP connection and the takeover pool before the timed window.
+            warm = await async_client.get(f"/sessions/{session_id}")
+            assert warm.status_code == 200, warm.text[:300]
+            async with takeover_pool.connect() as connection:
+                await connection.execute(text("SELECT 1"))
+            old_epoch = int(await owner.fetchval("SELECT epoch FROM runner.runner_ownership"))
+
+            # Take the row right after a tick commits, so the next tick is a full second
+            # away.  A tick that did start would only block on the same held row.
+            await _wait_until_async(
+                lambda: _sim_ms_at_least(owner, session_id, 1000),
+                timeout=10.0,
+                what="the RUNNING session to advance one tick",
+            )
+            tick_observed = time.monotonic()
+            await owner.execute("BEGIN")
+            await owner.fetchrow(
+                "SELECT runner_state FROM runner.runner_states WHERE session_id = $1 FOR UPDATE",
+                session_id,
+            )
+            blocker_held = True
+            blocker_pid = int(await owner.fetchval("SELECT pg_backend_pid()"))
+            assert (await _runner_row(owner, session_id))["runner_state"] == "RUNNING"
+
+            takeover_task = asyncio.create_task(
+                take_over(takeover_pool, RestartReason.BACKEND_RESTART, limits=Limits())
+            )
+            _, takeover_waiter = await _wait_for_pg_waiter(
+                admin,
+                lambda waiter: (
+                    blocker_pid in waiter["blockers"]
+                    and "ORDER BY session_id FOR UPDATE" in _squash_sql(waiter["query"])
+                ),
+                what="the takeover to block on the held session row",
+            )
+            takeover_pid = int(takeover_waiter["pid"])
+            assert not takeover_task.done(), "the takeover committed while the row was locked"
+            assert (
+                int(await admin.fetchval("SELECT epoch FROM runner.runner_ownership")) == old_epoch
+            ), "the blocked takeover has already committed the raised epoch"
+            baseline_row_pids = {
+                int(waiter["pid"])
+                for waiter in await _lock_waiting_queries(admin)
+                if _is_session_row_select(waiter)
+            }
+
+            started = time.monotonic()
+            command_task = asyncio.create_task(
+                _async_control_request(async_client, session_id, command, speed=new_speed)
+            )
+            deadline = started + 4.0
+            waited_on = ""
+            command_waiter: dict[str, Any] | None = None
+            waiters: list[dict[str, Any]] = []
+            while command_waiter is None:
+                waiters = await _lock_waiting_queries(admin)
+                for waiter in waiters:
+                    if "FROM runner.runner_ownership FOR SHARE" in _squash_sql(
+                        waiter["query"]
+                    ) and takeover_pid in set(waiter["blockers"]):
+                        waited_on, command_waiter = "the ownership row", waiter
+                        break
+                if command_waiter is None:
+                    row_waiters = [waiter for waiter in waiters if _is_session_row_select(waiter)]
+                    new_row_waiters = [
+                        waiter
+                        for waiter in row_waiters
+                        if int(waiter["pid"]) not in baseline_row_pids
+                    ]
+                    # Without the ownership row's FOR SHARE the command reads the old
+                    # epoch and waits on the session row instead.  A tick of the same
+                    # session can queue on that row too (the SELECT is the same), so
+                    # accept a single new waiter only in the moment before the next
+                    # tick can be due.  Otherwise two row waiters (one tick and the
+                    # command), or a tick already waiting before the command, prove
+                    # that the command has reached the lock.
+                    tick_may_be_due = time.monotonic() - tick_observed >= 0.25
+                    if new_row_waiters and (
+                        not tick_may_be_due or baseline_row_pids or len(row_waiters) >= 2
+                    ):
+                        waited_on = "the session row"
+                        command_waiter = new_row_waiters[0]
+                if command_waiter is not None:
+                    break
+                if time.monotonic() > deadline:
+                    raise AssertionError(
+                        f"timed out after 4s waiting for the old-epoch {command} to wait for "
+                        f"a lock; lock waiters: {waiters}"
+                    )
+                await asyncio.sleep(0.005)
+            assert not command_task.done(), (
+                f"the old-epoch {command} answered before the takeover committed"
+            )
+            assert command_waiter["pid"] != takeover_pid
+
+            # Read the frozen state from inside the blocker transaction, then let the
+            # takeover commit while the old command is still waiting.
+            before = await _full_state(owner, session_id)
+            assert before["runner"][0]["runner_state"] == "RUNNING", before["runner"]
+            await owner.execute("ROLLBACK")
+            blocker_held = False
+            takeover_epoch = await asyncio.wait_for(takeover_task, timeout=10.0)
+            response = await asyncio.wait_for(command_task, timeout=15.0)
+            assert takeover_epoch == old_epoch + 1, (
+                f"takeover epoch {takeover_epoch} is not old epoch {old_epoch} + 1"
+            )
+            assert response.status_code == 503, (
+                f"the old-epoch {command} waited on {waited_on} and then answered "
+                f"{response.status_code}: {response.text[:300]}"
+            )
+            assert_error(response, 503, "DATABASE_UNAVAILABLE")
+            assert waited_on == "the ownership row", (
+                f"the old-epoch {command} answered 503 after waiting on {waited_on}"
+            )
+
+            after = await _full_state(owner, session_id)
+            before_runner = before["runner"][0]
+            after_runner = after["runner"][0]
+            assert after_runner["runner_state"] == "RESTART_PAUSED", after_runner
+            assert after_runner["pause_reason"] == "BACKEND_RESTART", after_runner
+            assert after_runner["owner_epoch"] == old_epoch + 1, after_runner
+            assert after_runner["last_event_id"] == before_runner["last_event_id"] + 1, after_runner
+            assert set(_changed_fields(before_runner, after_runner)) == {
+                "runner_state",
+                "pause_reason",
+                "owner_epoch",
+                "last_event_id",
+            }, _changed_fields(before_runner, after_runner)
+            assert after_runner["sim_ms"] == before_runner["sim_ms"], after_runner
+            assert after_runner["speed"] == before_runner["speed"], after_runner
+            assert after_runner["started_at"] == before_runner["started_at"], after_runner
+            assert after_runner["finished_at"] is None, after_runner
+            assert after_runner["stop_reason"] is None, after_runner
+
+            assert after["events"][: len(before["events"])] == before["events"], (
+                "the takeover or the old command rewrote the event history"
+            )
+            _assert_contiguous_ids(
+                [event["event_id"] for event in after["events"]], context=command
+            )
+            delta = after["events"][len(before["events"]) :]
+            assert _event_types(delta) == ["RESTART_PAUSED"], _event_types(delta)
+            restart_event = delta[0]
+            assert restart_event["sim_ms"] == before_runner["sim_ms"], restart_event
+            assert restart_event["payload"] == {
+                "reason": "BACKEND_RESTART",
+                "previous_state": "RUNNING",
+            }, restart_event["payload"]
+            assert restart_event["visibility"] == "ADMIN", restart_event
+            assert restart_event["schema_version"] == 1, restart_event
+            assert restart_event["recorded_at"] is not None, restart_event
+            forbidden_events = {"SESSION_PAUSED", "SESSION_CANCELLED", "SPEED_CHANGED"}
+            assert forbidden_events.isdisjoint(_event_types(after["events"])), (
+                f"the old-epoch {command} wrote an event: {_event_types(after['events'])}"
+            )
+            for table in (
+                "checkpoint",
+                "telemetry",
+                "findings",
+                "transitions",
+                "summary",
+                "truth",
+                "config",
+                "session",
+                "vehicle",
+            ):
+                assert after[table] == before[table], (
+                    f"the takeover or old-epoch {command} changed {table}"
+                )
+        finally:
+            if blocker_held and owner is not None:
+                with contextlib.suppress(Exception):
+                    await owner.execute("ROLLBACK")
+            for task in (command_task, takeover_task):
+                if task is not None and not task.done():
+                    task.cancel()
+            for task in (command_task, takeover_task):
+                if task is not None:
+                    with contextlib.suppress(BaseException):
+                        await task
+            await async_client.aclose()
+            await takeover_pool.dispose()
+            if owner is not None:
+                await owner.close()
+            if admin is not None:
+                await admin.close()
+
+    server = support.start_api_server(control_urls, tmp_path / f"takeover-wait-{command}.log")
+    try:
+        with httpx.Client(base_url=server.api_url, timeout=30.0) as client:
+            session_id = UUID(_api_start_running(client, speed=1))
+            asyncio.run(scenario(session_id))
+    finally:
+        server.stop()
+
+
+# --------------------------------------------------------------------------------------
+# Control locks: unknown ids and ended sessions leave nothing behind, a waiter keeps its lock
+# --------------------------------------------------------------------------------------
+
+
+def _control_lock_waiters(lock: asyncio.Lock | None) -> list[Any]:
+    """The futures queued on one asyncio lock; empty while nobody waits."""
+
+    return list(getattr(lock, "_waiters", None) or ())
+
+
+def test_control_locks_leave_nothing_behind_for_unknown_session_ids(
+    control_urls: DatabaseUrls,
+) -> None:
+    """A thousand unknown ids through every command path leave no control-lock entry."""
+
+    async def scenario() -> None:
+        app_pool, tech_pool = _pools(control_urls)
+        supervisor: RunnerSupervisor | None = None
+        try:
+            supervisor = RunnerSupervisor(
+                app_pool, tech_pool, limits=MATRIX_LIMITS, clock=ManualClock()
+            )
+            await supervisor.start()
+            await _ready(supervisor)
+
+            commands = ("start", "pause", "resume", "cancel", "speed")
+            unknown_ids = [uuid.uuid4() for _ in range(1000)]
+            for index, session_id in enumerate(unknown_ids):
+                command = commands[index % len(commands)]
+                with pytest.raises(SessionNotFound):
+                    await _invoke_command(
+                        supervisor,
+                        session_id,
+                        command,
+                        new_speed=30 if command == "speed" else None,
+                    )
+                assert len(supervisor._control_locks) == 0, (
+                    f"a control lock survived the failed {command} of unknown id {session_id}"
+                )
+            assert all(session_id not in supervisor._control_locks for session_id in unknown_ids)
+            assert len(supervisor._control_locks) == 0
+        finally:
+            if supervisor is not None:
+                await supervisor.stop()
+            await app_pool.dispose()
+            await tech_pool.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_control_locks_leave_nothing_behind_after_sessions_end(
+    control_urls: DatabaseUrls,
+) -> None:
+    """A cancelled run and a naturally finished run leave no entry for their session."""
+
+    async def scenario() -> None:
+        app_pool, tech_pool = _pools(control_urls)
+        clock = ManualClock()
+        supervisor: RunnerSupervisor | None = None
+        try:
+            supervisor = RunnerSupervisor(app_pool, tech_pool, limits=MATRIX_LIMITS, clock=clock)
+            await supervisor.start()
+            await _ready(supervisor)
+            async with connected(control_urls.owner_dsn) as owner:
+                scenario_id = await _scenario_id(owner)
+
+                cancelled = await _new_session(
+                    app_pool,
+                    scenario_id,
+                    "SYN-LOCK-CANCELLED",
+                    speed=SPEED,
+                    limits=MATRIX_LIMITS,
+                )
+                await supervisor.start_session(cancelled)
+                await _wait_until(
+                    lambda: clock.pending_sleeps == 1, what="the cancelled candidate sleeping"
+                )
+                # The start already returned: its lock was not kept for the idle session.
+                assert len(supervisor._control_locks) == 0
+                assert (await _runner_row(owner, cancelled))["runner_state"] == "RUNNING"
+                await supervisor.cancel_session(cancelled)
+                assert cancelled not in supervisor._control_locks
+                assert len(supervisor._control_locks) == 0, (
+                    f"the cancelled session left control locks: {list(supervisor._control_locks)}"
+                )
+                assert (await _runner_row(owner, cancelled))["runner_state"] == "CANCELLED"
+
+                finished = await _new_session(
+                    app_pool,
+                    scenario_id,
+                    "SYN-LOCK-FINISHED",
+                    speed="instant",
+                    limits=MATRIX_LIMITS,
+                )
+                await _shorten_config(owner, finished, 9000)
+                await supervisor.start_session(finished)
+                assert len(supervisor._control_locks) == 0
+                await _wait_until_async(
+                    lambda: _all_in_state(owner, [finished], "FINISHED"),
+                    timeout=30.0,
+                    what="the session to finish naturally",
+                )
+                await _assert_tasks(supervisor, set(), what="after the natural finish")
+                assert finished not in supervisor._control_locks
+                assert len(supervisor._control_locks) == 0, (
+                    f"the finished session left control locks: {list(supervisor._control_locks)}"
+                )
+                assert (await _runner_row(owner, finished))["runner_state"] == "FINISHED"
+        finally:
+            if supervisor is not None:
+                await supervisor.stop()
+            await app_pool.dispose()
+            await tech_pool.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_a_waited_for_control_lock_is_kept_until_both_commands_finish(
+    control_urls: DatabaseUrls,
+) -> None:
+    """A second command queued on the lock keeps it alive while the first waits in the DB."""
+
+    async def scenario() -> None:
+        app_pool, tech_pool = _pools(control_urls)
+        clock = ManualClock()
+        supervisor: RunnerSupervisor | None = None
+        pause_task: asyncio.Task[Any] | None = None
+        cancel_task: asyncio.Task[Any] | None = None
+        try:
+            supervisor = RunnerSupervisor(app_pool, tech_pool, limits=MATRIX_LIMITS, clock=clock)
+            await supervisor.start()
+            await _ready(supervisor)
+            async with (
+                connected(control_urls.owner_dsn) as owner,
+                connected(control_urls.admin_dsn) as admin,
+            ):
+                scenario_id = await _scenario_id(owner)
+                session_id = await _new_session(
+                    app_pool,
+                    scenario_id,
+                    "SYN-LOCK-WAITED",
+                    speed=SPEED,
+                    limits=MATRIX_LIMITS,
+                )
+                await supervisor.start_session(session_id)
+                await _wait_until(lambda: clock.pending_sleeps == 1, what="the candidate sleeping")
+                before = await _full_state(owner, session_id)
+
+                await owner.execute("BEGIN")
+                await owner.fetchrow(
+                    "SELECT session_id FROM runner.runner_states WHERE session_id = $1 FOR UPDATE",
+                    session_id,
+                )
+                blocker_pid = int(await owner.fetchval("SELECT pg_backend_pid()"))
+
+                pause_task = asyncio.create_task(supervisor.pause_session(session_id))
+                await _wait_until(
+                    lambda: (
+                        session_id in supervisor._control_locks
+                        and supervisor._control_locks[session_id].locked()
+                    ),
+                    timeout=5.0,
+                    what="the pause to hold the control lock",
+                )
+                lock = supervisor._control_locks[session_id]
+                _, pause_waiter = await _wait_for_pg_waiter(
+                    admin,
+                    lambda waiter: (
+                        blocker_pid in waiter["blockers"]
+                        and _squash_sql(waiter["query"]).startswith(
+                            "SELECT * FROM runner.runner_states WHERE session_id ="
+                        )
+                    ),
+                    what="the pause to block on the held session row",
+                    timeout=4.0,
+                )
+                assert not pause_task.done()
+
+                cancel_task = asyncio.create_task(supervisor.cancel_session(session_id))
+                await _wait_until(
+                    lambda: (
+                        len(_control_lock_waiters(supervisor._control_locks.get(session_id))) == 1
+                        and not cancel_task.done()
+                    ),
+                    timeout=5.0,
+                    what="the cancel to wait on the same control lock",
+                )
+                # Force a collection: only real references may keep the entry alive.
+                gc.collect()
+                held = supervisor._control_locks.get(session_id)
+                assert held is lock, "the waited-for control lock was removed or replaced"
+                assert held.locked(), "the control lock is not held while pause waits in the DB"
+                waiters = _control_lock_waiters(held)
+                assert len(waiters) == 1 and not waiters[0].done(), waiters
+                assert len(supervisor._control_locks) == 1, list(supervisor._control_locks)
+                assert not pause_task.done() and not cancel_task.done()
+                # The waiter has not touched the database: only pause waits on the row.
+                waiting = await _lock_waiting_queries(admin)
+                assert [int(waiter["pid"]) for waiter in waiting] == [int(pause_waiter["pid"])], (
+                    waiting
+                )
+                # These are the test's own strong references; the map is weak, so drop
+                # them before judging whether the finished commands left an entry behind.
+                del lock, held, waiters
+
+                await owner.execute("ROLLBACK")
+                paused = await asyncio.wait_for(pause_task, timeout=10.0)
+                cancelled = await asyncio.wait_for(cancel_task, timeout=10.0)
+                assert paused.state is RunnerStatus.OPERATOR_PAUSED, paused
+                assert cancelled.state is RunnerStatus.CANCELLED, cancelled
+
+                after = await _full_state(owner, session_id)
+                assert after["runner"][0]["runner_state"] == "CANCELLED", after["runner"]
+                assert after["runner"][0]["stop_reason"] == "CANCELLED", after["runner"]
+                delta = after["events"][len(before["events"]) :]
+                assert _event_types(delta) == ["SESSION_PAUSED", "SESSION_CANCELLED"], _event_types(
+                    delta
+                )
+                await _assert_tasks(supervisor, set(), what="after both commands finished")
+                assert session_id not in supervisor._control_locks
+                assert len(supervisor._control_locks) == 0, list(supervisor._control_locks)
+        finally:
+            pending = [
+                task for task in (pause_task, cancel_task) if task is not None and not task.done()
+            ]
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
             if supervisor is not None:
                 await supervisor.stop()
             await app_pool.dispose()

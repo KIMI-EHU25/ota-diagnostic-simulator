@@ -46,6 +46,7 @@ env:
     backend/tests/integration/test_environment_guard.py
     backend/tests/integration/test_event_visibility_defaults.py
     backend/tests/integration/test_function_default_privileges.py
+    backend/tests/integration/test_http_limits_and_answers.py
     backend/tests/integration/test_isolation.py
     backend/tests/integration/test_manage_passwords.py
     backend/tests/integration/test_migrations.py
