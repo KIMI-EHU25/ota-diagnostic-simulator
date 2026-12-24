@@ -183,7 +183,8 @@ the check fail, and the watcher notices that within a second.
 - An incomplete request body — none, a byte at a time, or chunked without an end — has
   at most 10 s from the start of the request on every route. After that the answer is
   408 `REQUEST_TIMEOUT` with `Connection: close`; the command has not begun and nothing
-  is stored. SIGTERM ends the server within 15 s even with such a request open.
+  is stored. A body that completes within 10 s is processed normally. SIGTERM ends the
+  server within 15 s even with such a request open.
 - A command that returns 503 after a lost answer may or may not have committed. Do not
   guess from the error: repeat the request. The state table makes the second answer final
   and no second task is created.

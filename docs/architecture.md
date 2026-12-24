@@ -341,7 +341,7 @@ route; a byte at a time or an endless chunked body does not extend that deadline
 it the request answers 408 `REQUEST_TIMEOUT` in the usual envelope with
 `Connection: close`; the route never runs (a command has not begun and nothing is
 stored). OpenAPI documents 408 wherever it documents 413, and SIGTERM ends the server
-within 15 s even with such a request open.
+within 15 s even with such a request open. A body that completes within the 10 s is processed normally.
 
 A control command and its post-commit technician read share one 9 s answer deadline
 (`COMMAND_ANSWER_TIMEOUT_SECONDS`); its transaction keeps the 5 s

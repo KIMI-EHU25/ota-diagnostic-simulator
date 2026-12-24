@@ -384,7 +384,7 @@ The complete body must arrive within **10 s from the start of the request**, on 
 route and across all its parts: a byte at a time or an endless chunked body does not
 extend the deadline. After it the request answers 408 `REQUEST_TIMEOUT` in the usual
 envelope with `Connection: close`; the route never runs, so a command has not begun and
-nothing is stored. SIGTERM ends the server within 15 s even with such a request open.
+nothing is stored. A body that completes within 10 s is processed normally. SIGTERM ends the server within 15 s even with such a request open.
 
 ### A committed create whose response cannot be read
 
