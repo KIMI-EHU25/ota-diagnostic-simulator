@@ -15,6 +15,9 @@ import contextlib
 import gc
 import json
 import random
+import socket
+import socketserver
+import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
@@ -27,13 +30,15 @@ import asyncpg
 import httpx
 import pytest
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncConnection
 
 from ota_sim.api import writes
 from ota_sim.persistence.events import RestartReason
 from ota_sim.persistence.pools import ApplicationPool, TechnicianPool
 from ota_sim.runner.clock import ManualClock
+from ota_sim.runner.config import OWNERSHIP_LOCK_KEY
 from ota_sim.runner.limits import Limits
-from ota_sim.runner.ownership import take_over
+from ota_sim.runner.ownership import OwnershipLock, take_over
 from ota_sim.runner.service import RunnerSupervisor
 from ota_sim.runner.state import RunnerStatus
 from ota_sim.runner.store import LimitExceeded, SessionConflict, SessionNotFound
@@ -764,7 +769,7 @@ def test_state_table_every_cell_status_rows_events_and_tasks(
         clock = ManualClock()
         supervisor: RunnerSupervisor | None = None
         try:
-            async with connected(control_urls.owner_dsn) as owner:
+            async with connected(control_urls.admin_dsn) as owner:
                 scenario_id = await _scenario_id(owner)
                 supervisor, cells = await _build_state_matrix(
                     app_pool, tech_pool, owner, scenario_id, clock, MATRIX_LIMITS
@@ -1144,6 +1149,348 @@ def test_api_commands_after_another_owner_took_over_are_503_and_change_nothing(
 
 
 # --------------------------------------------------------------------------------------
+# A cancelled ownership check must not close the one connection that holds the lock
+# --------------------------------------------------------------------------------------
+
+
+class _SlowDbProxy:
+    """Small TCP proxy that delays PostgreSQL replies by a fixed amount.
+
+    The real API server runs as a subprocess against this proxy, so the ownership
+    connection's check genuinely waits in the database protocol instead of waiting
+    in a monkeypatched helper.  The server opens the ownership connection first (it
+    must hold the advisory lock before taking over); only that connection's replies
+    are delayed by 30 ms, so the command's row-lock wait is not stretched by the
+    proxy and the 5 s limit lands inside the slow ownership check.
+    """
+
+    def __init__(self, host: str, port: int, *, delay: float) -> None:
+        self.delay = delay
+        self._target = (host, port)
+        self._connections = 0
+        self._lock = threading.Lock()
+        outer = self
+
+        class Handler(socketserver.BaseRequestHandler):
+            def handle(self) -> None:
+                with outer._lock:
+                    outer._connections += 1
+                    slow = outer._connections == 1
+                try:
+                    upstream = socket.create_connection(outer._target, timeout=10.0)
+                except OSError:
+                    return
+
+                def client_to_server() -> None:
+                    try:
+                        while chunk := self.request.recv(65536):
+                            upstream.sendall(chunk)
+                    except OSError:
+                        pass
+                    finally:
+                        with contextlib.suppress(OSError):
+                            upstream.shutdown(socket.SHUT_WR)
+
+                threading.Thread(target=client_to_server, daemon=True).start()
+                try:
+                    while chunk := upstream.recv(65536):
+                        if slow:
+                            time.sleep(outer.delay)
+                        self.request.sendall(chunk)
+                except OSError:
+                    pass
+                finally:
+                    with contextlib.suppress(OSError):
+                        upstream.close()
+                    with contextlib.suppress(OSError):
+                        self.request.close()
+
+        self._server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
+        self._server.daemon_threads = True
+        self.port = int(self._server.server_address[1])
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+
+    def __enter__(self) -> _SlowDbProxy:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=2.0)
+
+
+def test_a_timed_out_command_during_ownership_check_keeps_other_sessions_running(
+    control_urls: DatabaseUrls, tmp_path: Path
+) -> None:
+    """Two commands at the row lock: the second's 5 s limit cancels an ownership check.
+
+    The real API server talks to PostgreSQL through a small proxy that answers every
+    reply 30 ms late.  A transaction holds one session row; the first pause waits on
+    that row and gives up at 5 s.  A speed command sent 15 ms later gets the control
+    lock just as the first gives up and reaches its own 5 s limit during the 30 ms
+    ownership check of the one connection that holds the advisory lock.  That
+    cancellation must not close the connection: both commands answer 503, the other
+    sessions keep running, the epoch stays the same, no RESTART_PAUSED event appears,
+    and the next command works.
+    """
+
+    with _SlowDbProxy(control_urls.host, control_urls.port, delay=0.03) as proxy:
+        proxy_urls = DatabaseUrls(
+            bootstrap=control_urls.bootstrap.set(port=proxy.port),
+            owner=control_urls.owner.set(port=proxy.port),
+            app=control_urls.app.set(port=proxy.port),
+            technician=control_urls.technician.set(port=proxy.port),
+        )
+        server = support.start_api_server(
+            proxy_urls, tmp_path / "slow-ownership-server.log", timeout=60.0
+        )
+        try:
+            with httpx.Client(base_url=server.api_url, timeout=30.0) as setup:
+                blocked = _api_start_running(setup, speed=1)
+                others = [_api_start_running(setup, speed=1) for _ in range(3)]
+                before_epoch = _ownership_epoch(control_urls)
+
+            async def race() -> None:
+                connection = await asyncpg.connect(control_urls.owner_dsn)
+                transaction = connection.transaction()
+                await transaction.start()
+                try:
+                    # Hold the one session row: the pause has to wait on it.
+                    await connection.fetchval(
+                        "SELECT 1 FROM runner.runner_states WHERE session_id = $1 FOR UPDATE",
+                        UUID(blocked),
+                    )
+                    before_rows = {
+                        sid: dict(
+                            await connection.fetchrow(
+                                "SELECT sim_ms, runner_state, owner_epoch "
+                                "FROM runner.runner_states WHERE session_id = $1",
+                                UUID(sid),
+                            )
+                        )
+                        for sid in others
+                    }
+                    async with httpx.AsyncClient(base_url=server.api_url, timeout=30.0) as client:
+                        first = asyncio.create_task(client.post(f"/sessions/{blocked}/pause"))
+                        await asyncio.sleep(0.015)
+                        second = asyncio.create_task(
+                            client.patch(f"/sessions/{blocked}/speed", json={"speed": 30})
+                        )
+                        first_response, second_response = await asyncio.gather(first, second)
+                    for response in (first_response, second_response):
+                        assert_error(response, 503, "DATABASE_UNAVAILABLE")
+
+                    # Let the watcher run if the check did close the lock connection.
+                    await asyncio.sleep(1.2)
+                    epoch_after = int(
+                        await connection.fetchval("SELECT epoch FROM runner.runner_ownership")
+                    )
+                    assert epoch_after == before_epoch, (before_epoch, epoch_after)
+                    for sid in others:
+                        row = dict(
+                            await connection.fetchrow(
+                                "SELECT sim_ms, runner_state, owner_epoch, pause_reason "
+                                "FROM runner.runner_states WHERE session_id = $1",
+                                UUID(sid),
+                            )
+                        )
+                        assert row["runner_state"] == "RUNNING", (sid, row)
+                        assert row["pause_reason"] is None, (sid, row)
+                        assert row["sim_ms"] > before_rows[sid]["sim_ms"], (
+                            sid,
+                            before_rows[sid],
+                            row,
+                        )
+                        paused = await connection.fetchval(
+                            "SELECT count(*) FROM runner.session_events "
+                            "WHERE session_id = $1 AND event_type = 'RESTART_PAUSED'",
+                            UUID(sid),
+                        )
+                        assert paused == 0, (sid, paused)
+                    blocked_row = dict(
+                        await connection.fetchrow(
+                            "SELECT runner_state, owner_epoch, pause_reason, sim_ms "
+                            "FROM runner.runner_states WHERE session_id = $1",
+                            UUID(blocked),
+                        )
+                    )
+                    assert blocked_row["runner_state"] == "RUNNING", blocked_row
+                    assert blocked_row["owner_epoch"] == before_epoch, blocked_row
+                    assert blocked_row["pause_reason"] is None, blocked_row
+                finally:
+                    await transaction.rollback()
+                    await connection.close()
+
+            _run(race())
+
+            # The row lock is gone: an ordinary command still works.
+            with httpx.Client(base_url=server.api_url, timeout=30.0) as client:
+                next_command = client.post(f"/sessions/{others[0]}/pause")
+                assert next_command.status_code == 200, next_command.text[:400]
+                assert next_command.json()["runner_state"] == "OPERATOR_PAUSED"
+        finally:
+            server.stop()
+
+
+def test_a_cancelled_ownership_check_keeps_the_connection_and_the_lock(
+    control_urls: DatabaseUrls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancel the ownership check at many moments; the connection and lock survive.
+
+    The check is made genuinely slow in PostgreSQL (the SELECT 1 is replaced by
+    ``pg_sleep(0.2)`` only on the ownership connection), then its caller is cancelled
+    at several offsets while the query is active.  Each time the connection must
+    still answer and the advisory lock must still be held.
+    """
+
+    async def scenario() -> None:
+        lock = OwnershipLock(control_urls.app.render_as_string(hide_password=False))
+        stop = asyncio.Event()
+        helper = await asyncpg.connect(control_urls.admin_dsn)
+        original_execute = AsyncConnection.execute
+
+        async def slow_execute(
+            self: AsyncConnection, statement: Any, *args: Any, **kwargs: Any
+        ) -> Any:
+            if self is lock._conn and str(statement).strip() == "SELECT 1":
+                return await original_execute(self, text("SELECT pg_sleep(0.2)"), *args, **kwargs)
+            return await original_execute(self, statement, *args, **kwargs)
+
+        try:
+            for _ in range(40):
+                if await lock.acquire_or_retry(stop):
+                    break
+            else:
+                raise AssertionError("could not acquire the ownership lock")
+            monkeypatch.setattr(AsyncConnection, "execute", slow_execute)
+            assert await lock.ping() is True
+
+            for offset in (0.0, 0.01, 0.02, 0.03, 0.04, 0.05):
+                check = asyncio.create_task(lock.ping())
+                deadline = time.monotonic() + 5.0
+                active = False
+                while time.monotonic() < deadline:
+                    active = bool(
+                        await helper.fetchval(
+                            "SELECT count(*) FROM pg_stat_activity "
+                            "WHERE datname = current_database() AND state = 'active' "
+                            "AND query LIKE '%pg_sleep%' AND pid <> pg_backend_pid()"
+                        )
+                    )
+                    if active:
+                        break
+                    await asyncio.sleep(0.002)
+                assert active, "the slow ownership check never became active in PostgreSQL"
+                if offset:
+                    await asyncio.sleep(offset)
+                check.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await check
+                assert await lock.ping() is True, (
+                    f"cancelling the check at {offset}s damaged the ownership connection"
+                )
+                took = await helper.fetchval("SELECT pg_try_advisory_lock($1)", OWNERSHIP_LOCK_KEY)
+                if took:
+                    await helper.execute("SELECT pg_advisory_unlock($1)", OWNERSHIP_LOCK_KEY)
+                assert took is False, (
+                    f"the ownership lock was released by a cancellation at {offset}s"
+                )
+        finally:
+            await helper.close()
+            await lock.release()
+
+    _run(scenario())
+
+
+def test_a_really_cut_ownership_connection_still_pauses_sessions(
+    control_urls: DatabaseUrls,
+) -> None:
+    """A genuinely terminated lock connection is still noticed and taken over.
+
+    The ownership backend is terminated in PostgreSQL.  The watcher loses the lock,
+    the database is taken over again with reason DATABASE_LOST, both running sessions
+    become RESTART_PAUSED under the new epoch at the same sim_ms, and no row is left
+    on the old epoch.  This is the old lost-ownership path, kept green.
+    """
+
+    async def scenario() -> None:
+        app_pool, tech_pool = _pools(control_urls)
+        clock = ManualClock()
+        supervisor = RunnerSupervisor(app_pool, tech_pool, limits=MATRIX_LIMITS, clock=clock)
+        await supervisor.start()
+        await _ready(supervisor)
+        try:
+            async with connected(control_urls.admin_dsn) as owner:
+                scenario_id = await _scenario_id(owner)
+                session_ids = [
+                    await _new_session(
+                        app_pool,
+                        scenario_id,
+                        f"SYN-CUT-OWNER-{index}",
+                        speed=1,
+                        limits=MATRIX_LIMITS,
+                    )
+                    for index in range(2)
+                ]
+                for session_id in session_ids:
+                    await supervisor.start_session(session_id)
+                await _wait_until(
+                    lambda: clock.pending_sleeps == len(session_ids),
+                    timeout=20.0,
+                    what="the two sessions waiting on the manual clock",
+                )
+                old_epoch = supervisor.epoch
+                assert supervisor._lock._conn is not None
+                backend_pid = int(
+                    await supervisor._lock._conn.scalar(text("SELECT pg_backend_pid()"))
+                )
+                terminated = await owner.fetchval("SELECT pg_terminate_backend($1)", backend_pid)
+                assert terminated is True
+                await _wait_until(
+                    lambda: supervisor.ready and supervisor.epoch == old_epoch + 1,
+                    timeout=30.0,
+                    what="ownership to recover after the real connection cut",
+                )
+                new_epoch = supervisor.epoch
+                assert new_epoch == old_epoch + 1
+                old_rows = await owner.fetchval(
+                    "SELECT count(*) FROM runner.runner_states "
+                    "WHERE session_id = ANY($1::uuid[]) AND owner_epoch = $2",
+                    session_ids,
+                    old_epoch,
+                )
+                assert old_rows == 0, "a row was left on the old ownership epoch"
+                for session_id in session_ids:
+                    row = await _runner_row(owner, session_id)
+                    assert row["runner_state"] == "RESTART_PAUSED", row
+                    assert row["pause_reason"] == "DATABASE_LOST", row
+                    assert row["owner_epoch"] == new_epoch, row
+                    assert row["sim_ms"] == 0, row
+                    events = await owner.fetch(
+                        "SELECT event_type FROM runner.session_events "
+                        "WHERE session_id = $1 ORDER BY event_id",
+                        session_id,
+                    )
+                    types = [event["event_type"] for event in events]
+                    assert types.count("RESTART_PAUSED") == 1, types
+                    assert "SESSION_RESUMED" not in types, types
+                state_counts = dict(
+                    await owner.fetch(
+                        "SELECT runner_state, count(*)::int AS n FROM runner.runner_states "
+                        "GROUP BY runner_state"
+                    )
+                )
+                assert state_counts == {"RESTART_PAUSED": 2}, state_counts
+        finally:
+            await supervisor.stop()
+            await app_pool.dispose()
+            await tech_pool.dispose()
+
+    _run(scenario())
+
+
+# --------------------------------------------------------------------------------------
 # A damaged event cursor: cancel still works, speed is a conflict, one log line
 # --------------------------------------------------------------------------------------
 
@@ -1158,7 +1505,7 @@ def test_damaged_event_log_is_cancelled_without_an_event_and_speed_conflicts(
         await supervisor.start()
         await _ready(supervisor)
         try:
-            async with connected(control_urls.owner_dsn) as owner:
+            async with connected(control_urls.admin_dsn) as owner:
                 scenario_id = await _scenario_id(owner)
                 session_id = await _new_session(
                     app_pool, scenario_id, "SYN-DAMAGED", speed=SPEED, limits=MATRIX_LIMITS
@@ -1288,7 +1635,7 @@ def test_noop_start_and_resume_at_live_limit_are_not_429(
         await supervisor.start()
         await _ready(supervisor)
         try:
-            async with connected(control_urls.owner_dsn) as owner:
+            async with connected(control_urls.admin_dsn) as owner:
                 scenario_id = await _scenario_id(owner)
                 a = await _new_session(
                     app_pool, scenario_id, "SYN-CAP-A", speed=SPEED, limits=limits
@@ -2411,7 +2758,7 @@ def test_busy_pool_every_command_times_out_without_loss_or_change(
         held_open = False
         supervisor: RunnerSupervisor | None = None
         try:
-            async with connected(control_urls.owner_dsn) as owner:
+            async with connected(control_urls.admin_dsn) as owner:
                 scenario_id = await _scenario_id(owner)
                 supervisor, cells = await _build_state_matrix(
                     app_pool, tech_pool, owner, scenario_id, clock, MATRIX_LIMITS
