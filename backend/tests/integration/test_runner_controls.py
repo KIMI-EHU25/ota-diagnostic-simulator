@@ -1154,14 +1154,16 @@ def test_api_commands_after_another_owner_took_over_are_503_and_change_nothing(
 
 
 class _SlowDbProxy:
-    """Small TCP proxy that delays PostgreSQL replies by a fixed amount.
+    """Small TCP proxy that delays the ownership connection's replies by 30 ms.
 
     The real API server runs as a subprocess against this proxy, so the ownership
-    connection's check genuinely waits in the database protocol instead of waiting
-    in a monkeypatched helper.  The server opens the ownership connection first (it
-    must hold the advisory lock before taking over); only that connection's replies
-    are delayed by 30 ms, so the command's row-lock wait is not stretched by the
-    proxy and the 5 s limit lands inside the slow ownership check.
+    check genuinely waits in the database protocol instead of in a monkeypatched
+    helper.  A connection that prepares the exact ``SELECT 1`` query (the ownership
+    check, or one one-off readiness check) is followed by watching for that same
+    prepared statement to be executed again: the ownership connection repeats it
+    every 250 ms, while the readiness pool connection does not.  From the second
+    execution on its replies are delayed; the command row-lock wait is never
+    stretched by the proxy.
     """
 
     def __init__(self, host: str, port: int, *, delay: float) -> None:
@@ -1175,7 +1177,7 @@ class _SlowDbProxy:
             def handle(self) -> None:
                 with outer._lock:
                     outer._connections += 1
-                    slow = outer._connections == 1
+                state: dict[str, object] = {"slow": False, "statement": b""}
                 try:
                     upstream = socket.create_connection(outer._target, timeout=10.0)
                 except OSError:
@@ -1184,6 +1186,17 @@ class _SlowDbProxy:
                 def client_to_server() -> None:
                     try:
                         while chunk := self.request.recv(65536):
+                            if b"SELECT 1\x00" in chunk:
+                                start = chunk.find(b"__asyncpg_stmt_")
+                                if start >= 0:
+                                    end = chunk.find(b"\x00", start)
+                                    if end > start:
+                                        state["statement"] = chunk[start:end]
+                            statement = state["statement"]
+                            if statement and chunk.startswith(b"B") and statement in chunk:
+                                state["binds"] = int(state.get("binds", 0)) + 1
+                                if state["binds"] >= 2:
+                                    state["slow"] = True
                             upstream.sendall(chunk)
                     except OSError:
                         pass
@@ -1194,7 +1207,7 @@ class _SlowDbProxy:
                 threading.Thread(target=client_to_server, daemon=True).start()
                 try:
                     while chunk := upstream.recv(65536):
-                        if slow:
+                        if state["slow"]:
                             time.sleep(outer.delay)
                         self.request.sendall(chunk)
                 except OSError:
