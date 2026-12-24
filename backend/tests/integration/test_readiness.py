@@ -32,46 +32,59 @@ async def _set_role_login(dsn: str, role: str, *, enabled: bool) -> None:
         await connection.execute(f"ALTER ROLE {role} {action}")
 
 
-async def _terminate_role_backends(dsn: str, roles: tuple[str, ...]) -> int:
+async def _terminate_role_backends(dsn: str, roles: tuple[str, ...]) -> set[int]:
+    """Terminate the role backends that exist now and return their process ids.
+
+    Only these pids are the old connections a caller may wait for. A role that is
+    allowed to log in again (the runner reconnects at once) may already have new
+    backends with new pids; waiting for the role's count to reach zero would wait
+    forever for connections the test does not need gone.
+    """
+
     async with connected(dsn) as connection:
         rows = await connection.fetch(
-            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+            "SELECT pid, pg_terminate_backend(pid) AS terminated FROM pg_stat_activity "
             "WHERE usename = ANY($1::text[]) AND pid <> pg_backend_pid()",
             list(roles),
         )
-    return len(rows)
+    return {int(row["pid"]) for row in rows}
 
 
-async def _role_backend_count(dsn: str, role: str) -> int:
+async def _role_backend_pids_alive(dsn: str, pids: set[int]) -> set[int]:
+    if not pids:
+        return set()
     async with connected(dsn) as connection:
-        return int(
-            await connection.fetchval(
-                "SELECT count(*) FROM pg_stat_activity WHERE usename = $1", role
-            )
+        rows = await connection.fetch(
+            "SELECT pid FROM pg_stat_activity WHERE pid = ANY($1::int[])", sorted(pids)
         )
+    return {int(row["pid"]) for row in rows}
 
 
-def _wait_role_backends_gone(dsn: str, role: str, *, timeout: float = 8.0) -> None:
+def _wait_role_backends_gone(dsn: str, role: str, pids: set[int], *, timeout: float = 8.0) -> None:
+    """Wait until the connections the caller terminated (identified by pid) are gone."""
+
     deadline = time.monotonic() + timeout
+    live: set[int] = set(pids)
     while time.monotonic() < deadline:
-        if _run(_role_backend_count(dsn, role)) == 0:
+        live = _run(_role_backend_pids_alive(dsn, pids))
+        if not live:
             return
         time.sleep(0.05)
-    raise AssertionError(f"backends of {role} did not terminate")
+    raise AssertionError(f"old backends of {role} did not terminate: {sorted(live)}")
 
 
 def _break_role(urls: DatabaseUrls, role: str) -> None:
     """Make one role unable to log in again (works under trust and password auth)."""
 
     _run(_set_role_login(urls.admin_dsn, role, enabled=False))
-    _run(_terminate_role_backends(urls.admin_dsn, (role,)))
-    _wait_role_backends_gone(urls.admin_dsn, role)
+    pids = _run(_terminate_role_backends(urls.admin_dsn, (role,)))
+    _wait_role_backends_gone(urls.admin_dsn, role, pids)
 
 
 def _restore_role(urls: DatabaseUrls, role: str) -> None:
     _run(_set_role_login(urls.admin_dsn, role, enabled=True))
-    _run(_terminate_role_backends(urls.admin_dsn, (role,)))
-    _wait_role_backends_gone(urls.admin_dsn, role)
+    pids = _run(_terminate_role_backends(urls.admin_dsn, (role,)))
+    _wait_role_backends_gone(urls.admin_dsn, role, pids)
 
 
 def test_schema_mismatch_is_503_and_recovers_without_restart(
