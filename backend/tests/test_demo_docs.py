@@ -23,23 +23,40 @@ def _png_size(path: Path) -> tuple[int, int]:
     return width, height
 
 
-def test_readme_first_screen_has_problem_screenshot_conditions_and_one_command():
+def test_readme_tells_motivation_problem_conditions_picture_and_quick_start_in_this_order():
     text = (ROOT / "README.md").read_text(encoding="utf-8")
-    first_screen = text.split("\n## ", 1)[0]
+    opening = text.split("\n## ", 1)[0]
+    assert "https://kimi-ehu25.github.io/ota-diagnostic-simulator/" in opening
+    assert "not live monitoring" in opening
 
-    assert "Three vehicles appear to be stuck at 50%" in first_screen
-    assert "docs/images/compare-1440-light.png" in first_screen
+    order = [
+        "## Why I built this",
+        "## The engineering problem",
+        "## Three synthetic vehicle conditions",
+        "Three vehicles appear to be stuck at 50%",
+        "do not represent the three real vehicles",
+        "docs/images/compare-1440-light.png",
+        "## Engineering contributions",
+        "## Architecture and implementation",
+        "## Testing and validation",
+        "## Quick start",
+        "./scripts/demo.sh",
+        "## Limitations",
+        "**The public demo is recorded.**",
+        "## Related work",
+        "## Documentation",
+        "## License and disclaimer",
+        "not affiliated with Tesla",
+    ]
+    positions = [text.find(item) for item in order]
+    assert -1 not in positions, order[positions.index(-1)]
+    assert positions == sorted(positions)
+
     assert (ROOT / "docs" / "images" / "compare-1440-light.png").is_file()
     for condition in ("Transfer stall", "Display behind the download", "Missing telemetry"):
-        assert condition in first_screen
-    assert "./scripts/demo.sh" in first_screen
-    assert "M1" not in text
-    assert "M2" not in text
-    assert "does not yet include the database" not in text
-    assert "manifest-like" not in text
-    assert "provenance base fields" not in text
-    assert "352 engine tests" not in text
-    assert "coverage in CI" not in text
+        assert condition in text
+    for internal in ("M1", "M2", "manifest-like", "provenance base fields", "352 engine tests"):
+        assert internal not in text
 
 
 def test_readme_keeps_the_exact_batch_statement_and_its_qualification_together():

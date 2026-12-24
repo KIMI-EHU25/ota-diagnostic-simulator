@@ -1,77 +1,102 @@
 # OTA Diagnostic Simulator
 
-Three vehicles appear to be stuck at 50% during an OTA update, but delivered evidence supports three different conclusions: the transfer has stalled, the owner display is behind the download, or there is not enough current data to tell.
+A deterministic simulator of vehicle software updates with an isolated, rule-based diagnostic engine. It explores what can be concluded when reports are late, missing or contradict what the owner sees.
 
-**[Open the interactive demo](https://kimi-ehu25.github.io/ota-diagnostic-simulator/)** — an interactive replay of recorded diagnostic engine output with synthetic vehicle data. It is not live monitoring.
+**[Open the interactive demo](https://kimi-ehu25.github.io/ota-diagnostic-simulator/)** — a replay of recorded engine output with synthetic vehicles, not live monitoring.
 
-[![Recorded comparison page at t = 600 s, desktop light theme](docs/images/compare-1440-light.png)](https://kimi-ehu25.github.io/ota-diagnostic-simulator/)
+## Why I built this
+
+I have seen long software updates on three Tesla vehicles of different generations: a 2020 Model 3, a 2024 Model Y and a refreshed 2025 Model 3.
+
+In December 2026 I helped troubleshoot an update on the refreshed Model 3. The download took approximately 90 minutes over a mobile hotspot, and for an extended period the progress indicator appeared to remain around 50%. I could not determine whether the update was still progressing, had really stalled, was busy with a step that it did not report, or whether the information was simply not reaching me.
+
+These are personal recollections. They are not measurements, and they are not evidence of a defect. But the uncertainty stayed with me, so I started an independent environment in which the true state is known and a diagnosis can be checked.
+
+## The engineering problem
+
+A technician sees a symptom, and different technical conditions can produce the same one. **What can be concluded from incomplete information, and when is "unknown" the correct answer?**
+
+A real vehicle cannot settle this from the outside, because its true state is hidden. In the simulator the true state is known but kept away from the diagnostic engine. The engine receives only the reports that were delivered, and its conclusions can be compared with the truth.
+
+## Three synthetic vehicle conditions
+
+Three vehicles appear to be stuck at 50% during a software update. They are controlled test cases and do not represent the three real vehicles.
 
 | Condition | What the delivered evidence shows | What the page concludes |
 |---|---|---|
-| Transfer stall | Fresh reports, still connected, zero throughput and retained bytes frozen since t = 400 s | **Download stalled** — check fresh telemetry and connectivity, then observe the next two reports |
-| Display behind the download | Received bytes keep advancing to 75% while the owner display stays at 50% | **Display behind the download** — compare the owner display with reconstructed received progress |
-| Missing telemetry | No report after t = 400 s; the last report is 200 s old at the barrier | **No current reports** — current values are unknown; ask the owner to reconnect and wait for two fresh reports |
+| Transfer stall | Fresh reports, connected, 0 Mbps, no new byte since t = 400 s | **Download stalled** |
+| Display behind the download | 75% received while the owner still sees 50% | **Display behind the download** |
+| Missing telemetry | The last report is 200 s old | **No current reports**: the present state is unknown |
 
-Run the recorded comparison page locally:
+[![Recorded comparison page at t = 600 s, desktop light theme](docs/images/compare-1440-light.png)](https://kimi-ehu25.github.io/ota-diagnostic-simulator/)
+
+## Engineering contributions
+
+- **Diagnosis without hidden knowledge.** The engine cannot reach the injected fault, the scenario name or the true state. Tests enforce this.
+- **Evidence over time.** Each finding names its rule, its values, since when the evidence exists, when it was confirmed, what it cannot tell, and the next check. No finding names a root cause.
+- **Unknown is a result.** A value that is no longer current is shown as "Unknown" with its last known value and time, never as zero.
+- **Isolation in the database.** Owner, application and technician have separate PostgreSQL roles. The technician role can read views only.
+- **Recovery without duplicates.** Each simulated second is stored in one transaction with a checkpoint. After a crash a session waits as "paused by restart" and continues from the same second.
+- **A replay that can be reproduced.** The public recording comes from the real engine and is checked byte for byte in CI. It contains nothing about the injected fault and nothing later than the displayed position.
+
+## Architecture and implementation
+
+```
+simulation            observation              diagnostics              storage and API
+true state, faults →  delivered reports only → findings, uncertainty →  PostgreSQL, REST
+```
+
+One process, Python 3.12, FastAPI, SQLAlchemy and PostgreSQL 16; React, TypeScript and Vite for the page, with small SVG charts and no component library. The rules are deterministic on purpose: there are no real data to learn from.
+
+## Testing and validation
+
+[Hosted CI](https://github.com/KIMI-EHU25/ota-diagnostic-simulator/actions) runs the backend, migration, recording and browser tests for every commit on `main`. Recovery is tested with server processes that are really killed and a database that is really stopped. The [test matrix](docs/test-matrix.md) shows which test covers which requirement.
+
+Executed 200 deterministic regression sessions across four predefined OTA scenarios, validating 2,400 expected conditions. Each scenario runs 50 times with identical results; this is a regression test, not 200 operating conditions and not a concurrency test. See [docs/batch-run.md](docs/batch-run.md).
+
+## Quick start
+
+The recorded page, with Node 22.24.0:
 
 ```bash
 ./scripts/demo.sh
 ```
 
-It requires Node 22.24.0 on `PATH`; the script checks the runtime, installs the locked packages, builds the page, serves it on `127.0.0.1` only and prints the address (default `http://127.0.0.1:4173/ota-demo/`).
-
-## What is recorded on this page
-
-This is an interactive replay of **recorded diagnostic engine output using synthetic vehicle data**. The recording is produced by `scripts/export_demo.py` from the real deterministic engine and committed under `frontend/public/recording/`. It contains only what was observed: delivered vehicle reports, diagnostic results and events, the three vehicle summaries, the version of the engine and policy that produced them, and the observed outcomes. It contains no scenario, seed, injected fault, true stage or state, private reason or runner-only field.
-
-- The page opens at the t = 600 s observation barrier, paused. A visitor sees the three conclusions without clicking.
-- Playback uses a virtual clock with 10x, 30x and 60x speeds, checkpoints at 0, 400, 600 s and the end, and a change-order control. At t = 400 s all three vehicles report the same values and no finding is open.
-- The recording is split: playback requests the part after 600 s only when it passes 600 s. Going back to 600 s or 400 s hides later data again.
-- The page reads the recording directly. A finding's title, tint, key evidence and wording come from its finding code, never from its position or a vehicle name. No vehicle code, scenario or expected diagnosis is hardcoded.
-- `SYN-VEH-101`/`102`/`103` are neutral, content-hash-ordered vehicle codes. They are not case labels.
-
-Read [docs/frontend.md](docs/frontend.md) for the folder boundaries, data flow, the live-adapter seam and regeneration instructions.
-
-## What exists
-
-- The deterministic Python engine: state machine, virtual clock, measurement model, observation allowlist, diagnostic policy 1.0.0 and explainable findings. See [docs/architecture.md](docs/architecture.md), [docs/state-machine.md](docs/state-machine.md), [docs/clock-and-tick.md](docs/clock-and-tick.md) and [docs/diagnostic-policy.md](docs/diagnostic-policy.md).
-- PostgreSQL storage, owner/app/technician roles, six security-barrier technician views, migrations `0001_initial`, `0002_function_defaults` and `0003_runner_recovery`, seed and read/create HTTP API. See [docs/database.md](docs/database.md).
-- A durable runner: one database owner epoch, one atomic transaction per simulated second, checkpoint and rule memory at every tick, `POST /sessions/{id}/start` and `/resume`, and restart/database-loss recovery with explicit `RESTART_PAUSED` reasons. A second server fails safely on the ownership lock. It runs one Uvicorn worker and restores accepted reports, findings and events from their rows rather than from the checkpoint. See [docs/runner-recovery.md](docs/runner-recovery.md).
-- The recorded comparison page described above, built with React 19, TypeScript, Vite and small SVG charts.
-
-The engine regression suite is separate from the recorded page. Executed 200 deterministic regression sessions across four predefined OTA scenarios, validating 2,400 expected conditions. Each scenario runs 50 times with identical results; this is a regression test, not 200 operating conditions and not a concurrency test. See [docs/batch-run.md](docs/batch-run.md).
-
-## What does not exist yet
-
-There is no pause, cancel or speed-change control, no resource-limit handling, no Server-Sent Events stream, no history/live/overview/report pages, no fleet analytics, no Lab UI and no browser workflow beyond the recorded comparison. The runner has start and resume only; controls and limits are later work. The recorded page does not connect to the API, a vehicle, hardware or the network; it reads committed files only. See [docs/frontend.md](docs/frontend.md) for the live-adapter seam a future live source would use.
-
-## Run the checks
-
-Requires CPython 3.12.13, uv 0.12.3, Node 22.24.0 with npm 10.9.9, and PostgreSQL 16.14 as recorded in [docs/toolchain.md](docs/toolchain.md). All databases in tests are temporary and named `_test`.
+All checks, with CPython 3.12.13, uv 0.12.3 and PostgreSQL 16.14 ([toolchain](docs/toolchain.md)):
 
 ```bash
 uv sync --frozen
-./scripts/check-m1.sh                   # tests that need no database
-./scripts/check.sh                      # Ruff, lock and full backend suite with temporary PostgreSQL
-cd frontend
-npm ci
+./scripts/check-m1.sh     # tests that need no database
+./scripts/check.sh        # complete backend suite with a temporary PostgreSQL
+cd frontend && npm ci
 npm run lint && npm run format:check && npm run typecheck && npm test && npm run build
-npx playwright install chromium         # once per machine
-npm run playwright                      # browser tests against built files
+npx playwright install chromium && npm run playwright
 ```
 
-`./scripts/check.sh` runs Ruff, the lock check and the complete backend suite against a temporary PostgreSQL, including the long real-process `kill -9` and database-crash tests. It does not measure coverage, and CI does not call it; CI runs its own coverage command and puts those long process tests in a dedicated `runner-process` job (the normal backend job selects `-m "not runner_process"`). The suite includes the recorded-export byte comparison. Frontend lint, formatting, typecheck, unit tests, build and Chromium browser tests run in the frontend CI job.
+To run simulations locally: prepare PostgreSQL as described in [docs/database.md](docs/database.md), start **one** Uvicorn worker, create a session with `POST /api/v1/sessions` and start it with `POST /api/v1/sessions/{id}/start`. What to do after a crash: [docs/runner-recovery.md](docs/runner-recovery.md).
 
-The local API is documented at `/docs` and served under `/api/v1` once the database commands in [docs/database.md](docs/database.md) are run. Start one Uvicorn worker only: the ownership advisory lock and epoch refuse a second owner against the same database. The runner's single-process limit, restart and database-outage procedure are documented in [docs/runner-recovery.md](docs/runner-recovery.md). The deterministic engine fixtures and the recorded page need no database, server, browser or network service. Timing examples are in [docs/clock-and-tick.md](docs/clock-and-tick.md); the requirement-to-test map is [docs/test-matrix.md](docs/test-matrix.md).
+## Limitations
 
-## Synthetic data and scope
+- **The public demo is recorded.** It is not connected to the backend, a vehicle or a network. Simulations run only on a local installation, started through the REST API; there is no page for them yet.
+- Not available yet: pause, cancel and speed controls, live stream, further pages, hardware.
+- After a gap in the reports the engine can summarize an update as normal before it has enough new evidence. The page says "No abnormality confirmed" instead.
+- The model has no step in which a vehicle still says "downloading" while it processes data that has already arrived. Such a phase would be reported as a stall.
+- Everything is synthetic, and the thresholds are design choices. Nothing here measures real vehicles, networks or technicians. Automated page tests use Chromium only.
 
-All vehicles, identifiers, versions, telemetry, schedules and outcomes are synthetic. This is an independent educational project and is not a Tesla product or affiliated with Tesla. This project does not control any vehicle and uses no real credentials, VINs, APIs or private data. No finding claims a root cause, no hardware is involved and nothing here is measured technician performance.
+## Related work
 
-## Design invariants
+- [Mender](https://docs.mender.io/overview/deployment) shows which deployment state a device reported. This project asks what to conclude when that report is late, missing or contradicted.
+- [Uptane](https://uptane.org/docs/latest/standard/uptane-standard) is a standard for secure vehicle updates. It protects what is installed; this project looks at what can be known while an update is under way.
+- The AUTOSAR specification for [fault memory in control units (DEM)](https://www.autosar.org/fileadmin/standards/R21-11/CP/AUTOSAR_SWS_DiagnosticEventManager.pdf) separates "failed" from "test not completed". The engine does not make this distinction yet; it is planned.
 
-- Diagnostics receives only delivered observations, a read-only policy and evaluation time.
-- No scenario name, seed, injected fault timing or private simulator state enters it.
-- Findings describe observable symptoms or observability gaps, not invented root causes.
-- A value the engine marks as stale is shown as Unknown with its last known value and time; it is never shown as zero or as a current measurement.
-- Conclusions follow finding codes and delivered data, not vehicle codes, column order or scenario labels.
+Long updates can be normal: an [older Model 3 owner's manual](https://www.manualslib.com/manual/1339330/Tesla-Model-3.html?page=102) mentions up to three hours. The project implements none of these systems and claims no conformity.
+
+## Documentation
+
+[Architecture](docs/architecture.md) · [diagnostic policy](docs/diagnostic-policy.md) · [clock and tick](docs/clock-and-tick.md) · [state machine](docs/state-machine.md) · [database](docs/database.md) · [comparison page](docs/frontend.md) · [runner recovery](docs/runner-recovery.md)
+
+## License and disclaimer
+
+[MIT](LICENSE) for the original code of this project. Third-party packages keep their own licenses and are not part of this repository; `backend/migrations/script.py.mako` follows the template of Alembic (MIT). The license gives no right to use the names of manufacturers.
+
+This is an independent educational project. It is not a Tesla product and not affiliated with Tesla, and it uses no proprietary Tesla data. All vehicles, identifiers, versions, telemetry and outcomes in this repository are synthetic. It does not control any vehicle and contains no real credentials, VINs or private data.
