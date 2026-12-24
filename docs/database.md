@@ -360,13 +360,20 @@ contains no submitted value, SQL, driver message, URL or stack trace; logs conta
 exception type, request id and path. Readiness checks both pools and the Alembic head and
 recovers without restart.
 
+A 503 from one of the five control commands says "The result could not be confirmed; the
+change may have been stored. Repeating the command is safe." — also where it is certain
+that nothing was stored — because the command may have committed before its answer was
+lost. Every other route keeps "The database is unavailable."
+
 Every HTTP route, including routes without a body and the docs/OpenAPI routes, accepts at
 most **65,536 bytes (64 KiB)** of request content. A declared `Content-Length` above that
 is refused before the body is read; otherwise received bytes are counted while reading and
 reading stops at the first byte over the limit, so a missing or too-small declaration does
 not hide an oversized body. The answer is 413 `PAYLOAD_TOO_LARGE` in the usual envelope,
 with `details: {"limit": 65536}` and a message naming the 65536-byte limit; body content is
-neither echoed nor logged. A body at the limit is replayed to the route unchanged. OpenAPI
+neither echoed nor logged. A body at the limit is replayed to the route unchanged.
+Compressed bodies are not unpacked: a gzip body is rejected as malformed JSON (422), and
+`Content-Encoding` alone is ignored. OpenAPI
 documents 413 on every API route, 429 on create/start/resume, and a 409 at the five
 commands as the session-state conflict (not a duplicate resource).
 
@@ -395,7 +402,9 @@ view. All five command routes wrap the command and that read in one answer deadl
 `COMMAND_ANSWER_TIMEOUT_SECONDS` (9 s); the transaction itself keeps its 5 s
 `COMMAND_TIMEOUT_SECONDS`. If all three technician connections are in use, the change can
 commit and the request answers `503 DATABASE_UNAVAILABLE` at the answer deadline. The
-stored change remains. Retrying the same command is safe: it is now the unchanged/no-op
+message says the result could not be confirmed, the change may have been stored and
+repeating the command is safe. The stored change remains. Retrying the same command is
+safe: it is now the unchanged/no-op
 200 answer and starts no second task (start/resume), while the stored pause, cancel or
 speed is already in effect. A command that cannot obtain an application connection is
 stopped by its 5 s transaction timeout before committing and also answers 503.
@@ -444,11 +453,12 @@ three decimals, measured by the current owner's in-memory speed meter. The lates
 credits at most one expected tick interval (`1/speed`, zero at `instant`) of simulated
 progress; waiting for the next tick therefore does not lower the rate (no flicker at 1x),
 while a longer stall does: with 5 s without a committed tick at 60x the answer is about
-30. It is `null` for `CREATED`, paused, `FINISHED` and `CANCELLED`
-sessions, before at least 10 s of running samples exist, immediately after a resume or a
-speed change (the window resets), and after a restart or lost ownership until the new
-owner has measured 10 s. A whole 10 s window without a committed tick leaves no anchor,
-so `achieved_speed` becomes `null` again rather than freezing at the last number. It is
+30. After a whole 10 s window without a committed tick it is **`0.0`**, not `null` and
+not the last number: we looked and nothing moved. It is `null` for every state that is
+not running (`CREATED`, operator- or restart-paused, `FINISHED`, failed or `CANCELLED`),
+before at least 10 s of running samples exist, immediately after a resume or a speed
+change (the window resets), and after a restart or lost ownership until the new owner
+has measured 10 s. It is
 not stored and is not a view column. The list and
 single-session reads and every command response use this same answer: the response is
 read back through the technician view after the write commits and then enriched with the

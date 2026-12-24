@@ -78,7 +78,7 @@ What to expect:
   shows the stored request. `instant` is only a speed: pause, cancel and speed changes
   work there as at any other speed, including with ten sessions at `instant`. A stall
   shows in the measurement: 5 s without a committed tick at 60x reports about 30; after a
-  whole 10 s window without a tick it is `null` again.
+  whole 10 s window without a tick it is `0.0`, not `null`: we looked and nothing moved.
 - **A per-session limit** ends the session as `FINISHED` with the private
   `stop_reason=RESOURCE_LIMIT` and one `RESOURCE_LIMIT` event. A tick that would exceed
   the telemetry budget is not executed. For events, the last row is reserved: a tick runs
@@ -162,8 +162,10 @@ reason `STATE_UNREADABLE`.
   task and no pool connection is lost, and a retry after the pool is free is safe.
 - When all three technician connections are held, a command can already have committed
   when its answer cannot be read. The whole command, including that read, is bounded by
-  the 9 s answer deadline; it answers `503 DATABASE_UNAVAILABLE` within 10 s. The change
-  stands; repeating the command is a 200 no-op (start/resume creates no second task).
+  the 9 s answer deadline; it answers `503 DATABASE_UNAVAILABLE` within 10 s with a
+  message saying the result could not be confirmed, the change may have been stored and
+  repeating the command is safe. The change stands; repeating the command is a 200 no-op
+  (start/resume creates no second task).
 - A command that returns 503 after a lost answer may or may not have committed. Do not
   guess from the error: repeat the request. The state table makes the second answer final
   and no second task is created.

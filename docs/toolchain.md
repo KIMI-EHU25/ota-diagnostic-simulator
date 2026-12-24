@@ -100,7 +100,7 @@ Run on 2026-12-24 with the Node 22 directory first on `PATH`:
 | `cd frontend && npm run build` | exit 0; Vite built `dist/` with relative `./assets/` paths |
 | `cd frontend && npx playwright install chromium` | exit 0; Playwright 1.66.1, Chromium 161.0.8219.4 and its headless shell installed |
 | `cd frontend && npm run playwright` | exit 0; 15 Chromium browser tests against the built files |
-| `./scripts/check.sh` | exit 0; static checks plus 767 backend tests (487 no-database + 280 PostgreSQL integration), including the real-process recovery tests |
+| `./scripts/check.sh` | exit 0; static checks plus 773 backend tests (488 no-database + 285 PostgreSQL integration), including the real-process recovery tests |
 | `cd frontend && npm run screenshots` | exit 0; four real screenshots in `docs/images/`; scrolled/pressed views go to ignored test-results |
 | `uv run --frozen python scripts/export_demo.py --check` | exit 0; both recorded parts reproduce byte for byte |
 
@@ -123,10 +123,11 @@ See [docs/frontend.md](frontend.md) for the page architecture and adapter seam a
 PostgreSQL. Coverage is measured with the command above; it includes the API child
 process as well as the in-process tests. `backend/tests/test_environment.py` checks the
 exact approved frontend package list and lock versions as well as the Python pins. Over
-the whole non-process suite the four hosted parts combine to **93% line coverage**
-(4,732 of 5,070 statements, 93.33%), and the combined report lists every source module
-(43 files). The command excludes the long `runner_process` tests; the dedicated CI job
-runs those six without coverage.
+the whole non-process suite the four hosted parts combine to **93% line coverage**; the
+exact statement total and per-file report for this tree are in the clean-clone test
+report, and the combined report lists every source module (43 files). The command
+excludes the long `runner_process` tests; the dedicated CI job runs those six without
+coverage.
 
 ## Hosted CI backend split
 
@@ -135,28 +136,29 @@ the whole suite. `backend-static` runs the lock check, the export check and the 
 once. The non-process tests run in four disjoint parts; the file lists are the top-level
 `BACKEND_*_FILES` values of `.github/workflows/ci.yml`:
 
-| Job | Tests | Files | Local wall time (load-inflated upper bound) |
+| Job | Tests | Files | Local wall time (previous 767-test tree; load-inflated upper bound) |
 |---|---|---|---|
-| `backend-unit` (no database) | 487 | 24 | 12:07 |
-| `backend-integration-1` | 86 | 11 | 13:51 |
+| `backend-unit` (no database) | 488 | 24 | 12:07 |
+| `backend-integration-1` | 90 | 11 | 13:51 |
 | `backend-integration-2` | 87 | 10 | 7:21 |
-| `backend-integration-3` | 101 | 3 | 26:36 |
+| `backend-integration-3` | 102 | 3 | 26:36 |
 
-The sum is 487 + 86 + 87 + 101 = 761 non-process tests; the 6 `runner_process` tests run
-only in the `runner-process` job, for 767 backend tests in total. `backend-coverage`
+The sum is 488 + 90 + 87 + 102 = 767 non-process tests; the 6 `runner_process` tests run
+only in the `runner-process` job, for 773 backend tests in total. `backend-coverage`
 re-collects the node ids of each part and of the whole `pytest -m "not runner_process"`
-collection, fails unless the four sets are pairwise disjoint and their union is all 761,
+collection, fails unless the four sets are pairwise disjoint and their union is all 767,
 then downloads the four `coverage-backend-*` artifacts with `merge-multiple: true` into
 `coverage-parts/`, runs `coverage combine coverage-parts/part-*` and prints
 `coverage report --show-missing`. Each part runs its tests with
 `--cov=ota_sim --cov-report=` and its own `COVERAGE_FILE=coverage-parts/part-<part>`.
-Those four times were measured on the authoring host while other test suites and a
-container build were using the same machine (load 15-30, and up to 60-76 with heavy swap
-pressure); they are load-inflated upper bounds, not quiet-host timings. The
-`backend-integration-2` value is a solo rerun after one load timeout in the batch. On the
-previous 736-test tree at low load the same parts took 3:40 (unit), 3:48, 3:59 and 7:13;
-hosted CI gives every part its own runner. The previous unsplit backend job took 16.5 of
-its 25 hosted minutes. The
+Those four times are from the previous 767-test tree and were measured on the authoring
+host while other suites and a container build used the same machine (load 15-30, and up
+to 60-76 with heavy swap pressure); they are load-inflated upper bounds, not quiet-host
+timings. Six tests were added afterwards; the clean-clone run of the 773-test tree is in
+the test report. The `backend-integration-2` value is a solo rerun after one load timeout
+in the batch. On the earlier 736-test tree at low load the same parts took 3:40 (unit),
+3:48, 3:59 and 7:13; hosted CI gives every part its own runner. The previous unsplit
+backend job took 16.5 of its 25 hosted minutes. The
 `runner-process` job runs the six `runner_process` tests on `ubuntu-24.04` with a local
 PostgreSQL 16 and no coverage; the unchanged `migration` and `frontend` jobs complete the
 workflow.
@@ -167,7 +169,7 @@ The local PostgreSQL 16.14 installation is used only through disposable clusters
 in this repository uses the owner's server on port 5432.
 
 ```bash
-./scripts/check-m1.sh                 # 487 tests, no database service
+./scripts/check-m1.sh                 # 488 tests, no database service
 ./scripts/test-db.sh uv run --frozen pytest backend/tests/integration
 ./scripts/check.sh                    # all static checks and all tests with a temporary PostgreSQL
 ```

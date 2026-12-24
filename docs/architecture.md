@@ -275,11 +275,13 @@ compatibility), `requested_speed` (equal to it; the `runner_states.speed` column
 time** ending now (or at the latest committed sample if later). The latest sample credits
 at most one expected tick interval of simulated progress, so waiting for the next tick
 does not lower a 1x rate (no flicker), while a longer stall does: 5 s without a tick at
-60x reports about 30. `achieved_speed` is a number once at least 10 s of running data
-exist in the current window. It is `null` before that, while paused or finished,
-immediately after a resume or speed change, and after a restart or lost ownership until
-the new owner has measured 10 s. After a whole window with no committed tick there is no
-anchor, so it becomes `null` again rather than freezing. Waiting and measurement use an injectable monotonic clock
+60x reports about 30, and once a whole 10 s window has passed without a committed tick
+the answer is `0.0` — not `null` and not the last number: we looked and nothing moved.
+`achieved_speed` is a number once at least 10 s of running data exist in the current
+window. It is `null` before that, in every state that is not running (created,
+operator- or restart-paused, finished, failed or cancelled), immediately after a resume
+or speed change, and while this process has lost ownership or after a restart until the
+new owner has measured 10 s. Waiting and measurement use an injectable monotonic clock
 (`ota_sim.runner.clock.Clock`; `SystemClock` in production), so tests move time without
 real waiting. Pausing freezes sampling, timers, retry deadlines and report age: a real
 pause of any length changes no result.
@@ -325,11 +327,15 @@ route, including routes without a body and the docs/OpenAPI routes. `Content-Len
 checked first; without it (or with a smaller declaration) bytes are counted while reading
 and reading stops at the first byte over. Oversized requests get 413
 `PAYLOAD_TOO_LARGE` with `details: {"limit": 65536}` in the usual error envelope, naming
-the limit, with no body content echoed or logged. A control command and its post-commit
+the limit, with no body content echoed or logged. Compressed bodies are not unpacked: a
+gzip body is rejected as malformed JSON (422), and `Content-Encoding` alone is ignored.
+A control command and its post-commit
 technician read share one 9 s answer deadline (`COMMAND_ANSWER_TIMEOUT_SECONDS`); its
 transaction keeps the 5 s `COMMAND_TIMEOUT_SECONDS`. If the change committed but the
-answer cannot be read, the request answers 503 `DATABASE_UNAVAILABLE`; the change stands
-and a retry is a safe no-op 200.
+answer cannot be read, the request answers 503 `DATABASE_UNAVAILABLE` with "The result
+could not be confirmed; the change may have been stored. Repeating the command is
+safe."; the change stands and a retry is a safe no-op 200. Other routes keep the plain
+"The database is unavailable." text.
 
 ## Version numbers
 
