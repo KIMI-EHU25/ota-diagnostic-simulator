@@ -105,8 +105,9 @@ def test_achieved_is_unknown_until_a_full_window_has_elapsed() -> None:
     meter.record("session", 10.0, 10_000)
     # A sample exactly one window old is enough to anchor the first result.
     assert meter.achieved("session", 10.0) == 1.0
-    # Without a sample later than the anchor there is no rate to report.
-    assert meter.achieved("session", 20.0) is None
+    # A whole window without a sample after the anchor is measured as zero,
+    # not unknown: we looked and nothing moved.
+    assert meter.achieved("session", 20.0) == 0.0
 
 
 @pytest.mark.parametrize("speed", [1, 5, 10, 30, 60, 120])
@@ -192,12 +193,12 @@ def test_pause_reset_leaves_the_rate_unknown_for_a_day_and_resume_starts_over() 
     assert meter.achieved("session", resumed_at + 10.0) == 30.0
 
 
-def test_a_long_gap_without_new_samples_makes_the_rate_unknown() -> None:
+def test_a_long_gap_without_new_samples_makes_the_rate_zero() -> None:
     meter = SpeedMeter(window_seconds=10.0)
     for tick in range(0, 301):
         meter.record("session", tick / 30, tick * 1000)
     assert meter.achieved("session", 10.0) == 30.0
-    assert meter.achieved("session", 10.0 + 86_400.0) is None
+    assert meter.achieved("session", 10.0 + 86_400.0) == 0.0
 
 
 def test_speed_change_reset_discards_the_previous_cadence() -> None:
@@ -220,7 +221,7 @@ def test_duplicate_timestamps_are_safe_and_only_later_samples_count() -> None:
     # Samples at one instant cannot produce a finite rate.
     for sim_ms in (0, 1000, 2000):
         meter.record("same", 5.0, sim_ms)
-    assert meter.achieved("same", 15.0) is None
+    assert meter.achieved("same", 15.0) == 0.0
 
     # Duplicate samples at the anchor: the latest sample at that instant anchors.
     meter.record("dup", 0.0, 0)
@@ -232,7 +233,7 @@ def test_duplicate_timestamps_are_safe_and_only_later_samples_count() -> None:
     assert meter.achieved("dup", 10.0) == pytest.approx(0.95, abs=1e-3)
 
     meter.record("only", 10.0, 1000)
-    assert meter.achieved("only", 20.0) is None
+    assert meter.achieved("only", 20.0) == 0.0
 
 
 def test_a_decreasing_simulated_clock_is_clamped_to_zero() -> None:
@@ -304,9 +305,29 @@ def test_a_60x_stall_shows_about_half_the_requested_speed_after_five_seconds() -
     assert stalled == pytest.approx(30.1, abs=0.1)
     assert 0.0 < stalled < 60.0
 
-    # A full window without a committed tick leaves no anchor before the window
-    # start, so the rate is unknown rather than frozen at its last value.
-    assert meter.achieved("session", 20.0) is None
+    # As time goes on the one-interval credit is used up and the rate keeps
+    # falling until a full window has passed without a tick.
+    at_nine_point_nine = meter.achieved("session", 19.9)
+    assert at_nine_point_nine is not None
+    assert at_nine_point_nine == pytest.approx(0.8, abs=0.1)
+    assert at_nine_point_nine < stalled
+
+    # A full window without a committed tick is zero, not unknown and not frozen
+    # at its last value.
+    assert meter.achieved("session", 20.0) == 0.0
+    assert meter.achieved("session", 25.0) == 0.0
+
+
+def test_a_full_window_without_a_tick_reports_zero_not_unknown() -> None:
+    meter = SpeedMeter(window_seconds=10.0)
+    meter.record("session", 0.0, 0, interval=1.0)
+    meter.record("session", 10.0, 10_000, interval=1.0)
+    assert meter.achieved("session", 9.999) is None
+    assert meter.achieved("session", 10.0) == 1.0
+    nearly_nine = meter.achieved("session", 19.999)
+    assert nearly_nine is not None and 0.0 < nearly_nine < 1.0
+    assert meter.achieved("session", 20.0) == 0.0
+    assert meter.achieved("session", 25.0) == 0.0
 
 
 def test_a_one_x_tick_wait_does_not_flicker_and_an_over_interval_stall_falls() -> None:

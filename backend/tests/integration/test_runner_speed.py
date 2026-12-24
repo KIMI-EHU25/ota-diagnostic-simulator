@@ -882,8 +882,9 @@ def test_a_stalled_tick_lowers_achieved_speed_while_the_runner_row_is_locked(
     seconds of data, so the 600 committed ticks report 60.  An owner transaction then
     holds the runner row FOR UPDATE and the clock moves 5 s: the next tick wakes and
     waits for that row, commits nothing, and the achieved speed falls to about 30
-    instead of staying at its last value.  After the lock is released the blocked
-    tick commits and the session is cancelled cleanly.
+    instead of staying at its last value.  By 10 s without a tick the answer is 0.0
+    (not null); after the lock is released the blocked tick commits and the session
+    is cancelled cleanly, where the answer is null again.
     """
 
     speed = 60
@@ -934,6 +935,23 @@ def test_a_stalled_tick_lowers_achieved_speed_while_the_runner_row_is_locked(
                     assert still["sim_ms"] == 600 * TICK_MS, (
                         "a tick committed while the runner row was locked"
                     )
+
+                    # Another 4.9 s: still running and still no tick, the rate has
+                    # fallen below one.
+                    clock.advance(4.9)
+                    nearly_a_window = supervisor.achieved_speed(session_id)
+                    assert nearly_a_window is not None
+                    assert nearly_a_window == pytest.approx(0.7, abs=0.15), nearly_a_window
+                    assert 0.0 < nearly_a_window < stalled
+
+                    # A full 10 s since the last committed tick: we looked and
+                    # nothing moved, so the answer is 0.0, not null.
+                    clock.advance(0.1)
+                    no_ticks_for_a_window = supervisor.achieved_speed(session_id)
+                    assert no_ticks_for_a_window == 0.0, no_ticks_for_a_window
+                    still = (await _runner_rows(owner, [session_id]))[session_id]
+                    assert still["runner_state"] == "RUNNING", still
+                    assert still["sim_ms"] == 600 * TICK_MS, still
                 finally:
                     await transaction.rollback()
 
@@ -947,6 +965,7 @@ def test_a_stalled_tick_lowers_achieved_speed_while_the_runner_row_is_locked(
                 )
                 cancelled = await supervisor.cancel_session(session_id)
                 assert cancelled.state is RunnerStatus.CANCELLED
+                assert supervisor.achieved_speed(session_id) is None
         finally:
             await supervisor.stop()
             await app_pool.dispose()

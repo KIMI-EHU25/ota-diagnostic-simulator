@@ -10,8 +10,10 @@ committing ticks must not keep showing its last achieved rate.
 The window is measured on the real clock, so a stall shows up while it happens.
 At most one expected tick interval of simulated progress is credited after the
 latest sample: waiting for the next tick does not lower the rate (no flicker at
-1x between ticks), while a longer stall does. The runner never uses the number
-to catch up.
+1x between ticks), while a longer stall does. Once a whole window has passed
+without a committed tick the meter reports ``0.0``: it looked and nothing moved.
+Before a full window of running data exists it reports ``None``. The runner
+never uses the number to catch up.
 """
 
 from __future__ import annotations
@@ -101,13 +103,20 @@ class SpeedMeter:
     def achieved(self, session_id: Hashable, now: float) -> float | None:
         """Return achieved speed at ``now``, or ``None`` while there is not enough data.
 
-        A result needs one sample at or before ``now - window_seconds`` and at
-        least one later sample. The anchor is the latest such old sample; the
+        A non-zero result needs one sample at or before ``now - window_seconds``
+        and at least one later sample. The anchor is the latest such old sample; the
         window ends at ``now`` (or at the latest sample if that is later), not at
         the latest sample, so real time without a committed tick counts against
         the rate. The latest sample credits at most one expected tick interval of
         simulated progress, measured from its ``interval``, so waiting for the
         next tick keeps the rate steady while a longer stall lowers it.
+
+        When a whole window has passed without a tick there is no later sample:
+        the anchor is the latest sample, the measured rate is ``0.0``, not
+        ``None``. ``None`` is returned only before any sample or before a full
+        window of data exists (the time since start, resume, speed change or
+        restart); the supervisor and the API also answer ``None`` for every state
+        other than running and while this process has lost ownership.
 
         The rate is simulated seconds (not milliseconds) per real second, clamped
         to zero and rounded to 3 decimals.
@@ -117,8 +126,13 @@ class SpeedMeter:
             return None
         cutoff = float(now) - self._window_seconds
         anchor_index = bisect_right(samples, cutoff, key=_sample_at) - 1
-        if anchor_index < 0 or anchor_index >= len(samples) - 1:
+        if anchor_index < 0:
             return None
+        if anchor_index >= len(samples) - 1:
+            # Every sample is at or before the window start: a whole window has
+            # passed without a committed tick. We looked and nothing moved; the
+            # rate is zero, not unknown.
+            return 0.0
         anchor = samples[anchor_index]
         latest = samples[-1]
         end = max(float(now), latest.at)
