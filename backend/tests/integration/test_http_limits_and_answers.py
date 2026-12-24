@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gzip
 import http.client
 import json
 import re
@@ -592,6 +593,119 @@ def test_documentation_and_unknown_routes_are_bounded_too(api_client: httpx.Clie
         assert body["details"] == {"limit": 65536}, (method, path)
 
 
+def test_the_body_limit_counts_utf8_bytes_not_characters(api_client: httpx.Client) -> None:
+    """A multibyte body is 65,536 bytes at the limit and 65,537 bytes one over it."""
+
+    at_limit = ("é" * (LIMIT // 2)).encode("utf-8")
+    assert len(at_limit) == LIMIT
+    assert len(at_limit.decode("utf-8")) == LIMIT // 2, "the characters are half the bytes"
+    accepted = api_client.request("GET", "/health/live", content=at_limit)
+    assert accepted.status_code == 200, accepted.text[:300]
+    assert accepted.json() == {"status": "alive"}
+
+    # The same bytes are not JSON: they reach the parser (422), not the 413 gate.
+    parsed = api_client.post(
+        "/vehicles", content=at_limit, headers={"Content-Type": "application/json"}
+    )
+    assert_error(parsed, 422, "VALIDATION_ERROR")
+
+    over = at_limit + b"a"
+    assert len(over) == LIMIT + 1
+    refused = api_client.post(
+        "/vehicles", content=over, headers={"Content-Type": "application/json"}
+    )
+    envelope = assert_error(refused, 413, "PAYLOAD_TOO_LARGE")
+    assert envelope["details"] == {"limit": LIMIT}
+    assert "65536" in envelope["message"]
+
+
+def test_oversized_broken_json_is_413_in_one_body_and_in_many_small_parts(
+    api_server: support.ApiServer, api_client: httpx.Client
+) -> None:
+    """Too large wins over a JSON syntax error, including in tiny chunked parts.
+
+    The same prefix at the limit is invalid JSON and answers 422; one byte over the
+    byte limit answers 413 before the JSON parser is reached, whether the bytes arrive
+    in one body or in many small chunks. Nothing is stored for either refusal.
+    """
+
+    before = support.list_items(api_client, "/vehicles")
+    prefix = b'{"synthetic_code":"SYN-BROKEN","profile":'
+    at_limit = prefix + b"x" * (LIMIT - len(prefix))
+    over = at_limit + b"x"
+    assert len(at_limit) == LIMIT
+    assert len(over) == LIMIT + 1
+
+    # One body with a declared length: 422 at the limit (invalid JSON), 413 over it.
+    limit_response = api_client.post(
+        "/vehicles", content=at_limit, headers={"Content-Type": "application/json"}
+    )
+    assert_error(limit_response, 422, "VALIDATION_ERROR")
+    over_response = api_client.post(
+        "/vehicles", content=over, headers={"Content-Type": "application/json"}
+    )
+    envelope = assert_error(over_response, 413, "PAYLOAD_TOO_LARGE")
+    assert envelope["details"] == {"limit": LIMIT}
+
+    async def tiny_chunks(body: bytes) -> AsyncIterator[bytes]:
+        # Many small parts, no Content-Length: the parser must never see the body.
+        for offset in range(0, len(body), 97):
+            yield body[offset : offset + 97]
+
+    async def scenario() -> None:
+        async with httpx.AsyncClient(base_url=api_server.api_url, timeout=30.0) as client:
+            for body, expected in ((at_limit, 422), (over, 413)):
+                request = client.build_request(
+                    "POST",
+                    "/vehicles",
+                    content=tiny_chunks(body),
+                    headers={"Content-Type": "application/json"},
+                )
+                assert "content-length" not in request.headers
+                assert request.headers.get("transfer-encoding") == "chunked"
+                response = await client.send(request)
+                if expected == 413:
+                    envelope = assert_error(response, 413, "PAYLOAD_TOO_LARGE")
+                    assert envelope["details"] == {"limit": LIMIT}
+                else:
+                    assert_error(response, 422, "VALIDATION_ERROR")
+
+    asyncio.run(scenario())
+    assert support.list_items(api_client, "/vehicles") == before
+
+
+def test_a_gzip_body_is_not_unpacked_and_is_malformed_json(
+    api_client: httpx.Client,
+) -> None:
+    payload = json.dumps(_vehicle_payload(support.new_vehicle_code())).encode("utf-8")
+    compressed = gzip.compress(payload)
+    assert compressed != payload and gzip.decompress(compressed) == payload
+
+    response = api_client.post(
+        "/vehicles",
+        content=compressed,
+        headers={"Content-Type": "application/json", "Content-Encoding": "gzip"},
+    )
+    body = assert_error(response, 422, "VALIDATION_ERROR")
+    assert body["details"]["errors"], body
+
+
+def test_content_encoding_header_alone_is_ignored(api_client: httpx.Client) -> None:
+    code = support.new_vehicle_code()
+    payload = json.dumps(_vehicle_payload(code)).encode("utf-8")
+    assert payload[:2] != b"\x1f\x8b"
+
+    response = api_client.post(
+        "/vehicles",
+        content=payload,
+        headers={"Content-Type": "application/json", "Content-Encoding": "gzip"},
+    )
+    assert response.status_code == 201, response.text[:500]
+    created = response.json()
+    assert created["synthetic_code"] == code
+    assert api_client.get(f"/vehicles/{created['id']}").json() == created
+
+
 # --------------------------------------------------------------------------------------
 # Whole-command answer deadline while the three technician connections are held
 # --------------------------------------------------------------------------------------
@@ -773,6 +887,10 @@ def test_each_control_command_answers_503_within_ten_seconds_when_the_technician
                         )
                         envelope = assert_error(response, 503, "DATABASE_UNAVAILABLE")
                         assert envelope["details"] == {}, (command, envelope["details"])
+                        assert envelope["message"] == (
+                            "The result could not be confirmed; the change may have been "
+                            "stored. Repeating the command is safe."
+                        ), (command, envelope["message"])
 
                     # The change is stored although its answer could not be read.
                     after_rows = await _runner_rows(owner, list(session_ids.values()))
