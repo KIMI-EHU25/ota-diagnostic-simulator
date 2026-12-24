@@ -52,7 +52,12 @@ erDiagram
 - `runner.session_events`: PK `(session_id, event_id)`, `event_id > 0`, `sim_ms bigint`,
   `recorded_at timestamptz`, `event_type`, `visibility` (OBSERVED, ADMIN, PRIVATE),
   `schema_version`, `payload jsonb` (must be a JSON object and at most 16,384 bytes as
-  text). Append-only; triggers are not used. Event types cover lifecycle, speed, telemetry,
+  text). Append-only; triggers are not used. `recorded_at` is the database's
+  `DEFAULT now()`: the UTC wall-clock time at which the writing transaction started. It is
+  informational only, not an ordering key. Events in one transaction share it, and a
+  wall-clock adjustment can make it earlier than a row written before. Events are ordered
+  by `event_id` (contiguous 1..n for an intact log), and `sim_ms` never decreases; a
+  reader must not require `recorded_at` to be nondecreasing. Event types cover lifecycle, speed, telemetry,
   transition, diagnosis and resolution (`FINDING_OPENED`, `FINDING_SUSPENDED`,
   `FINDING_RESUMED`, `FINDING_RECOVERED`, `FINDING_ENDED_UNRESOLVED`), restart and an
   unlisted `OWNER_CHANGED` administrative event. The control events carry typed payloads:
@@ -303,9 +308,14 @@ All control commands and the creation path acquire their locks in one order:
 
 `pause`, `cancel` and the speed change take steps 1 and 2 only. A tick takes the session
 row `FOR UPDATE` only (never the ownership row and never the advisory lock); it reads the
-telemetry count and `last_event_id` under that row lock. Takeover locks the ownership row
-`FOR UPDATE`, raises the epoch and then locks the `RUNNING` session rows in ID order; it
-does not take the advisory lock.
+telemetry count and `last_event_id` under that row lock, and rejects a runtime whose
+stored speed, owner epoch or `sim_ms` does not match the row. The conditional update that
+reserves the tick's event ids repeats the stored-speed predicate. Takeover locks the
+ownership row `FOR UPDATE`, raises the epoch and then locks the `RUNNING` session rows in
+ID order; it does not take the advisory lock. A pause, cancel or speed command that opens
+while a takeover holds the ownership row waits on its `FOR SHARE`; after the takeover
+commits it reads the raised epoch and answers 503 without changing the session (beyond
+the takeover's own restart pause).
 
 This order cannot deadlock. The advisory lock is one fixed key, not per session, and is
 always taken last, by commands that already hold their session row. A session row is never
@@ -317,7 +327,10 @@ can wait for a lock held by a waiter in a cycle.
 
 A command is bounded. Each command runs under a per-session asyncio lock and a 5 s command
 timeout (`COMMAND_TIMEOUT_SECONDS`); the API answers within 10 s even when all ten
-application connections are in use. A timeout, a lost ownership (the process is no longer
+application connections are in use. The lock entry is held weakly: it exists only while a
+command holds or waits for it, so unknown session ids and ended sessions leave no lock
+entry, and a lock somebody waits for is never removed. A timeout, a lost ownership (the
+process is no longer
 ready or the ownership row names another epoch), a connection-layer failure, or a
 SQLAlchemy connection error while the command runs is 503 `DATABASE_UNAVAILABLE` with a
 safe message. Nothing is changed by a command that did not commit, and retrying is safe: a repeat of a committed
@@ -347,6 +360,16 @@ contains no submitted value, SQL, driver message, URL or stack trace; logs conta
 exception type, request id and path. Readiness checks both pools and the Alembic head and
 recovers without restart.
 
+Every HTTP route, including routes without a body and the docs/OpenAPI routes, accepts at
+most **65,536 bytes (64 KiB)** of request content. A declared `Content-Length` above that
+is refused before the body is read; otherwise received bytes are counted while reading and
+reading stops at the first byte over the limit, so a missing or too-small declaration does
+not hide an oversized body. The answer is 413 `PAYLOAD_TOO_LARGE` in the usual envelope,
+with `details: {"limit": 65536}` and a message naming the 65536-byte limit; body content is
+neither echoed nor logged. A body at the limit is replayed to the route unchanged. OpenAPI
+documents 413 on every API route, 429 on create/start/resume, and a 409 at the five
+commands as the session-state conflict (not a duplicate resource).
+
 ### A committed create whose response cannot be read
 
 `POST /api/v1/sessions` writes its six rows through the application pool and then reads
@@ -364,6 +387,18 @@ request (or a transport error after sending it) should therefore look at the lis
 when its session is not in the list. `GET /api/v1/vehicles` serves the same purpose
 after a vehicle create.
 
+
+### A committed command whose answer cannot be read
+
+A control command commits before its session answer is read back through the technician
+view. All five command routes wrap the command and that read in one answer deadline,
+`COMMAND_ANSWER_TIMEOUT_SECONDS` (9 s); the transaction itself keeps its 5 s
+`COMMAND_TIMEOUT_SECONDS`. If all three technician connections are in use, the change can
+commit and the request answers `503 DATABASE_UNAVAILABLE` at the answer deadline. The
+stored change remains. Retrying the same command is safe: it is now the unchanged/no-op
+200 answer and starts no second task (start/resume), while the stored pause, cancel or
+speed is already in effect. A command that cannot obtain an application connection is
+stopped by its 5 s transaction timeout before committing and also answers 503.
 
 ### Runner controls and recovery
 
@@ -404,11 +439,17 @@ virtual second becomes `RESTART_PAUSED` with reason `SESSION_ERROR`. See
 `SessionOut` is the `technician.sessions` row plus `requested_speed` and `achieved_speed`.
 `speed` is kept and equals `requested_speed`, the stored `runner_states.speed`.
 `achieved_speed` is a float or `null`: simulated seconds per real second over the last
-10 s of committed ticks, rounded to three decimals, measured by the current owner's
-in-memory speed meter. It is `null` for `CREATED`, paused, `FINISHED` and `CANCELLED`
+10 s of **real time** ending now (or at the latest sample if that is later), rounded to
+three decimals, measured by the current owner's in-memory speed meter. The latest sample
+credits at most one expected tick interval (`1/speed`, zero at `instant`) of simulated
+progress; waiting for the next tick therefore does not lower the rate (no flicker at 1x),
+while a longer stall does: with 5 s without a committed tick at 60x the answer is about
+30. It is `null` for `CREATED`, paused, `FINISHED` and `CANCELLED`
 sessions, before at least 10 s of running samples exist, immediately after a resume or a
 speed change (the window resets), and after a restart or lost ownership until the new
-owner has measured 10 s. It is not stored and is not a view column. The list and
+owner has measured 10 s. A whole 10 s window without a committed tick leaves no anchor,
+so `achieved_speed` becomes `null` again rather than freezing at the last number. It is
+not stored and is not a view column. The list and
 single-session reads and every command response use this same answer: the response is
 read back through the technician view after the write commits and then enriched with the
 two speed fields. `stop_reason` and `owner_epoch` stay private: they are absent from

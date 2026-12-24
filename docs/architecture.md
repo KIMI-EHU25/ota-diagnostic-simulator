@@ -189,10 +189,12 @@ ownership the runner raises the epoch and turns every `RUNNING` session into
 same transaction instead. Other sessions are untouched. There is no automatic resume.
 
 Each tick computes its next state in memory, counts its events, then starts its transaction
-by locking the session row `FOR UPDATE` and checking the per-session limits. Unless a limit
-ends the session, it makes a conditional update of the runner row (`session_id`,
-`owner_epoch`, previous `sim_ms`, `RUNNING`, `speed`) that adds the tick's event count to
-`last_event_id`. The returned high-water mark is the only source of event ids. Telemetry,
+by locking the session row `FOR UPDATE` and checking the per-session limits. It rejects a
+runtime whose stored owner epoch, `sim_ms` or speed no longer matches the locked row (for
+example a runtime loaded before a `SPEED_CHANGED` committed). Unless a limit ends the
+session, it makes a conditional update of the runner row (`session_id`, `owner_epoch`,
+previous `sim_ms`, `RUNNING`, `speed`) that adds the tick's event count to `last_event_id`.
+The returned high-water mark is the only source of event ids. Telemetry,
 events, transitions, changed findings, checkpoint, summary and truth commit atomically.
 The checkpoint's simulator memory includes every `SimulationState` field, fractional carry,
 deterministic RNG record (no random draw, the seed), delivery state and diagnostic rule
@@ -237,8 +239,11 @@ for a pool connection: with all ten application connections in use they answer w
 The table gives the normal state transitions; the event-row budget can end a session in
 the same transaction that would otherwise change it (below). A change normally writes
 exactly one lifecycle event: `SESSION_STARTED`, `SESSION_PAUSED`, `SESSION_RESUMED`,
-`SESSION_CANCELLED` or `SPEED_CHANGED` (old speed, new speed and `sim_ms`; the UTC time
-is `recorded_at`). These are ADMIN events: `technician.session_events` shows them, hides
+`SESSION_CANCELLED` or `SPEED_CHANGED` (old speed, new speed and `sim_ms`).
+`recorded_at` is the UTC transaction-start wall time written by the database; it is not
+an ordering key (events in one transaction share it, and a wall-clock adjustment can
+move it backwards). Event order is `event_id`, and `sim_ms` does not decrease. These are
+ADMIN events: `technician.session_events` shows them, hides
 PRIVATE rows and hidden ADMIN kinds such as `OWNER_CHANGED`, and its payload is the typed
 one. A pause that does not end at the event budget sets `pause_reason` to `OPERATOR` and
 changes no OTA stage,
@@ -266,11 +271,15 @@ counters, findings and outcome at every allowed speed; only the real-time schedu
 differs. Real waiting is administrative and is never an input to diagnostics, so it
 cannot create a finding. The session answer carries both speeds: `speed` (kept for
 compatibility), `requested_speed` (equal to it; the `runner_states.speed` column) and
-`achieved_speed`, the simulated seconds per real second measured over the last 10 s of
-committed ticks. `achieved_speed` is a number once at least 10 s of running data exist in
-the current window. It is `null` before that, while paused or finished, immediately after
-a resume or speed change, and after a restart or lost ownership until the new owner has
-measured 10 s. Waiting and measurement use an injectable monotonic clock
+`achieved_speed`, the simulated seconds per real second over the last 10 s of **real
+time** ending now (or at the latest committed sample if later). The latest sample credits
+at most one expected tick interval of simulated progress, so waiting for the next tick
+does not lower a 1x rate (no flicker), while a longer stall does: 5 s without a tick at
+60x reports about 30. `achieved_speed` is a number once at least 10 s of running data
+exist in the current window. It is `null` before that, while paused or finished,
+immediately after a resume or speed change, and after a restart or lost ownership until
+the new owner has measured 10 s. After a whole window with no committed tick there is no
+anchor, so it becomes `null` again rather than freezing. Waiting and measurement use an injectable monotonic clock
 (`ota_sim.runner.clock.Clock`; `SystemClock` in production), so tests move time without
 real waiting. Pausing freezes sampling, timers, retry deadlines and report age: a real
 pause of any length changes no result.
@@ -310,6 +319,17 @@ counting and creation one transaction, the environment overrides and why it cann
 deadlock with a tick or a takeover are in
 [docs/database.md](database.md#serializing-controls-and-limits); the operator view is in
 [docs/runner-recovery.md](runner-recovery.md).
+
+The HTTP boundary accepts at most 65,536 bytes (64 KiB) of request content on every
+route, including routes without a body and the docs/OpenAPI routes. `Content-Length` is
+checked first; without it (or with a smaller declaration) bytes are counted while reading
+and reading stops at the first byte over. Oversized requests get 413
+`PAYLOAD_TOO_LARGE` with `details: {"limit": 65536}` in the usual error envelope, naming
+the limit, with no body content echoed or logged. A control command and its post-commit
+technician read share one 9 s answer deadline (`COMMAND_ANSWER_TIMEOUT_SECONDS`); its
+transaction keeps the 5 s `COMMAND_TIMEOUT_SECONDS`. If the change committed but the
+answer cannot be read, the request answers 503 `DATABASE_UNAVAILABLE`; the change stands
+and a retry is a safe no-op 200.
 
 ## Version numbers
 
