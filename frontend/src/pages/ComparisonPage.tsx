@@ -1,17 +1,10 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { useMemo, useState, useSyncExternalStore } from 'react';
 import type { ComparisonSource } from '@/source';
 import { assessVehicle } from '@/diagnosis';
 import { MatrixTable, type VehicleEntry } from '@/components/MatrixTable';
 import { TransportDock } from '@/components/TransportDock';
 import { formatAt } from '@/format';
 import { buildHeadline } from './headline';
-
-type Theme = 'light' | 'dark';
-
-function initialTheme(): Theme {
-  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return 'light';
-  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-}
 
 function permutationsOf(count: number): number[][] {
   if (count <= 0) return [[]];
@@ -38,21 +31,8 @@ function permutationsOf(count: number): number[][] {
 
 export function ComparisonPage({ source }: { source: ComparisonSource }) {
   const state = useSyncExternalStore(source.subscribe, source.getState, source.getState);
-  const [theme, setTheme] = useState<Theme>(initialTheme);
   const [orderIndex, setOrderIndex] = useState(0);
   const [rulesOpen, setRulesOpen] = useState(false);
-
-  useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-  }, [theme]);
-
-  useEffect(() => {
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
-    const media = window.matchMedia('(prefers-color-scheme: dark)');
-    const listener = (event: MediaQueryListEvent) => setTheme(event.matches ? 'dark' : 'light');
-    media.addEventListener('change', listener);
-    return () => media.removeEventListener('change', listener);
-  }, []);
 
   const hasData = state.vehicles.length > 0;
   const positionSimMs = state.timeOriginSimMs + state.positionMs;
@@ -101,14 +81,6 @@ export function ComparisonPage({ source }: { source: ComparisonSource }) {
               <span>OTA Diagnostic Simulator</span>
               <span className="recorded-mark">Recorded replay</span>
             </div>
-            <button
-              type="button"
-              className="theme-toggle"
-              onClick={() => setTheme((value) => (value === 'light' ? 'dark' : 'light'))}
-              aria-label={theme === 'light' ? 'Switch to dark theme' : 'Switch to light theme'}
-            >
-              {theme === 'light' ? 'Dark theme' : 'Light theme'}
-            </button>
           </div>
         </header>
         <p className="data-notice">

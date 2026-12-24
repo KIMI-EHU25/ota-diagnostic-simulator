@@ -28,7 +28,7 @@ Three vehicles appear to be stuck at 50% during a software update. They are cont
 | Display behind the download | 75% received while the owner still sees 50% | **Display behind the download** |
 | Missing telemetry | The last report is 200 s old | **No current reports**: the present state is unknown |
 
-[![Recorded comparison page at t = 600 s, desktop light theme](docs/images/compare-1440-light.png)](https://kimi-ehu25.github.io/ota-diagnostic-simulator/)
+[![Recorded comparison page at t = 600 s](docs/images/compare-1440.png)](https://kimi-ehu25.github.io/ota-diagnostic-simulator/)
 
 ## Engineering contributions
 

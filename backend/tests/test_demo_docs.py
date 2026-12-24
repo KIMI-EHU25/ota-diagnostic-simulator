@@ -35,7 +35,7 @@ def test_readme_tells_motivation_problem_conditions_picture_and_quick_start_in_t
         "## Three synthetic vehicle conditions",
         "Three vehicles appear to be stuck at 50%",
         "do not represent the three real vehicles",
-        "docs/images/compare-1440-light.png",
+        "docs/images/compare-1440.png",
         "## Engineering contributions",
         "## Architecture and implementation",
         "## Testing and validation",
@@ -52,7 +52,7 @@ def test_readme_tells_motivation_problem_conditions_picture_and_quick_start_in_t
     assert -1 not in positions, order[positions.index(-1)]
     assert positions == sorted(positions)
 
-    assert (ROOT / "docs" / "images" / "compare-1440-light.png").is_file()
+    assert (ROOT / "docs" / "images" / "compare-1440.png").is_file()
     for condition in ("Transfer stall", "Display behind the download", "Missing telemetry"):
         assert condition in text
     for internal in ("M1", "M2", "manifest-like", "provenance base fields", "352 engine tests"):
@@ -67,12 +67,10 @@ def test_readme_keeps_the_exact_batch_statement_and_its_qualification_together()
     assert "not 200 operating conditions and not a concurrency test" in after
 
 
-def test_real_screenshots_exist_at_both_sizes_and_themes():
+def test_real_screenshots_exist_at_both_sizes():
     expected = {
-        "compare-1440-light.png": (1440, 900),
-        "compare-1440-dark.png": (1440, 900),
-        "compare-390-light.png": (780, 1688),
-        "compare-390-dark.png": (780, 1688),
+        "compare-1440.png": (1440, 900),
+        "compare-390.png": (780, 1688),
     }
     for name, size in expected.items():
         path = ROOT / "docs" / "images" / name

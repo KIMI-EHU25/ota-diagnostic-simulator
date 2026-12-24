@@ -244,17 +244,10 @@ test('all six vehicle orders keep each vehicle intact and label the right column
   expect(titles[codesAtBarrier().TELEMETRY_STALE]).toBe('No current reports');
 });
 
-test('every visible control works: theme, play/pause, speed, checkpoints, rules and replay', async ({
+test('every visible control works: play/pause, speed, checkpoints, rules and replay', async ({
   page,
 }) => {
   await gotoReady(page);
-  const html = page.locator('html');
-  const themeButton = page.getByRole('button', { name: 'Switch to dark theme' });
-  await themeButton.click();
-  await expect(html).toHaveAttribute('data-theme', 'dark');
-  await page.getByRole('button', { name: 'Switch to light theme' }).click();
-  await expect(html).toHaveAttribute('data-theme', 'light');
-
   const speed10 = page.getByRole('button', { name: '10x', exact: true });
   await expect(page.getByRole('button', { name: '60x', exact: true })).toHaveAttribute(
     'aria-pressed',
@@ -480,58 +473,58 @@ test('the replay sentence and Recorded replay mark remain in view at the bottom'
   }
 });
 
-test('every enabled control keeps 4.5 contrast in every state in light and dark', async ({
-  page,
-}) => {
-  for (const theme of ['light', 'dark'] as const) {
-    await gotoReady(page);
-    if (theme === 'dark') {
-      await page.getByRole('button', { name: 'Switch to dark theme' }).click();
-      await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
-    }
-    await page.getByRole('button', { name: '400 s', exact: true }).click();
-    await page.getByRole('button', { name: '10x', exact: true }).click();
+test('every enabled control keeps 4.5 contrast in every state', async ({ page }) => {
+  await gotoReady(page);
+  await page.getByRole('button', { name: '400 s', exact: true }).click();
+  await page.getByRole('button', { name: '10x', exact: true }).click();
+  await page.mouse.move(0, 0);
+  await page.waitForTimeout(150);
+  const buttons = page.locator('button:not(:disabled)');
+  const count = await buttons.count();
+  expect(count).toBeGreaterThan(8);
+  for (let index = 0; index < count; index += 1) {
+    const button = buttons.nth(index);
+    const name =
+      (await button.getAttribute('aria-label')) ??
+      (await button.innerText()).replace(/\s+/g, ' ').trim();
+    await page.mouse.move(0, 0);
+    expect(await contrastOf(button), `normal ${name}`).toBeGreaterThanOrEqual(4.5);
+    await button.hover();
+    expect(await contrastOf(button), `hover ${name}`).toBeGreaterThanOrEqual(4.5);
     await page.mouse.move(0, 0);
     await page.waitForTimeout(150);
-    const buttons = page.locator('button:not(:disabled)');
-    const count = await buttons.count();
-    expect(count).toBeGreaterThan(8);
-    for (let index = 0; index < count; index += 1) {
-      const button = buttons.nth(index);
-      const name =
-        (await button.getAttribute('aria-label')) ??
-        (await button.innerText()).replace(/\s+/g, ' ').trim();
-      await page.mouse.move(0, 0);
-      expect(await contrastOf(button), `${theme} normal ${name}`).toBeGreaterThanOrEqual(4.5);
-      await button.hover();
-      expect(await contrastOf(button), `${theme} hover ${name}`).toBeGreaterThanOrEqual(4.5);
-      await page.mouse.move(0, 0);
-      await page.waitForTimeout(150);
-      await button.focus();
-      await page.waitForTimeout(50);
-      expect(await contrastOf(button), `${theme} focus ${name}`).toBeGreaterThanOrEqual(4.5);
-    }
-    const pressed = page.locator('button[aria-pressed="true"]:not(:disabled)');
-    expect(await pressed.count()).toBeGreaterThanOrEqual(2);
-    for (let index = 0; index < (await pressed.count()); index += 1) {
-      const button = pressed.nth(index);
-      const name = (await button.innerText()).trim();
-      await page.mouse.move(0, 0);
-      await page.waitForTimeout(150);
-      expect(await contrastOf(button), `${theme} pressed ${name}`).toBeGreaterThanOrEqual(4.5);
-      await button.hover();
-      await page.waitForTimeout(150);
-      expect(await contrastOf(button), `${theme} pressed+hover ${name}`).toBeGreaterThanOrEqual(
-        4.5,
-      );
-      await page.mouse.move(0, 0);
-      await page.waitForTimeout(150);
-      await button.focus();
-      await page.waitForTimeout(50);
-      expect(await contrastOf(button), `${theme} pressed+focus ${name}`).toBeGreaterThanOrEqual(
-        4.5,
-      );
-    }
+    await button.focus();
+    await page.waitForTimeout(50);
+    expect(await contrastOf(button), `focus ${name}`).toBeGreaterThanOrEqual(4.5);
+  }
+  const pressed = page.locator('button[aria-pressed="true"]:not(:disabled)');
+  expect(await pressed.count()).toBeGreaterThanOrEqual(2);
+  for (let index = 0; index < (await pressed.count()); index += 1) {
+    const button = pressed.nth(index);
+    const name = (await button.innerText()).trim();
+    await page.mouse.move(0, 0);
+    await page.waitForTimeout(150);
+    expect(await contrastOf(button), `pressed ${name}`).toBeGreaterThanOrEqual(4.5);
+    await button.hover();
+    await page.waitForTimeout(150);
+    expect(await contrastOf(button), `pressed+hover ${name}`).toBeGreaterThanOrEqual(4.5);
+    await page.mouse.move(0, 0);
+    await page.waitForTimeout(150);
+    await button.focus();
+    await page.waitForTimeout(50);
+    expect(await contrastOf(button), `pressed+focus ${name}`).toBeGreaterThanOrEqual(4.5);
+  }
+});
+
+test('the page is dark whatever the system setting is and has no theme switch', async ({
+  page,
+}) => {
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme });
+    await gotoReady(page);
+    await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(13, 18, 20)');
+    await expect(page.locator('html')).toHaveCSS('color-scheme', 'dark');
+    await expect(page.getByRole('button', { name: /theme/i })).toHaveCount(0);
   }
 });
 
@@ -564,18 +557,14 @@ test('a failed second part keeps the barrier table on screen and Try again recov
   await expect(page.locator('main')).toHaveAttribute('data-playback', 'ended');
 });
 
-test('keyboard alone can toggle theme, open rules, play, pause, change speed and seek', async ({
-  page,
-}) => {
+test('keyboard alone can open rules, play, pause, change speed and seek', async ({ page }) => {
   await gotoReady(page);
   await page.keyboard.press('Tab');
   expect(await activeName(page)).toBe('Skip to the comparison');
   await page.keyboard.press('Enter');
   await expect(page.locator('#comparison')).toBeFocused();
   await page.keyboard.press('Shift+Tab');
-  expect(await activeName(page)).toBe('Switch to dark theme');
-  await page.keyboard.press('Enter');
-  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+  expect(await activeName(page)).toBe('Skip to the comparison');
   expect(await page.locator(':focus-visible').count()).toBeGreaterThan(0);
 
   await page.keyboard.press('Tab');

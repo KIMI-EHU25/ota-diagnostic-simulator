@@ -4,13 +4,8 @@ import { fileURLToPath } from 'node:url';
 import { expect, test, type Page } from '@playwright/test';
 
 // `npm run screenshots` writes unedited screenshots of the built page to
-// docs/images/: desktop and phone, light and dark. The page opens at the
-// t = 600 s checkpoint, paused, so both themes show the same evidence. Scrolled
-// and pressed views go to an ignored folder for manual inspection.
-//
-// Theme: the page is expected to follow the system colour scheme on first load
-// (the accepted prototype does). If the real page only switches by its theme
-// button, use that button here instead of emulateMedia.
+// docs/images/: desktop and phone. The page opens at the t = 600 s checkpoint,
+// paused. Scrolled and pressed views go to an ignored folder for manual inspection.
 const outDir =
   process.env.SCREENSHOT_DIR ?? fileURLToPath(new URL('../../docs/images/', import.meta.url));
 // The scrolled and pressed views are useful for manual inspection but no document
@@ -19,8 +14,7 @@ const extraDir =
   process.env.SCREENSHOT_EXTRA_DIR ??
   fileURLToPath(new URL('../test-results/screenshots-extra/', import.meta.url));
 
-async function openAtBarrier(page: Page, colorScheme: 'light' | 'dark') {
-  await page.emulateMedia({ colorScheme });
+async function openAtBarrier(page: Page) {
   await page.goto('./');
   await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
   await page.waitForLoadState('networkidle');
@@ -34,28 +28,26 @@ test.beforeAll(async () => {
 test.describe('desktop', () => {
   test.use({ viewport: { width: 1440, height: 900 } });
 
-  for (const scheme of ['light', 'dark'] as const) {
-    test(`desktop ${scheme}`, async ({ page }) => {
-      await openAtBarrier(page, scheme);
-      await page.screenshot({
-        path: path.join(outDir, `compare-1440-${scheme}.png`),
-        animations: 'disabled',
-      });
-      await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
-      await page.screenshot({
-        path: path.join(extraDir, `compare-1440-${scheme}-bottom.png`),
-        animations: 'disabled',
-      });
-      await page.evaluate(() => window.scrollTo(0, 0));
-      await page.getByRole('button', { name: '400 s', exact: true }).click();
-      await page.getByRole('button', { name: '10x', exact: true }).click();
-      await page.getByRole('button', { name: '400 s', exact: true }).hover();
-      await page.screenshot({
-        path: path.join(extraDir, `compare-1440-${scheme}-pressed.png`),
-        animations: 'disabled',
-      });
+  test('desktop', async ({ page }) => {
+    await openAtBarrier(page);
+    await page.screenshot({
+      path: path.join(outDir, 'compare-1440.png'),
+      animations: 'disabled',
     });
-  }
+    await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+    await page.screenshot({
+      path: path.join(extraDir, 'compare-1440-bottom.png'),
+      animations: 'disabled',
+    });
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.getByRole('button', { name: '400 s', exact: true }).click();
+    await page.getByRole('button', { name: '10x', exact: true }).click();
+    await page.getByRole('button', { name: '400 s', exact: true }).hover();
+    await page.screenshot({
+      path: path.join(extraDir, 'compare-1440-pressed.png'),
+      animations: 'disabled',
+    });
+  });
 });
 
 test.describe('phone', () => {
@@ -66,26 +58,24 @@ test.describe('phone', () => {
     hasTouch: true,
   });
 
-  for (const scheme of ['light', 'dark'] as const) {
-    test(`phone ${scheme}`, async ({ page }) => {
-      await openAtBarrier(page, scheme);
-      await page.screenshot({
-        path: path.join(outDir, `compare-390-${scheme}.png`),
-        animations: 'disabled',
-      });
-      await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
-      await page.screenshot({
-        path: path.join(extraDir, `compare-390-${scheme}-bottom.png`),
-        animations: 'disabled',
-      });
-      await page.evaluate(() => window.scrollTo(0, 0));
-      await page.getByRole('button', { name: '400 s', exact: true }).click();
-      await page.getByRole('button', { name: '10x', exact: true }).click();
-      await page.getByRole('button', { name: '400 s', exact: true }).hover();
-      await page.screenshot({
-        path: path.join(extraDir, `compare-390-${scheme}-pressed.png`),
-        animations: 'disabled',
-      });
+  test('phone', async ({ page }) => {
+    await openAtBarrier(page);
+    await page.screenshot({
+      path: path.join(outDir, 'compare-390.png'),
+      animations: 'disabled',
     });
-  }
+    await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+    await page.screenshot({
+      path: path.join(extraDir, 'compare-390-bottom.png'),
+      animations: 'disabled',
+    });
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.getByRole('button', { name: '400 s', exact: true }).click();
+    await page.getByRole('button', { name: '10x', exact: true }).click();
+    await page.getByRole('button', { name: '400 s', exact: true }).hover();
+    await page.screenshot({
+      path: path.join(extraDir, 'compare-390-pressed.png'),
+      animations: 'disabled',
+    });
+  });
 });

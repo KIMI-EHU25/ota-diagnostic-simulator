@@ -19,7 +19,7 @@ frontend/src/
   diagnosis/      finding code -> title, tint, key evidence and wording; conclusion
   format/         numbers, units, virtual times, readable compared values
   components/     presentation: matrix, progress bar, trace chart, status icon, dock
-  pages/          ComparisonPage (subscription, theme, order, rules expansion) + headline
+  pages/          ComparisonPage (subscription, order, rules expansion) + headline
   main.tsx        the only place that chooses a concrete source
 ```
 
@@ -166,8 +166,7 @@ npm run playwright                   # built files under /ota-demo/, Chromium
 `scripts/demo.sh` uses `frontend/e2e/support/serve-built.mjs`, a static server with no SPA
 fallback and a `/ota-demo/` subpath; the Vite build uses `base: './'`, so the same `dist/`
 works from any subdirectory of a static host. `npm run screenshots` is a separate
-Playwright configuration and writes only the four `docs/images/compare-{1440,390}-{light,dark}.png`
-files. Scrolled and pressed views are written to the ignored `test-results/screenshots-extra/`
+Playwright configuration and writes only the two files `docs/images/compare-{1440,390}.png`. Scrolled and pressed views are written to the ignored `test-results/screenshots-extra/`
 folder for manual inspection; the normal browser test run never writes them.
 
 Current browser coverage: barrier conclusions and exact values, t = 400 s equality and no
