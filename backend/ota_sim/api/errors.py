@@ -35,6 +35,12 @@ MAX_REQUEST_BODY_BYTES = 64 * 1024
 PAYLOAD_TOO_LARGE_MESSAGE = (
     f"The request body exceeds the 64 KiB ({MAX_REQUEST_BODY_BYTES}-byte) limit."
 )
+# A 503 from a control command cannot promise that nothing was stored: the commit
+# may have happened before its answer was lost. Other routes keep the default text.
+COMMAND_RESULT_UNAVAILABLE_MESSAGE = (
+    "The result could not be confirmed; the change may have been stored. "
+    "Repeating the command is safe."
+)
 
 
 ERROR_MESSAGES: dict[str, str] = {

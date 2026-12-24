@@ -21,6 +21,7 @@ from sqlalchemy.exc import DisconnectionError, InterfaceError, OperationalError
 from ota_sim import ENGINE_VERSION
 from ota_sim.api import lab_reads, pagination, readiness, schemas, technician_reads, writes
 from ota_sim.api.errors import (
+    COMMAND_RESULT_UNAVAILABLE_MESSAGE,
     MAX_REQUEST_BODY_BYTES,
     ApiError,
     RequestBodyLimitMiddleware,
@@ -189,7 +190,11 @@ def create_app(
         return session_out(row)
 
     def unavailable() -> ApiError:
-        return ApiError(503, "DATABASE_UNAVAILABLE")
+        return ApiError(
+            503,
+            "DATABASE_UNAVAILABLE",
+            message=COMMAND_RESULT_UNAVAILABLE_MESSAGE,
+        )
 
     async def command_answer(command: Awaitable[Any], session_id: UUID) -> schemas.SessionOut:
         """Await one control command and its technician read under one answer deadline.
@@ -197,8 +202,11 @@ def create_app(
         The command keeps its own 5 s transaction timeout. This outer limit covers
         the whole HTTP answer, including the session read through the technician pool
         after the commit. If the change is stored but its answer cannot be read in
-        time, the request is 503 DATABASE_UNAVAILABLE; every control command is safe
-        to retry, and the retry then returns the stored state as a 200 no-op.
+        time, the request is 503 DATABASE_UNAVAILABLE and says that the result could
+        not be confirmed, the change may have been stored and repeating the command
+        is safe; the retry then returns the stored state as a 200 no-op. The same
+        message is used where a command certainly did not commit, so a client never
+        has to tell the two 503 cases apart.
         """
 
         try:

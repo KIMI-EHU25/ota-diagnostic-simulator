@@ -133,17 +133,21 @@ def test_live_without_database_ready_503_and_recovery_without_restart(
     server = support.start_api_server(outage_urls, log_path, wait_ready=False, timeout=45.0)
     try:
         assert httpx.get(server.api_url + "/health/live", timeout=10.0).status_code == 200
-        assert_error(
+        ready_body = assert_error(
             httpx.get(server.api_url + "/health/ready", timeout=10.0),
             503,
             "DATABASE_UNAVAILABLE",
         )
+        # Other routes keep the plain text; the uncertain wording is only for the
+        # five control commands, whose result may have been stored.
+        assert ready_body["message"] == "The database is unavailable."
         for path in ("/sessions", "/vehicles", "/scenarios"):
-            assert_error(
+            body = assert_error(
                 httpx.get(server.api_url + path, timeout=10.0),
                 503,
                 "DATABASE_UNAVAILABLE",
             )
+            assert body["message"] == "The database is unavailable.", (path, body["message"])
 
         # The process is still alive and the database is then created in place.
         assert server.process is not None and server.process.poll() is None

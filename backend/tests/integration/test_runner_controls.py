@@ -1120,7 +1120,11 @@ def test_api_commands_after_another_owner_took_over_are_503_and_change_nothing(
             for command, session_id, expected_state, new_speed in targets:
                 before = _stored_state(control_urls, session_id)
                 response = _control_request(client, session_id, command, speed=new_speed)
-                assert_error(response, 503, "DATABASE_UNAVAILABLE")
+                body = assert_error(response, 503, "DATABASE_UNAVAILABLE")
+                assert body["message"] == (
+                    "The result could not be confirmed; the change may have been "
+                    "stored. Repeating the command is safe."
+                ), (command, body["message"])
                 after = _stored_state(control_urls, session_id)
                 assert after == before, (
                     f"the old owner's {command} changed session {session_id} after "
