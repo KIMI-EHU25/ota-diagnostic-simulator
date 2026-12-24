@@ -8,10 +8,115 @@ on:
 permissions:
   contents: read
 
+# The backend tests run in four disjoint parts so that no job carries the whole suite:
+# one no-database unit part and three PostgreSQL integration parts, balanced by wall time.
+# Every `test_*.py` file is listed in exactly one part.  The `backend-coverage` job
+# collects the four lists and fails unless the parts' node ids are disjoint and their
+# union is the whole `pytest -m "not runner_process"` collection, so a new test cannot be
+# forgotten in one place and run twice in another.  The long real-process tests keep
+# their own `runner-process` job and are excluded here with the marker filter.
+env:
+  BACKEND_UNIT_FILES: >-
+    backend/tests/test_batch_runner.py
+    backend/tests/test_boundaries.py
+    backend/tests/test_core_cases.py
+    backend/tests/test_demo_docs.py
+    backend/tests/test_diagnostics_rules.py
+    backend/tests/test_edge_regressions.py
+    backend/tests/test_engine_memory.py
+    backend/tests/test_environment.py
+    backend/tests/test_evidence_and_timing_regressions.py
+    backend/tests/test_export_demo.py
+    backend/tests/test_export_recording.py
+    backend/tests/test_heartbeat_loss_and_retry_regressions.py
+    backend/tests/test_heartbeat_profile_regressions.py
+    backend/tests/test_policy_immutability.py
+    backend/tests/test_recovery_and_retry_corrections.py
+    backend/tests/test_result_immutability.py
+    backend/tests/test_retry_boundary_and_terminal_quiet_regressions.py
+    backend/tests/test_retry_window_and_timing_corrections.py
+    backend/tests/test_review_rows_regressions.py
+    backend/tests/test_runner_clock.py
+    backend/tests/test_runner_state.py
+    backend/tests/test_simulation.py
+    backend/tests/test_thresholds_cadence.py
+    backend/tests/test_tick_order_and_retry_window_regressions.py
+  BACKEND_INTEGRATION_1_FILES: >-
+    backend/tests/integration/test_api.py
+    backend/tests/integration/test_environment_guard.py
+    backend/tests/integration/test_event_visibility_defaults.py
+    backend/tests/integration/test_function_default_privileges.py
+    backend/tests/integration/test_isolation.py
+    backend/tests/integration/test_manage_passwords.py
+    backend/tests/integration/test_migrations.py
+    backend/tests/integration/test_pools.py
+    backend/tests/integration/test_runner_db.py
+    backend/tests/integration/test_zz_log_hygiene.py
+  BACKEND_INTEGRATION_2_FILES: >-
+    backend/tests/integration/test_constraints.py
+    backend/tests/integration/test_events.py
+    backend/tests/integration/test_privileges.py
+    backend/tests/integration/test_readiness.py
+    backend/tests/integration/test_runner_api.py
+    backend/tests/integration/test_runner_e2e.py
+    backend/tests/integration/test_runner_resilience.py
+    backend/tests/integration/test_runner_schema.py
+    backend/tests/integration/test_schema.py
+    backend/tests/integration/test_security_regressions.py
+  BACKEND_INTEGRATION_3_FILES: >-
+    backend/tests/integration/test_runner_controls.py
+    backend/tests/integration/test_runner_limits.py
+    backend/tests/integration/test_runner_speed.py
+
 jobs:
-  backend:
+  backend-static:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install uv
+        run: pip install uv==0.12.3
+      - name: Check lockfile
+        run: uv lock --check
+      - name: Sync frozen dependencies
+        run: uv sync --frozen
+      - name: Check the recorded comparison export is byte-reproducible
+        run: uv run --frozen python scripts/export_demo.py --check
+      - name: Ruff check
+        run: uv run --frozen ruff check backend scripts
+      - name: Ruff format check
+        run: uv run --frozen ruff format --check backend scripts
+
+  backend-unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      COVERAGE_FILE: coverage-parts/part-unit
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install uv
+        run: pip install uv==0.12.3
+      - name: Sync frozen dependencies
+        run: uv sync --frozen
+      - name: Run the no-database unit tests with coverage
+        run: |
+          mkdir -p coverage-parts
+          uv run --frozen pytest -m "not runner_process" $BACKEND_UNIT_FILES --cov=ota_sim --cov-report= --durations=20
+      - name: Upload this part's coverage data
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-backend-unit
+          path: coverage-parts/part-unit*
+          if-no-files-found: error
+          retention-days: 7
+
+  backend-integration-1:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     services:
       postgres:
         image: postgres:16.14@sha256:95206741a5b214807675e14165369d05b93a9cf692223b616d07cca227e74b0b
@@ -29,24 +134,180 @@ jobs:
       OTA_MIGRATION_DATABASE_URL: postgresql+asyncpg://ota_owner:pw_ota_owner@127.0.0.1:5432/ota_ci_test
       OTA_DATABASE_URL: postgresql+asyncpg://ota_app:pw_ota_app@127.0.0.1:5432/ota_ci_test
       OTA_TECHNICIAN_DATABASE_URL: postgresql+asyncpg://ota_technician:pw_ota_technician@127.0.0.1:5432/ota_ci_test
+      COVERAGE_FILE: coverage-parts/part-integration-1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install uv
         run: pip install uv==0.12.3
-      - name: Check lockfile
-        run: uv lock --check
       - name: Sync frozen dependencies
         run: uv sync --frozen
-      - name: Check the recorded comparison export is byte-reproducible
-        run: uv run --frozen python scripts/export_demo.py --check
-      - name: Ruff check
-        run: uv run --frozen ruff check backend scripts
-      - name: Ruff format check
-        run: uv run --frozen ruff format --check backend scripts
-      - name: Full test suite with PostgreSQL 16.14 and coverage
-        run: uv run --frozen pytest -m "not runner_process" --cov=ota_sim --cov-report=term-missing
+      - name: Run integration part 1 with coverage
+        run: |
+          mkdir -p coverage-parts
+          uv run --frozen pytest -m "not runner_process" $BACKEND_INTEGRATION_1_FILES --cov=ota_sim --cov-report= --durations=20
+      - name: Upload this part's coverage data
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-backend-integration-1
+          path: coverage-parts/part-integration-1*
+          if-no-files-found: error
+          retention-days: 7
+
+  backend-integration-2:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16.14@sha256:95206741a5b214807675e14165369d05b93a9cf692223b616d07cca227e74b0b
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      OTA_BOOTSTRAP_DATABASE_URL: postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/postgres
+      OTA_MIGRATION_DATABASE_URL: postgresql+asyncpg://ota_owner:pw_ota_owner@127.0.0.1:5432/ota_ci_test
+      OTA_DATABASE_URL: postgresql+asyncpg://ota_app:pw_ota_app@127.0.0.1:5432/ota_ci_test
+      OTA_TECHNICIAN_DATABASE_URL: postgresql+asyncpg://ota_technician:pw_ota_technician@127.0.0.1:5432/ota_ci_test
+      COVERAGE_FILE: coverage-parts/part-integration-2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install uv
+        run: pip install uv==0.12.3
+      - name: Sync frozen dependencies
+        run: uv sync --frozen
+      - name: Run integration part 2 with coverage
+        run: |
+          mkdir -p coverage-parts
+          uv run --frozen pytest -m "not runner_process" $BACKEND_INTEGRATION_2_FILES --cov=ota_sim --cov-report= --durations=20
+      - name: Upload this part's coverage data
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-backend-integration-2
+          path: coverage-parts/part-integration-2*
+          if-no-files-found: error
+          retention-days: 7
+
+  backend-integration-3:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16.14@sha256:95206741a5b214807675e14165369d05b93a9cf692223b616d07cca227e74b0b
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      OTA_BOOTSTRAP_DATABASE_URL: postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/postgres
+      OTA_MIGRATION_DATABASE_URL: postgresql+asyncpg://ota_owner:pw_ota_owner@127.0.0.1:5432/ota_ci_test
+      OTA_DATABASE_URL: postgresql+asyncpg://ota_app:pw_ota_app@127.0.0.1:5432/ota_ci_test
+      OTA_TECHNICIAN_DATABASE_URL: postgresql+asyncpg://ota_technician:pw_ota_technician@127.0.0.1:5432/ota_ci_test
+      COVERAGE_FILE: coverage-parts/part-integration-3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install uv
+        run: pip install uv==0.12.3
+      - name: Sync frozen dependencies
+        run: uv sync --frozen
+      - name: Run integration part 3 with coverage
+        run: |
+          mkdir -p coverage-parts
+          uv run --frozen pytest -m "not runner_process" $BACKEND_INTEGRATION_3_FILES --cov=ota_sim --cov-report= --durations=20
+      - name: Upload this part's coverage data
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-backend-integration-3
+          path: coverage-parts/part-integration-3*
+          if-no-files-found: error
+          retention-days: 7
+
+  # Coverage is reported once for the whole non-process suite: each test part writes its
+  # own data file, and this job downloads, combines and reports all of them together.
+  backend-coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [backend-unit, backend-integration-1, backend-integration-2, backend-integration-3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install uv
+        run: pip install uv==0.12.3
+      - name: Sync frozen dependencies
+        run: uv sync --frozen
+      - name: Download every part's coverage data
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: coverage-backend-*
+          path: coverage-parts
+          merge-multiple: true
+      - name: Check that the parts run every backend test exactly once
+        run: |
+          uv run --frozen python - <<'PY'
+          import os
+          import subprocess
+          import sys
+
+          parts = (
+              ("unit", "BACKEND_UNIT_FILES"),
+              ("integration-1", "BACKEND_INTEGRATION_1_FILES"),
+              ("integration-2", "BACKEND_INTEGRATION_2_FILES"),
+              ("integration-3", "BACKEND_INTEGRATION_3_FILES"),
+          )
+
+          def collect(files):
+              command = [
+                  sys.executable,
+                  "-m",
+                  "pytest",
+                  "-o",
+                  "addopts=",
+                  "--collect-only",
+                  "-q",
+                  "-m",
+                  "not runner_process",
+                  *files,
+              ]
+              done = subprocess.run(command, check=True, capture_output=True, text=True)
+              return [line.strip() for line in done.stdout.splitlines() if "::" in line]
+
+          everything = collect([])
+          seen = {}
+          for name, variable in parts:
+              ids = collect(os.environ[variable].split())
+              overlap = sorted(seen.keys() & set(ids))
+              assert not overlap, f"{name} repeats tests from another part: {overlap[:5]}"
+              seen.update(dict.fromkeys(ids, name))
+              print(f"{name}: {len(ids)} tests")
+          missing = sorted(set(everything) - set(seen))
+          extra = sorted(set(seen) - set(everything))
+          assert not missing, f"tests in the whole suite but in no part: {missing[:10]}"
+          assert not extra, f"tests in a part but not in the whole suite: {extra[:10]}"
+          assert len(everything) == len(seen), (len(everything), len(seen))
+          print(f"parts union: {len(seen)}; whole non-runner_process suite: {len(everything)}")
+          print("disjoint and complete: every backend test runs in exactly one part")
+          PY
+      - name: Combine the parts and report coverage for the whole backend suite
+        run: |
+          ls -l coverage-parts
+          uv run --frozen coverage combine coverage-parts/part-*
+          uv run --frozen coverage report --show-missing
 
   # The database-crash test stops the temporary cluster with pg_ctl and starts it again
   # on the same data directory, so PostgreSQL must run on the runner itself, not in a
