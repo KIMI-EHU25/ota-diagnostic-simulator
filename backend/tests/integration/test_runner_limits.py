@@ -3161,6 +3161,133 @@ def test_twenty_parallel_resumes_at_the_edge_resume_exactly_one(
     _run(scenario())
 
 
+def test_a_start_and_a_resume_for_the_last_free_place_have_one_winner(
+    limits_urls: DatabaseUrls, tmp_path: Any
+) -> None:
+    """A start and a resume race for the one free live place; exactly one is accepted.
+
+    One session is already RUNNING with a limit of two. A CREATED session asks to
+    start and an OPERATOR_PAUSED session asks to resume at the same time. A BEFORE
+    UPDATE trigger delays both transitions after their transaction has counted the
+    live sessions, so without the transaction-scoped limit advisory lock both
+    commands would count the one free place and both would commit. With the lock
+    one finishes and the other reads the full limit and answers 429 without changing
+    a row, an event or a task. The order is controlled by the slow trigger as in the
+    two parallel start and resume tests above.
+    """
+
+    async def scenario() -> None:
+        with _running_api(
+            limits_urls, tmp_path, name="live-start-resume-edge", OTA_MAX_LIVE_SESSIONS=2
+        ) as server:
+            async with (
+                httpx.AsyncClient(base_url=server.api_url, timeout=30.0) as client,
+                _app_pool(limits_urls) as pool,
+            ):
+                vehicle = await _api_create_vehicle(client)
+                scenario_id = await _api_scenario_id(client, "healthy")
+                body = _session_body(vehicle["id"], scenario_id)
+
+                existing = await client.post("/sessions", json=body)
+                assert existing.status_code == 201, existing.text
+                a = existing.json()["id"]
+                started = await client.post(f"/sessions/{a}/start")
+                assert started.status_code == 200, started.text
+                assert started.json()["runner_state"] == "RUNNING"
+                assert await _live_count(pool) == 1 == 2 - 1
+
+                created = await client.post("/sessions", json=body)
+                assert created.status_code == 201, created.text
+                start_candidate = created.json()["id"]
+
+                paused = await client.post("/sessions", json=body)
+                assert paused.status_code == 201, paused.text
+                resume_candidate = paused.json()["id"]
+                began = await client.post(f"/sessions/{resume_candidate}/start")
+                assert began.status_code == 200, began.text
+                stopped = await client.post(f"/sessions/{resume_candidate}/pause")
+                assert stopped.status_code == 200, stopped.text
+                assert stopped.json()["runner_state"] == "OPERATOR_PAUSED"
+                assert await _live_count(pool) == 1
+
+                before = {
+                    session_id: await _read_session(pool, UUID(session_id))
+                    for session_id in (start_candidate, resume_candidate)
+                }
+
+                # Delay both ways into RUNNING after the transaction's live count.
+                async with _slow_state_transition(
+                    limits_urls,
+                    name="start_resume_edge",
+                    when=(
+                        "(OLD.runner_state = 'CREATED' "
+                        "OR OLD.runner_state IN ('OPERATOR_PAUSED', 'RESTART_PAUSED')) "
+                        "AND NEW.runner_state = 'RUNNING'"
+                    ),
+                ):
+                    responses = await asyncio.gather(
+                        client.post(f"/sessions/{start_candidate}/start"),
+                        client.post(f"/sessions/{resume_candidate}/resume"),
+                    )
+
+                accepted = [response for response in responses if response.status_code == 200]
+                refused = [response for response in responses if response.status_code == 429]
+                assert len(accepted) == 1, [
+                    (response.status_code, response.text[:200]) for response in responses
+                ]
+                assert len(refused) == 1, [
+                    (response.status_code, response.text[:200]) for response in responses
+                ]
+                _assert_limit_response(
+                    refused[0],
+                    limit="live_sessions",
+                    limit_value=2,
+                    current=2,
+                    action=ACTION_LIVE,
+                )
+
+                winner_id = accepted[0].json()["id"]
+                assert winner_id in (start_candidate, resume_candidate)
+                assert accepted[0].json()["runner_state"] == "RUNNING"
+                loser_id = resume_candidate if winner_id == start_candidate else start_candidate
+                loser_state = "OPERATOR_PAUSED" if loser_id == resume_candidate else "CREATED"
+                assert await _live_count(pool) == 2
+                state_counts = await _runner_state_counts(pool)
+                assert state_counts == {"RUNNING": 2, loser_state: 1}, state_counts
+
+                for session_id in (start_candidate, resume_candidate):
+                    after = await _read_session(pool, UUID(session_id))
+                    if session_id == winner_id:
+                        assert after["runner"]["runner_state"] == "RUNNING"
+                        assert after["checkpoint"] is not None
+                        events = _event_types(after["events"])
+                        if winner_id == start_candidate:
+                            assert events.count("SESSION_STARTED") == 1
+                            assert "SESSION_RESUMED" not in events
+                        else:
+                            assert events.count("SESSION_STARTED") == 1
+                            assert events.count("SESSION_RESUMED") == 1
+                    else:
+                        # The losing command changes nothing: same runner row,
+                        # event log, checkpoint, telemetry and session view.
+                        assert after == before[session_id]
+                        assert after["runner"]["runner_state"] == loser_state
+                        assert "SESSION_RESUMED" not in _event_types(after["events"])
+
+                assert len(await _api_list_sessions(client)) == 3
+                integrity = await _session_row_counts(pool)
+                assert len(integrity) == 3
+                for row in integrity:
+                    assert (
+                        row["states"],
+                        row["summaries"],
+                        row["configs"],
+                        row["truths"],
+                    ) == (1, 1, 1, 1)
+
+    _run(scenario())
+
+
 # --------------------------------------------------------------------------------------
 # A stale runtime cannot commit a tick after a speed change
 # --------------------------------------------------------------------------------------
