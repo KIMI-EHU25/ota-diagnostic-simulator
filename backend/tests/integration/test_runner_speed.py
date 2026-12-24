@@ -24,7 +24,7 @@ import itertools
 import json
 import random
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -1615,11 +1615,14 @@ def _observe_until(
     stop: Callable[[dict[str, dict[str, Any]]], bool],
     timeout: float,
     what: str,
-) -> tuple[dict[str, list[tuple[float, float | None]]], dict[str, dict[str, Any]], datetime]:
-    """Poll the session answers; return (elapsed, achieved) samples, bodies and wall start."""
+) -> tuple[dict[str, list[tuple[float, float | None]]], dict[str, dict[str, Any]], float]:
+    """Poll the session answers; return (elapsed, achieved) samples, bodies and poll start.
+
+    ``started`` is a monotonic reading; elapsed duration is never derived by subtracting
+    two wall-clock readings, because the host clock may step.
+    """
 
     samples: dict[str, list[tuple[float, float | None]]] = {sid: [] for sid in session_ids}
-    wall_started = datetime.now(UTC)
     started = time.monotonic()
     deadline = started + timeout
     while True:
@@ -1628,7 +1631,7 @@ def _observe_until(
         for sid in session_ids:
             samples[sid].append((elapsed, bodies[sid]["achieved_speed"]))
         if stop(bodies):
-            return samples, bodies, wall_started
+            return samples, bodies, started
         assert time.monotonic() < deadline, f"timed out after {timeout:.0f}s waiting for {what}"
         time.sleep(MEASURE_POLL_SECONDS)
 
@@ -1639,7 +1642,8 @@ def _summarise_measurement(
     bodies: dict[str, dict[str, Any]],
     *,
     speed: int | str,
-    wall_started: datetime,
+    observe_started: float,
+    session_started: Mapping[str, float],
 ) -> dict[str, Any]:
     """Check the reporting rules and return the measured numbers of every session."""
 
@@ -1659,10 +1663,11 @@ def _summarise_measurement(
             if speed != "instant":
                 assert value <= float(speed) * MEASURE_MARGIN + 0.5, (sid, at, value, speed)
         if known:
-            # The poll runs at most 0.2 s after the value first existed; the value
-            # itself can only exist once a sample at least 10 s old anchors the window.
-            offset = (wall_started - started_at).total_seconds()
-            first = known[0][0] + offset
+            # Measured with monotonic readings only: the session was started no earlier
+            # than session_started[sid], and the poll began at observe_started. The
+            # value itself can only exist once a sample at least 10 s old anchors the
+            # window. Subtracting wall-clock timestamps here failed on a clock step.
+            first = observe_started + known[0][0] - session_started[sid]
             assert first >= MEASURE_WARMUP_SECONDS, (
                 f"{sid}: achieved speed first observed {first:.2f}s after its start"
             )
@@ -1693,10 +1698,12 @@ def _measure_phase(client: httpx.Client, *, count: int, speed: int | str) -> dic
         support.create_session(client, vehicle["id"], scenario, speed=speed) for _ in range(count)
     ]
     session_ids = [item["id"] for item in created]
+    session_started: dict[str, float] = {}
     for item in created:
+        session_started[item["id"]] = time.monotonic()
         response = client.post(f"/sessions/{item['id']}/start")
         assert response.status_code == 200, response.text[:400]
-    samples, bodies, wall_started = _observe_until(
+    samples, bodies, observe_started = _observe_until(
         client,
         session_ids,
         stop=lambda current: all(current[sid]["runner_state"] == "FINISHED" for sid in session_ids),
@@ -1704,7 +1711,12 @@ def _measure_phase(client: httpx.Client, *, count: int, speed: int | str) -> dic
         what=f"{count} session(s) at {speed}x to finish",
     )
     result = _summarise_measurement(
-        session_ids, samples, bodies, speed=speed, wall_started=wall_started
+        session_ids,
+        samples,
+        bodies,
+        speed=speed,
+        observe_started=observe_started,
+        session_started=session_started,
     )
     durations = [item["duration"] for item in result["sessions"]]
     result["wall"] = round(max(durations), 2)
@@ -1719,10 +1731,10 @@ def _measure_one_at_60_with_pause(client: httpx.Client) -> dict[str, Any]:
     scenario = support.scenario_id_by_slug(client, "healthy")
     created = support.create_session(client, vehicle["id"], scenario, speed=speed)
     session_id = created["id"]
+    started_monotonic = time.monotonic()
     started = client.post(f"/sessions/{session_id}/start")
     assert started.status_code == 200, started.text[:400]
     started_body = started.json()
-    started_at = _parse_time(started_body["started_at"])
     assert started_body["requested_speed"] == speed
     assert started_body["achieved_speed"] is None
 
@@ -1736,8 +1748,7 @@ def _measure_one_at_60_with_pause(client: httpx.Client) -> dict[str, Any]:
         time.sleep(MEASURE_POLL_SECONDS)
         body = _get_session(client, session_id)
     first_known = body["achieved_speed"]
-    observed_at = datetime.now(UTC)
-    after_start = (observed_at - started_at).total_seconds()
+    after_start = time.monotonic() - started_monotonic
     assert first_known is not None and 0.0 < first_known <= speed * MEASURE_MARGIN + 0.5
     assert after_start >= MEASURE_WARMUP_SECONDS, after_start
     assert after_start < 20.0, after_start
