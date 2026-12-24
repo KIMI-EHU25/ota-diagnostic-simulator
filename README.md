@@ -6,11 +6,11 @@ A deterministic simulator of vehicle software updates with an isolated, rule-bas
 
 ## Why I built this
 
-I have seen long software updates on three Tesla vehicles of different generations: a 2020 Model 3, a 2024 Model Y and a refreshed 2025 Model 3.
+I have seen long software updates on three Tesla vehicles of different generations: a 2020 Model 3, a 2024 Model Y and a refreshed Model 3 purchased in Mainland China in 2025.
 
 In December 2026 I helped troubleshoot an update on the refreshed Model 3. The download took approximately 90 minutes over a mobile hotspot, and for an extended period the progress indicator appeared to remain around 50%. I could not determine whether the update was still progressing, had really stalled, was busy with a step that it did not report, or whether the information was simply not reaching me.
 
-These are personal recollections. They are not measurements, and they are not evidence of a defect. But the uncertainty stayed with me, so I started an independent environment in which the true state is known and a diagnosis can be checked.
+These are personal recollections. I did not measure how long the indicator stayed there, and no data were recorded from the vehicle. The cause remains unknown, and none of this is evidence of a defect. The country only says where the car was bought. But the uncertainty stayed with me, so I started an independent environment in which the true state is known and a diagnosis can be checked.
 
 ## The engineering problem
 
