@@ -753,6 +753,16 @@ async def _wait_until(predicate: Callable[[], Any], *, timeout: float, what: str
         await asyncio.sleep(0.005)
 
 
+async def _wait_until_async(predicate: Callable[[], Any], *, timeout: float, what: str) -> None:
+    deadline = time.monotonic() + timeout
+    while True:
+        if await predicate():
+            return
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"timed out after {timeout}s waiting for {what}")
+        await asyncio.sleep(0.005)
+
+
 async def _runner_rows(
     owner: asyncpg.Connection, session_ids: list[uuid.UUID]
 ) -> dict[uuid.UUID, dict[str, Any]]:
@@ -1256,6 +1266,58 @@ def test_sigterm_ends_the_server_with_a_body_timeout_request_open(
         support.drop_database(db_urls, database)
 
 
+def test_a_complete_body_in_five_parts_over_four_seconds_is_accepted(
+    api_server: support.ApiServer, api_client: httpx.Client
+) -> None:
+    """Arriving slowly but within the 10 s total deadline is a normal request."""
+
+    vehicle = support.create_vehicle(api_client)
+    scenario = support.scenario_id_by_slug(api_client, "healthy")
+    before = len(support.list_items(api_client, "/sessions"))
+    body = json.dumps(
+        {
+            "vehicle_id": vehicle["id"],
+            "scenario_id": scenario,
+            "target_version": TARGET_VERSION,
+            "speed": 120,
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    boundaries = [len(body) * index // 5 for index in range(6)]
+    parts = [body[boundaries[index] : boundaries[index + 1]] for index in range(5)]
+    assert all(parts) and b"".join(parts) == body
+
+    parsed = urlsplit(api_server.base_url)
+    assert parsed.hostname is not None and parsed.port is not None
+    connection = socket.create_connection((parsed.hostname, parsed.port), timeout=12.0)
+    try:
+        connection.sendall(
+            (
+                "POST /api/v1/sessions HTTP/1.1\r\n"
+                f"Host: {parsed.netloc}\r\n"
+                "Content-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("ascii")
+        )
+        for index, part in enumerate(parts):
+            if index:
+                time.sleep(1.0)  # five parts span four seconds, then the body is complete
+            connection.sendall(part)
+        chunks: list[bytes] = []
+        while chunk := connection.recv(65536):
+            chunks.append(chunk)
+    finally:
+        connection.close()
+    header_bytes, _, response_body = b"".join(chunks).partition(b"\r\n\r\n")
+    assert header_bytes.split(b"\r\n", 1)[0].split()[1] == b"201", header_bytes[:200]
+    created = json.loads(response_body)
+    assert set(created) == support.SESSION_FIELDS, sorted(created)
+    assert created["runner_state"] == "CREATED"
+    assert api_client.get(f"/sessions/{created['id']}").json() == created
+    assert len(support.list_items(api_client, "/sessions")) == before + 1
+
+
 # --------------------------------------------------------------------------------------
 # A frozen PostgreSQL must not hold a command answer beyond ten seconds
 # --------------------------------------------------------------------------------------
@@ -1338,6 +1400,7 @@ def test_every_command_answers_within_ten_seconds_when_the_database_freezes(
     """
 
     urls = answer_database
+    assert COMMAND_ANSWER_TIMEOUT_SECONDS == 9.0
 
     async def scenario() -> None:
         from ota_sim.api.app import create_app
@@ -1357,7 +1420,8 @@ def test_every_command_answers_within_ten_seconds_when_the_database_freezes(
             )
             app = create_app(app_pool, tech_pool, settings)
             runner = app.state.runner
-            runner._clock = ManualClock()
+            clock = ManualClock()
+            runner._clock = clock
             await runner.start()
             await _wait_until(lambda: runner.ready, timeout=20.0, what="the runner ownership")
 
@@ -1422,7 +1486,7 @@ def test_every_command_answers_within_ten_seconds_when_the_database_freezes(
                     finally:
                         freezer.thaw()
                     for name, elapsed, response in outcomes:
-                        assert elapsed < 10.0, (name, elapsed)
+                        assert elapsed < 9.5, (name, elapsed)
                         assert_error(response, 503, "DATABASE_UNAVAILABLE")
                     assert await _runner_rows(owner, list(ids.values())) == before
                     assert {
@@ -1443,6 +1507,19 @@ def test_every_command_answers_within_ten_seconds_when_the_database_freezes(
                         state, speed = expected_retry[name]
                         assert response.json()["runner_state"] == state, (name, response.json())
                         assert response.json()["speed"] == speed, (name, response.json())
+                    retry_events = await _event_types(owner, list(ids.values()))
+                    for name, event_type in (
+                        ("start", "SESSION_STARTED"),
+                        ("pause", "SESSION_PAUSED"),
+                        ("resume", "SESSION_RESUMED"),
+                        ("cancel", "SESSION_CANCELLED"),
+                        ("speed", "SPEED_CHANGED"),
+                    ):
+                        assert retry_events[ids[name]].count(event_type) == 1, (
+                            name,
+                            event_type,
+                            retry_events[ids[name]],
+                        )
                     await _wait_until(
                         lambda: set(runner._tasks) == {ids["start"], ids["resume"]},
                         timeout=10.0,
@@ -1450,9 +1527,17 @@ def test_every_command_answers_within_ten_seconds_when_the_database_freezes(
                     )
 
                     # Phase B: frozen while a pause waits for a held session row.
-                    row_wait = await new_session()
+                    # The row-wait session runs at 1x so advancing the manual clock
+                    # for the other running sessions cannot make it tick while its
+                    # row is locked.
+                    row_wait = await new_session(speed=1)
                     started = await client.post(f"/api/v1/sessions/{row_wait}/start")
                     assert started.status_code == 200, started.text[:300]
+                    await _wait_until(
+                        lambda: clock.pending_sleeps == 3,
+                        timeout=10.0,
+                        what="the three RUNNING tasks parked before locking one row",
+                    )
                     row_tx = owner.transaction()
                     await row_tx.start()
                     await owner.fetchval(
@@ -1466,6 +1551,45 @@ def test_every_command_answers_within_ten_seconds_when_the_database_freezes(
                     )
                     try:
                         await _wait_for_lock_waiter(urls)
+                        # Only the one session row is locked: the other RUNNING
+                        # sessions keep ticking, three ticks without a gap or pause.
+                        others_running = [ids["start"], ids["resume"]]
+                        paused_before = {
+                            sid: (await _event_types(owner, [sid]))[sid].count("SESSION_PAUSED")
+                            for sid in others_running
+                        }
+                        for step in range(1, 4):
+                            clock = runner._clock
+                            clock.advance(1.0 / 120.0)
+                            await _wait_until_async(
+                                lambda step=step: _all_sims_at_least(
+                                    owner, others_running, step * 1000
+                                ),
+                                timeout=5.0,
+                                what=f"the other running sessions to tick {step}",
+                            )
+                        other_rows = await _runner_rows(owner, others_running)
+                        other_events = await _event_types(owner, others_running)
+                        for sid in others_running:
+                            assert other_rows[sid]["runner_state"] == "RUNNING", (
+                                sid,
+                                other_rows[sid],
+                            )
+                            assert other_rows[sid]["pause_reason"] is None, (
+                                sid,
+                                other_rows[sid],
+                            )
+                            assert int(other_rows[sid]["sim_ms"]) == 3000, (
+                                sid,
+                                other_rows[sid],
+                            )
+                            assert (
+                                other_events[sid].count("SESSION_PAUSED") == paused_before[sid]
+                            ), (
+                                sid,
+                                other_events[sid],
+                            )
+
                         await freezer.prepare()
                         freezer.freeze()
                         try:
@@ -1473,7 +1597,7 @@ def test_every_command_answers_within_ten_seconds_when_the_database_freezes(
                         finally:
                             freezer.thaw()
                         elapsed = time.monotonic() - command_started
-                        assert elapsed < 10.0, elapsed
+                        assert elapsed < 9.5, elapsed
                         assert_error(response, 503, "DATABASE_UNAVAILABLE")
                     finally:
                         with contextlib.suppress(Exception):
@@ -1483,6 +1607,8 @@ def test_every_command_answers_within_ten_seconds_when_the_database_freezes(
                     assert retried.status_code == 200, retried.text[:400]
                     assert retried.json()["runner_state"] == "OPERATOR_PAUSED"
                     assert row_wait not in runner._tasks
+                    paused_events = await _event_types(owner, [row_wait])
+                    assert paused_events[row_wait].count("SESSION_PAUSED") == 1, paused_events
 
                     # Phase C: frozen directly after a pause commits.
                     after_commit = await new_session()
@@ -1520,7 +1646,7 @@ def test_every_command_answers_within_ten_seconds_when_the_database_freezes(
                         finally:
                             freezer.thaw()
                         elapsed = time.monotonic() - command_started
-                        assert elapsed < 10.0, elapsed
+                        assert elapsed < 9.5, elapsed
                         assert_error(response, 503, "DATABASE_UNAVAILABLE")
                     finally:
                         runner_service.pause_session_transaction = original_pause_transaction
@@ -1569,6 +1695,13 @@ def _session_task_names() -> set[str]:
         for task in asyncio.all_tasks()
         if task.get_name().startswith("runner-session-") and not task.done()
     }
+
+
+async def _all_sims_at_least(
+    owner: asyncpg.Connection, session_ids: list[uuid.UUID], sim_ms: int
+) -> bool:
+    rows = await _runner_rows(owner, session_ids)
+    return all(int(rows[sid]["sim_ms"]) >= sim_ms for sid in session_ids)
 
 
 async def _event_count(owner: asyncpg.Connection, session_id: uuid.UUID) -> int:

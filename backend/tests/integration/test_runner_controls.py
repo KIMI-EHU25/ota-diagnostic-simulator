@@ -1756,13 +1756,80 @@ def test_a_lost_start_and_resume_answer_get_one_swept_task_each(
                 assert live_task_count(resume_id) == 1
                 assert live_task_count(start_id) == 1
 
-                # More than one sweep interval later still exactly one task each.
-                await asyncio.sleep(1.2)
-                assert live_task_count(start_id) == 1
-                assert live_task_count(resume_id) == 1
-                await _assert_tasks(
-                    supervisor, {start_id, resume_id}, what="after another sweep interval"
+                # A paused session and an ended session must get no task, and an
+                # ended task must no longer be in the tracked list.
+                paused_id = await _new_session(
+                    app_pool,
+                    scenario_id,
+                    "SYN-SWEEP-PAUSED",
+                    speed=1,
+                    limits=MATRIX_LIMITS,
                 )
+                await supervisor.start_session(paused_id)
+                await _wait_until(
+                    lambda: paused_id in supervisor._tasks and clock.pending_sleeps == 3,
+                    timeout=5.0,
+                    what="the paused candidate running",
+                )
+                await supervisor.pause_session(paused_id)
+                await _wait_until(
+                    lambda: paused_id not in supervisor._tasks and clock.pending_sleeps == 2,
+                    timeout=5.0,
+                    what="the paused session to have no task",
+                )
+
+                ended_id = await _new_session(
+                    app_pool,
+                    scenario_id,
+                    "SYN-SWEEP-ENDED",
+                    speed=1,
+                    limits=MATRIX_LIMITS,
+                )
+                await supervisor.start_session(ended_id)
+                await _wait_until(
+                    lambda: ended_id in supervisor._tasks and clock.pending_sleeps == 3,
+                    timeout=5.0,
+                    what="the ended candidate running",
+                )
+                ended_task = supervisor._tasks[ended_id]
+                await supervisor.cancel_session(ended_id)
+                await _wait_until(
+                    lambda: (
+                        ended_id not in supervisor._tasks
+                        and clock.pending_sleeps == 2
+                        and ended_task.done()
+                    ),
+                    timeout=5.0,
+                    what="the ended task to leave the list",
+                )
+
+                active_tasks = {
+                    start_id: supervisor._tasks[start_id],
+                    resume_id: supervisor._tasks[resume_id],
+                }
+                # Over at least three sweep intervals: active sessions keep the
+                # same task, paused/ended sessions get none, and no finished task
+                # stays in the tracked list.
+                for sweep in range(3):
+                    await asyncio.sleep(1.2)
+                    await _assert_tasks(
+                        supervisor,
+                        {start_id, resume_id},
+                        what=f"after sweep interval {sweep + 1}",
+                    )
+                    for session_id, task in active_tasks.items():
+                        assert supervisor._tasks.get(session_id) is task, (
+                            f"sweep {sweep + 1} replaced the active task of {session_id}"
+                        )
+                        assert not task.done()
+                        assert live_task_count(session_id) == 1
+                    assert paused_id not in supervisor._tasks
+                    assert live_task_count(paused_id) == 0
+                    assert ended_id not in supervisor._tasks
+                    assert live_task_count(ended_id) == 0
+                    assert ended_task.done()
+                    assert ended_task not in supervisor._tasks.values()
+                    assert all(not task.done() for task in supervisor._tasks.values())
         finally:
             await supervisor.stop()
             await app_pool.dispose()
