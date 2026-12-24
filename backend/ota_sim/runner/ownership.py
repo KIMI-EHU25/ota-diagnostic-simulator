@@ -172,6 +172,13 @@ class OwnershipLock:
         self._engine: AsyncEngine | None = None
         self._conn: AsyncConnection | None = None
         self._busy_since: float | None = None
+        # Serialize ownership checks and keep the actual SQLAlchemy call in a task
+        # that a cancelled request (or a command reaching its time limit) cannot
+        # cancel.  Cancelling an in-flight execute on the held connection makes
+        # SQLAlchemy close it, which drops the advisory lock and pauses every
+        # running session; the checker must survive its caller instead.
+        self._ping_lock = asyncio.Lock()
+        self._ping_task: asyncio.Task[bool] | None = None
 
     async def acquire_or_retry(self, stop: asyncio.Event) -> bool:
         """Try once. Return True when the lock (and its connection) is held.
@@ -221,22 +228,61 @@ class OwnershipLock:
         self._conn = conn
         return True
 
-    async def ping(self) -> bool:
-        """Check the held lock connection; at least once per second."""
+    async def _ping_connection(self) -> bool:
+        """Run the check on the held connection; only a real failure is False."""
 
-        if self._conn is None:
+        conn = self._conn
+        if conn is None:
             return False
         try:
-            await self._conn.execute(text("SELECT 1"))
+            await conn.execute(text("SELECT 1"))
             return True
         except Exception:
             return False
 
+    async def ping(self) -> bool:
+        """Check the held lock connection; at least once per second.
+
+        Cancellation-safe: the SQLAlchemy call runs in one shared task shielded from
+        its caller, and callers serialize through a lock.  A request cancelled, or a
+        command that reaches its 5 s limit while this check is waiting, therefore
+        leaves the ownership connection open and the advisory lock held.  A real
+        connection failure still returns False so the watcher notices within a
+        second and ownership is taken over as before.
+        """
+
+        async with self._ping_lock:
+            if self._conn is None:
+                return False
+            task = self._ping_task
+            if task is None or task.done():
+                task = asyncio.create_task(self._ping_connection())
+                self._ping_task = task
+        try:
+            # shield: cancelling this caller must not cancel the connection check.
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.cancelled():
+                # ``release`` stopped the check while the connection is being closed.
+                return False
+            raise
+        finally:
+            if task.done():
+                async with self._ping_lock:
+                    if self._ping_task is task and task.done():
+                        self._ping_task = None
+
     async def release(self) -> None:
-        conn, engine = self._conn, self._engine
-        self._conn = None
-        self._engine = None
-        self._busy_since = None
+        async with self._ping_lock:
+            ping_task, self._ping_task = self._ping_task, None
+            conn, engine = self._conn, self._engine
+            self._conn = None
+            self._engine = None
+            self._busy_since = None
+        if ping_task is not None and not ping_task.done():
+            ping_task.cancel()
+            with contextlib.suppress(BaseException):
+                await ping_task
         if conn is not None:
             with contextlib.suppress(Exception):
                 await conn.close()
