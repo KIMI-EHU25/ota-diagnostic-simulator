@@ -1,9 +1,17 @@
 """Rolling achieved-speed measurement for runner sessions.
 
-The runner records one sample after every committed tick. :meth:`SpeedMeter.achieved`
-then answers over the most recent ``window_seconds`` of real time only: an old
-fast phase must not keep the number high after the runner slows down, and the
-runner never uses the number to catch up.
+The runner records one sample after every committed tick together with the real
+seconds until the next tick is expected (``1 / speed``, or zero for ``instant``).
+:meth:`SpeedMeter.achieved` then answers simulated seconds per real second over
+the most recent ``window_seconds`` of real time only: an old fast phase must not
+keep the number high after the runner slows down, and a runner that stops
+committing ticks must not keep showing its last achieved rate.
+
+The window is measured on the real clock, so a stall shows up while it happens.
+At most one expected tick interval of simulated progress is credited after the
+latest sample: waiting for the next tick does not lower the rate (no flicker at
+1x between ticks), while a longer stall does. The runner never uses the number
+to catch up.
 """
 
 from __future__ import annotations
@@ -12,7 +20,9 @@ from bisect import bisect_left, bisect_right, insort_right
 from collections.abc import Hashable
 from dataclasses import dataclass
 
-__all__ = ["DEFAULT_WINDOW_SECONDS", "SpeedMeter"]
+from ota_sim.simulation.config import TICK_MS
+
+__all__ = ["DEFAULT_WINDOW_SECONDS", "SpeedMeter", "tick_interval"]
 
 DEFAULT_WINDOW_SECONDS = 10.0
 # Keep two windows: the anchor for the current window plus a full previous one,
@@ -20,10 +30,17 @@ DEFAULT_WINDOW_SECONDS = 10.0
 _RETAINED_WINDOWS = 2
 
 
+def tick_interval(speed: int | str) -> float:
+    """Real seconds a tick is expected to wait at ``speed``; zero for ``instant``."""
+
+    return 0.0 if speed == "instant" else 1.0 / int(speed)
+
+
 @dataclass(frozen=True, slots=True)
 class _Sample:
     at: float
     sim_ms: int
+    interval: float = 0.0
 
 
 def _sample_at(sample: _Sample) -> float:
@@ -57,10 +74,23 @@ class SpeedMeter:
         samples = self._samples.get(session_id)
         return 0 if samples is None else len(samples)
 
-    def record(self, session_id: Hashable, at: float, sim_ms: int) -> None:
-        """Remember simulated time ``sim_ms`` observed at real time ``at``."""
+    def record(self, session_id: Hashable, at: float, sim_ms: int, interval: float = 0.0) -> None:
+        """Remember simulated time ``sim_ms`` observed at real time ``at``.
+
+        ``interval`` is the expected real time in seconds until the next tick at the
+        current speed (``1 / speed``); zero means no expected cadence, as for
+        ``instant``. A sample recorded without an interval earns no extrapolated
+        progress between samples.
+        """
+        interval = float(interval)
+        if interval < 0.0:
+            raise ValueError("interval must not be negative")
         samples = self._samples.setdefault(session_id, [])
-        insort_right(samples, _Sample(at=float(at), sim_ms=int(sim_ms)), key=_sample_at)
+        insort_right(
+            samples,
+            _Sample(at=float(at), sim_ms=int(sim_ms), interval=interval),
+            key=_sample_at,
+        )
         # Samples earlier than the latest one by more than two windows cannot be
         # the anchor of any future window and are dropped.
         keep_from = samples[-1].at - self._window_seconds * _RETAINED_WINDOWS
@@ -72,9 +102,15 @@ class SpeedMeter:
         """Return achieved speed at ``now``, or ``None`` while there is not enough data.
 
         A result needs one sample at or before ``now - window_seconds`` and at
-        least one later sample. The anchor is the latest such old sample and the
-        latest sample closes the interval. The rate is simulated seconds (not
-        milliseconds) per real second, clamped to zero and rounded to 3 decimals.
+        least one later sample. The anchor is the latest such old sample; the
+        window ends at ``now`` (or at the latest sample if that is later), not at
+        the latest sample, so real time without a committed tick counts against
+        the rate. The latest sample credits at most one expected tick interval of
+        simulated progress, measured from its ``interval``, so waiting for the
+        next tick keeps the rate steady while a longer stall lowers it.
+
+        The rate is simulated seconds (not milliseconds) per real second, clamped
+        to zero and rounded to 3 decimals.
         """
         samples = self._samples.get(session_id)
         if not samples:
@@ -85,8 +121,15 @@ class SpeedMeter:
             return None
         anchor = samples[anchor_index]
         latest = samples[-1]
-        elapsed = latest.at - anchor.at
+        end = max(float(now), latest.at)
+        elapsed = end - anchor.at
         if elapsed <= 0:
             return None
-        rate = (latest.sim_ms - anchor.sim_ms) / 1000.0 / elapsed
+        sim_ms = latest.sim_ms - anchor.sim_ms
+        if latest.interval > 0.0:
+            # Credit the expected progress of the tick that is still to come, but
+            # never more than one interval: after that the stall is visible.
+            since_latest = min(end - latest.at, latest.interval)
+            sim_ms += since_latest / latest.interval * TICK_MS
+        rate = sim_ms / 1000.0 / elapsed
         return round(max(0.0, rate), 3)

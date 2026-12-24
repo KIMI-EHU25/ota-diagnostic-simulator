@@ -288,3 +288,79 @@ def test_a_late_sample_is_ordered_by_its_timestamp() -> None:
     meter.record("session", 10.0, 10_000)
     meter.record("session", 5.0, 9_000)
     assert meter.achieved("session", 10.0) == 1.0
+
+
+def test_a_60x_stall_shows_about_half_the_requested_speed_after_five_seconds() -> None:
+    meter = SpeedMeter(window_seconds=10.0)
+    interval = 1.0 / 60
+    for tick in range(0, 601):
+        meter.record("session", tick / 60.0, tick * 1000, interval=interval)
+    assert meter.achieved("session", 10.0) == pytest.approx(60.0, abs=1e-3)
+
+    # No tick commits for five seconds. The window still spans ten real seconds,
+    # but only the fast ticks before the stall plus one expected interval count.
+    stalled = meter.achieved("session", 15.0)
+    assert stalled is not None
+    assert stalled == pytest.approx(30.1, abs=0.1)
+    assert 0.0 < stalled < 60.0
+
+    # A full window without a committed tick leaves no anchor before the window
+    # start, so the rate is unknown rather than frozen at its last value.
+    assert meter.achieved("session", 20.0) is None
+
+
+def test_a_one_x_tick_wait_does_not_flicker_and_an_over_interval_stall_falls() -> None:
+    meter = SpeedMeter(window_seconds=10.0)
+    for second in range(0, 11):
+        meter.record("session", float(second), second * 1000, interval=1.0)
+    assert meter.achieved("session", 10.0) == 1.0
+
+    # Waiting for the next 1x tick may not lower the reported rate at any point of
+    # the interval: at most that one tick of simulated progress is credited.
+    for offset in (0.5, 0.9, 0.999):
+        assert meter.achieved("session", 10.0 + offset) == pytest.approx(1.0, abs=1e-3)
+
+    # Past the expected interval the credit is used up: the stall starts to lower it.
+    late = meter.achieved("session", 11.5)
+    assert late is not None
+    assert late < 1.0
+    assert late == pytest.approx(10.0 / 10.5, abs=1e-3)
+    assert meter.achieved("session", 12.0) == pytest.approx(0.9, abs=1e-3)
+
+
+def test_no_progress_is_credited_without_an_expected_tick_interval() -> None:
+    meter = SpeedMeter(window_seconds=10.0)
+    for second in range(0, 11):
+        meter.record("session", float(second), second * 1000)
+    assert meter.achieved("session", 10.0) == 1.0
+    # Without an interval (instant, or a caller that only queries at samples) the
+    # latest sample is the end of the measured span.
+    assert meter.achieved("session", 10.5) == pytest.approx(10.0 / 10.5, abs=1e-3)
+
+    # ``instant`` is recorded with interval 0: it has no expected next tick, so the
+    # time after the latest committed sample is never credited.
+    instant = SpeedMeter(window_seconds=10.0)
+    for tick in range(0, 21):
+        instant.record("instant", 0.5 * tick, tick * 1000, interval=0.0)
+    assert instant.achieved("instant", 10.0) == 2.0
+    assert instant.achieved("instant", 10.5) == pytest.approx(19.0 / 10.0, abs=1e-3)
+
+
+def test_the_credited_interval_is_the_one_stored_with_the_latest_sample() -> None:
+    meter = SpeedMeter(window_seconds=10.0)
+    for second in range(0, 11):
+        meter.record("session", float(second), second * 1000, interval=1.0)
+    assert meter.achieved("session", 10.5) == pytest.approx(1.0, abs=1e-3)
+
+    # Reset on a speed change: the new 60x samples carry the new cadence, so half a
+    # 60x tick later the rate already reflects 60x rather than the old 1x interval.
+    meter.reset("session")
+    for tick in range(0, 601):
+        meter.record("session", 100.0 + tick / 60.0, tick * 1000, interval=1.0 / 60)
+    assert meter.achieved("session", 110.0 + 0.5 / 60) == pytest.approx(60.0, abs=1e-3)
+
+
+def test_an_expected_tick_interval_must_not_be_negative() -> None:
+    meter = SpeedMeter(window_seconds=10.0)
+    with pytest.raises(ValueError):
+        meter.record("session", 0.0, 0, interval=-0.01)

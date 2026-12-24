@@ -1,4 +1,4 @@
-"""R12 speed: injectable clock, waiting intervals, pause, slow ticks and instant.
+"""Runner speed: injectable clock, waiting intervals, pause, slow ticks and instant.
 
 Every controlled-clock test runs the real ``RunnerSupervisor`` in-process against a
 disposable database with a :class:`ManualClock`, so the runner cannot tick between two
@@ -851,6 +851,187 @@ def test_slow_ticks_lower_achieved_speed_without_changing_the_result(
 
 
 # --------------------------------------------------------------------------------------
+# 5b. A stalled tick: achieved speed falls while the runner row is locked
+# --------------------------------------------------------------------------------------
+
+
+async def _wait_for_a_blocked_tick(urls: DatabaseUrls, *, timeout: float = 30.0) -> None:
+    """Wait until an application tick waits for the runner row another session holds."""
+
+    deadline = time.monotonic() + timeout
+    async with connected(urls.maintenance_dsn) as observer:
+        while True:
+            waiting = await observer.fetchval(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = $1 "
+                "AND usename = 'ota_app' AND state = 'active' "
+                "AND wait_event_type = 'Lock' AND query LIKE '%runner_states%'",
+                urls.database,
+            )
+            if waiting:
+                return
+            assert time.monotonic() < deadline, "no tick waited on the locked runner row"
+            await asyncio.sleep(0.01)
+
+
+def test_a_stalled_tick_lowers_achieved_speed_while_the_runner_row_is_locked(
+    speed_urls: DatabaseUrls,
+) -> None:
+    """Five seconds without a committed tick at 60x show about half the rate.
+
+    The full healthy scenario runs on the manual clock until the window has ten
+    seconds of data, so the 600 committed ticks report 60.  An owner transaction then
+    holds the runner row FOR UPDATE and the clock moves 5 s: the next tick wakes and
+    waits for that row, commits nothing, and the achieved speed falls to about 30
+    instead of staying at its last value.  After the lock is released the blocked
+    tick commits and the session is cancelled cleanly.
+    """
+
+    speed = 60
+    warm_seconds = 10.0
+    stall_seconds = 5.0
+
+    async def scenario() -> None:
+        app_pool, tech_pool = _pools(speed_urls)
+        clock = ManualClock()
+        supervisor = RunnerSupervisor(app_pool, tech_pool, clock=clock)
+        try:
+            await supervisor.start()
+            await _ready(supervisor)
+            async with connected(speed_urls.owner_dsn) as owner:
+                session_id = await _create_session(app_pool, owner, "healthy", speed=speed)
+                await supervisor.start_session(session_id)
+
+                # Ten controlled real seconds at 60x: one tick per 1/60 s.
+                while clock.monotonic() < warm_seconds:
+                    await _wait_for_parked(clock, supervisor, [session_id], timeout=30.0)
+                    clock.advance(_next_deadline(clock) - clock.monotonic())
+                await _wait_for_parked(clock, supervisor, [session_id], timeout=30.0)
+
+                row = (await _runner_rows(owner, [session_id]))[session_id]
+                assert row["runner_state"] == "RUNNING", row
+                assert row["sim_ms"] == 600 * TICK_MS, row
+                at_ten = supervisor.achieved_speed(session_id)
+                assert at_ten is not None
+                assert at_ten == pytest.approx(float(speed), abs=0.2), at_ten
+
+                # Another transaction holds the runner row: the next tick cannot commit.
+                transaction = owner.transaction()
+                await transaction.start()
+                try:
+                    await owner.fetchval(
+                        "SELECT 1 FROM runner.runner_states WHERE session_id = $1 FOR UPDATE",
+                        session_id,
+                    )
+                    clock.advance(stall_seconds)
+                    await _wait_for_a_blocked_tick(speed_urls)
+
+                    stalled = supervisor.achieved_speed(session_id)
+                    assert stalled is not None
+                    assert 25.0 < stalled < 35.0, stalled
+                    assert stalled == pytest.approx(30.0, abs=0.5), stalled
+                    assert stalled < at_ten
+                    still = (await _runner_rows(owner, [session_id]))[session_id]
+                    assert still["sim_ms"] == 600 * TICK_MS, (
+                        "a tick committed while the runner row was locked"
+                    )
+                finally:
+                    await transaction.rollback()
+
+                # Release: the overdue tick runs at once and the schedule restarts
+                # from now, so the stored simulated time is 602 s again; then the
+                # session stops cleanly.
+                await _wait_until(
+                    lambda: _sim_at_least(owner, session_id, 602 * TICK_MS),
+                    timeout=30.0,
+                    what="the blocked tick to commit after the row lock was released",
+                )
+                cancelled = await supervisor.cancel_session(session_id)
+                assert cancelled.state is RunnerStatus.CANCELLED
+        finally:
+            await supervisor.stop()
+            await app_pool.dispose()
+            await tech_pool.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_a_one_x_tick_wait_keeps_one_x_and_an_over_interval_stall_lowers_it(
+    speed_urls: DatabaseUrls,
+) -> None:
+    """At 1x, waiting for the next tick keeps the reported rate at 1.0; a longer stall falls.
+
+    The healthy 16-tick scenario runs on the manual clock for ten ticks at 1x.  Half,
+    0.9 and 0.999 s after the last tick the reported rate is still 1.0: the next tick
+    is expected and one tick of progress is credited.  The runner row is then held,
+    so the tick due at 11 s wakes at 11.5 s and cannot commit; the credit is used up
+    and the achieved speed has fallen below 1.0 while the row stands still.
+    """
+
+    async def scenario() -> None:
+        app_pool, tech_pool = _pools(speed_urls)
+        clock = ManualClock()
+        supervisor = RunnerSupervisor(app_pool, tech_pool, clock=clock)
+        try:
+            await supervisor.start()
+            await _ready(supervisor)
+            async with connected(speed_urls.owner_dsn) as owner:
+                session_id = await _create_session(app_pool, owner, "healthy", speed=1)
+                await _shorten_healthy(owner, session_id)
+                await supervisor.start_session(session_id)
+
+                while clock.monotonic() < 10.0:
+                    await _wait_for_parked(clock, supervisor, [session_id], timeout=30.0)
+                    clock.advance(_next_deadline(clock) - clock.monotonic())
+                await _wait_for_parked(clock, supervisor, [session_id], timeout=30.0)
+                row = (await _runner_rows(owner, [session_id]))[session_id]
+                assert row["sim_ms"] == 10 * TICK_MS, row
+                assert supervisor.achieved_speed(session_id) == pytest.approx(1.0, abs=0.01)
+
+                last_tick = clock.monotonic()
+                for offset in (0.5, 0.9, 0.999):
+                    clock.advance(last_tick + offset - clock.monotonic())
+                    waiting = supervisor.achieved_speed(session_id)
+                    assert waiting is not None
+                    assert waiting == pytest.approx(1.0, abs=0.01), (offset, waiting)
+                    assert clock.pending_sleeps == 1, "the next tick must still be waiting"
+
+                transaction = owner.transaction()
+                await transaction.start()
+                try:
+                    await owner.fetchval(
+                        "SELECT 1 FROM runner.runner_states WHERE session_id = $1 FOR UPDATE",
+                        session_id,
+                    )
+                    clock.advance(last_tick + 1.5 - clock.monotonic())
+                    await _wait_for_a_blocked_tick(speed_urls)
+
+                    stalled = supervisor.achieved_speed(session_id)
+                    assert stalled is not None
+                    assert stalled < 1.0, stalled
+                    assert stalled == pytest.approx(10.0 / 10.5, abs=0.001), stalled
+                    still = (await _runner_rows(owner, [session_id]))[session_id]
+                    assert still["sim_ms"] == 10 * TICK_MS, (
+                        "a tick committed while the runner row was locked"
+                    )
+                finally:
+                    await transaction.rollback()
+
+                await _wait_until(
+                    lambda: _sim_at_least(owner, session_id, 11 * TICK_MS),
+                    timeout=30.0,
+                    what="the blocked tick to commit after the row lock was released",
+                )
+                cancelled = await supervisor.cancel_session(session_id)
+                assert cancelled.state is RunnerStatus.CANCELLED
+        finally:
+            await supervisor.stop()
+            await app_pool.dispose()
+            await tech_pool.dispose()
+
+    asyncio.run(scenario())
+
+
+# --------------------------------------------------------------------------------------
 # 6. Due times: work time is absorbed, a past-due tick runs once from now
 # --------------------------------------------------------------------------------------
 
@@ -1609,8 +1790,8 @@ def test_achieved_speed_measurements_for_one_and_ten_session_runs(
     These numbers are observations, not pass conditions.  Only the reporting rules are
     asserted: requested_speed in the answer, unknown before a 10 s window exists and
     whenever the session is not RUNNING, positive values at most the requested rate
-    plus a small margin (instant has no numeric bound).  Every ``MEASUREMENT`` line is
-    recorded in .handoff/from_worker/R12/evidence/speed-measurements.md.
+    plus a small margin (instant has no numeric bound).  Every ``MEASUREMENT`` line
+    prints one scenario's observations for review.
 
     The one 120x session finishes its 1095 ticks in about 9.2 s, before the 10 s window
     can fill, so its achieved speed is None for the whole run; its effective tick rate

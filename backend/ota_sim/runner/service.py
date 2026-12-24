@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
+import weakref
 from uuid import UUID
 
 from sqlalchemy import text
@@ -30,7 +31,7 @@ from ota_sim.runner.db import (
 )
 from ota_sim.runner.limits import Limits
 from ota_sim.runner.ownership import OwnershipLock, take_over
-from ota_sim.runner.speed import SpeedMeter
+from ota_sim.runner.speed import SpeedMeter, tick_interval
 from ota_sim.runner.state import RunnerState, RunnerStatus
 from ota_sim.runner.store import (
     LoadedRuntime,
@@ -87,7 +88,12 @@ class RunnerSupervisor:
         self.limits = limits or Limits()
         self._clock: Clock = clock or SystemClock()
         self._speed = SpeedMeter()
-        self._control_locks: dict[UUID, asyncio.Lock] = {}
+        # Weak values: an entry lives exactly as long as a command frame holds the
+        # lock, so unknown ids and ended sessions leave no entry behind while a
+        # holder or a waiter always keeps its lock alive.
+        self._control_locks: weakref.WeakValueDictionary[UUID, asyncio.Lock] = (
+            weakref.WeakValueDictionary()
+        )
         self._app_url = app_pool.engine.url.render_as_string(hide_password=False)
         self._lock = OwnershipLock(self._app_url)
         self.epoch = 0
@@ -272,6 +278,13 @@ class RunnerSupervisor:
 
         return isinstance(error, ConnectionLayerError) or _connection_invalidated(error)
 
+    def _record_progress(self, session_id: UUID, speed: int | str, sim_ms: int) -> None:
+        """Remember a sample and how soon the next tick is expected at ``speed``."""
+
+        self._speed.record(
+            session_id, self._clock.monotonic(), sim_ms, interval=tick_interval(speed)
+        )
+
     async def _pause_session(
         self,
         session_id: UUID,
@@ -345,7 +358,7 @@ class RunnerSupervisor:
                     if loaded.runtime is None:
                         return
                     runtime = loaded.runtime
-                    self._speed.record(session_id, self._clock.monotonic(), runtime.sim_ms)
+                    self._record_progress(session_id, runtime.speed, runtime.sim_ms)
                     if failed_at is not None:
                         if runtime.sim_ms == failed_at:
                             if retried_after_failure:
@@ -357,7 +370,7 @@ class RunnerSupervisor:
                         else:
                             failed_at = None
                             retried_after_failure = False
-                interval = 0.0 if runtime.speed == "instant" else 1.0 / int(runtime.speed)
+                interval = tick_interval(runtime.speed)
                 if due is None:
                     due = self._clock.monotonic() + interval
                 remaining = due - self._clock.monotonic()
@@ -406,7 +419,7 @@ class RunnerSupervisor:
                         return
                     runtime = loaded.runtime
                     due = None
-                    self._speed.record(session_id, self._clock.monotonic(), runtime.sim_ms)
+                    self._record_progress(session_id, runtime.speed, runtime.sim_ms)
                     if runtime.sim_ms == failed_sim:
                         if retried_after_failure:
                             await self._pause_session(
@@ -426,7 +439,7 @@ class RunnerSupervisor:
                     if written.finished:
                         self._speed.reset(session_id)
                         return
-                    self._speed.record(session_id, self._clock.monotonic(), runtime.sim_ms)
+                    self._record_progress(session_id, runtime.speed, runtime.sim_ms)
                     # The next tick is due one interval after this one was due.
                     # Work time is absorbed; if a real delay passed that moment the
                     # next tick runs at once and the schedule restarts from now.
@@ -463,6 +476,14 @@ class RunnerSupervisor:
         return self.epoch
 
     def _control_lock(self, session_id: UUID) -> asyncio.Lock:
+        """Return the lock that serializes the commands of one session.
+
+        The lock is kept weakly: it is alive while the command frame inside
+        ``async with`` holds it, and so are the frames of every waiter. A session
+        nobody is commanding any more therefore leaves no entry, while a lock
+        that is held or waited for is never removed.
+        """
+
         lock = self._control_locks.get(session_id)
         if lock is None:
             lock = asyncio.Lock()
@@ -497,9 +518,7 @@ class RunnerSupervisor:
                 if result.runner.state is RunnerStatus.RUNNING:
                     if result.runtime is not None:
                         self._speed.reset(session_id)
-                        self._speed.record(
-                            session_id, self._clock.monotonic(), result.runner.sim_ms
-                        )
+                        self._record_progress(session_id, result.runner.speed, result.runner.sim_ms)
                     self.ensure_task(session_id)
                 else:
                     # A start that meets the event budget is FINISHED at once.
@@ -547,9 +566,7 @@ class RunnerSupervisor:
                 if outcome.changed:
                     self._speed.reset(session_id)
                     if outcome.state.state is RunnerStatus.RUNNING:
-                        self._speed.record(
-                            session_id, self._clock.monotonic(), outcome.state.sim_ms
-                        )
+                        self._record_progress(session_id, outcome.state.speed, outcome.state.sim_ms)
                         # Fence the old speed out of the next tick, then give the
                         # session a fresh waiting loop at the new interval.
                         await self._cancel_task(session_id)
@@ -607,7 +624,7 @@ class RunnerSupervisor:
                 if state.state is RunnerStatus.RUNNING:
                     if was_paused:
                         self._speed.reset(session_id)
-                        self._speed.record(session_id, self._clock.monotonic(), state.sim_ms)
+                        self._record_progress(session_id, state.speed, state.sim_ms)
                     self.ensure_task(session_id)
                 else:
                     self._speed.reset(session_id)
