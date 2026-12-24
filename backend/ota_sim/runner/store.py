@@ -26,19 +26,25 @@ from ota_sim.persistence.events import (
     FindingRecoveredPayload,
     FindingResumedPayload,
     FindingSuspendedPayload,
+    ResourceLimitPayload,
     RestartReason,
     SessionFinishedPayload,
     StageChangedPayload,
     TelemetryReceivedPayload,
 )
 from ota_sim.persistence.pools import ApplicationPool
-from ota_sim.runner.config import CHECKPOINT_SCHEMA_VERSION, CONFIG_SCHEMA_VERSION
+from ota_sim.runner.config import (
+    CHECKPOINT_SCHEMA_VERSION,
+    CONFIG_SCHEMA_VERSION,
+    LIMIT_LOCK_KEY,
+)
 from ota_sim.runner.db import (
     app_transaction,
     emit_runner_log,
     event_log_fits,
 )
-from ota_sim.runner.state import RunnerState, RunnerStatus
+from ota_sim.runner.limits import Limits
+from ota_sim.runner.state import RunnerState, RunnerStatus, allowed_commands
 from ota_sim.simulation.config import SimulationConfig
 from ota_sim.simulation.edges import StageTransition
 from ota_sim.simulation.engine import SimulationEngine
@@ -375,6 +381,7 @@ async def _reserve(
     previous_sim_ms: int,
     new_sim_ms: int,
     event_count: int,
+    expected_speed: str,
 ) -> int:
     """The first statement of a tick: conditional cursor reservation."""
 
@@ -385,6 +392,7 @@ async def _reserve(
                 "SET sim_ms = :new_sim_ms, last_event_id = last_event_id + :event_count "
                 "WHERE session_id = :session_id AND owner_epoch = :epoch "
                 "AND sim_ms = :previous_sim_ms AND runner_state = 'RUNNING' "
+                "AND speed = :expected_speed "
                 "RETURNING last_event_id"
             ),
             {
@@ -393,6 +401,7 @@ async def _reserve(
                 "previous_sim_ms": previous_sim_ms,
                 "new_sim_ms": new_sim_ms,
                 "event_count": event_count,
+                "expected_speed": expected_speed,
             },
         )
     ).scalar_one_or_none()
@@ -640,9 +649,11 @@ async def start_session_transaction(
     *,
     session_id: UUID,
     owner_epoch: int,
+    limits: Limits | None = None,
 ) -> LoadedRuntime:
     """CREATED -> RUNNING plus t=0 report/events/findings/checkpoint, one transaction."""
 
+    limits = limits or Limits()
     async with pool.begin() as conn:
         owner = (
             await conn.execute(text("SELECT epoch FROM runner.runner_ownership FOR SHARE"))
@@ -668,7 +679,15 @@ async def start_session_transaction(
         if state.state is RunnerStatus.RUNNING and state.owner_epoch == owner_epoch:
             return LoadedRuntime(runner=state, runtime=None)
         if state.state is not RunnerStatus.CREATED:
-            raise SessionConflict()
+            raise SessionConflict(state.state)
+        if not await event_log_fits(conn, session_id, state.last_event_id):
+            # A damaged cursor must be refused before any event is appended: the
+            # generic unique-key error would otherwise be an unreadable-row 500.
+            raise SessionConflict(RunnerStatus.CREATED, ("cancel",))
+        await _acquire_limit_lock(conn)
+        running = await _running_session_count(conn)
+        if running >= limits.max_live_sessions:
+            raise _live_limit(limits, running)
         session = (
             (
                 await conn.execute(
@@ -728,6 +747,43 @@ async def start_session_transaction(
                 f"initial runtime could not be built: {type(error).__name__}"
             ) from error
 
+        from ota_sim.persistence.events import SessionStartedPayload, append_event
+
+        plan = plan_initial(runtime)
+        budget = event_budget(state.last_event_id, 1 + len(plan.events), limits.max_event_rows)
+        if budget == "finish_instead":
+            # Even the start events do not fit below the reserved row: the session
+            # ends as RESOURCE_LIMIT without starting its clock or a checkpoint.
+            current = await read_observed_outcome(conn, session_id)
+            event_id, outcome = await write_resource_limit(
+                conn,
+                session_id=session_id,
+                sim_ms=0,
+                last_event_id=state.last_event_id,
+                resource="event_rows",
+                limit=limits.max_event_rows,
+                current_outcome=current,
+            )
+            await conn.execute(
+                text(
+                    "UPDATE runner.runner_states SET owner_epoch = :epoch "
+                    "WHERE session_id = :session_id"
+                ),
+                {"epoch": owner_epoch, "session_id": session_id},
+            )
+            finished = state.model_copy(
+                update={
+                    "state": RunnerStatus.FINISHED,
+                    "stop_reason": "RESOURCE_LIMIT",
+                    "pause_reason": None,
+                    "finished_at": datetime.now(UTC),
+                    "last_event_id": event_id,
+                    "owner_epoch": owner_epoch,
+                }
+            )
+            runtime.observed_outcome = outcome
+            return LoadedRuntime(runner=finished, runtime=None)
+
         now = runtime.runner.started_at
         await conn.execute(
             text(
@@ -737,15 +793,12 @@ async def start_session_transaction(
             ),
             {"session_id": session_id, "epoch": owner_epoch, "now": now},
         )
-        from ota_sim.persistence.events import SessionStartedPayload, append_event
-
         await append_event(
             conn,
             session_id,
             SessionStartedPayload(speed=state.speed),
             sim_ms=0,
         )
-        plan = plan_initial(runtime)
         reserved = await _reserve(
             conn,
             session_id,
@@ -753,6 +806,7 @@ async def start_session_transaction(
             previous_sim_ms=0,
             new_sim_ms=0,
             event_count=len(plan.events),
+            expected_speed="instant" if state.speed == "instant" else str(state.speed),
         )
         await conn.execute(
             text(
@@ -778,6 +832,29 @@ async def start_session_transaction(
         runtime.runner = runtime.runner.model_copy(
             update={"sim_ms": plan.sim_ms, "last_event_id": reserved}
         )
+        if budget == "finish_after" and not plan.terminal:
+            # The start reached N-1 while the session is alive: use the reserved
+            # row in the same transaction and return the real FINISHED state.
+            event_id, outcome = await write_resource_limit(
+                conn,
+                session_id=session_id,
+                sim_ms=runtime.sim_ms,
+                last_event_id=reserved,
+                resource="event_rows",
+                limit=limits.max_event_rows,
+                current_outcome=runtime.observed_outcome,
+            )
+            runtime.runner = runtime.runner.model_copy(
+                update={
+                    "state": RunnerStatus.FINISHED,
+                    "stop_reason": "RESOURCE_LIMIT",
+                    "pause_reason": None,
+                    "finished_at": datetime.now(UTC),
+                    "last_event_id": event_id,
+                }
+            )
+            runtime.observed_outcome = outcome
+            return LoadedRuntime(runner=runtime.runner, runtime=None)
         return LoadedRuntime(runner=runtime.runner, runtime=runtime)
 
 
@@ -786,9 +863,11 @@ async def resume_session_transaction(
     *,
     session_id: UUID,
     owner_epoch: int,
+    limits: Limits | None = None,
 ) -> RunnerState:
     """A paused session becomes RUNNING again; RUNNING is unchanged 200."""
 
+    limits = limits or Limits()
     async with pool.begin() as conn:
         owner = (
             await conn.execute(text("SELECT epoch FROM runner.runner_ownership FOR SHARE"))
@@ -816,7 +895,11 @@ async def resume_session_transaction(
                 raise StaleOwner()
             return state
         if state.state not in {RunnerStatus.OPERATOR_PAUSED, RunnerStatus.RESTART_PAUSED}:
-            raise SessionConflict()
+            raise SessionConflict(state.state)
+        await _acquire_limit_lock(conn)
+        running = await _running_session_count(conn)
+        if running >= limits.max_live_sessions:
+            raise _live_limit(limits, running)
         from ota_sim.persistence.events import SessionResumedPayload, append_event
 
         if not await event_log_fits(conn, session_id, int(row["last_event_id"])):
@@ -844,6 +927,27 @@ async def resume_session_transaction(
                     "pause_reason": RestartReason.STATE_UNREADABLE.value,
                 }
             )
+        budget = event_budget(state.last_event_id, 1, limits.max_event_rows)
+        current = await read_observed_outcome(conn, session_id)
+        if budget == "finish_instead":
+            event_id, _outcome = await write_resource_limit(
+                conn,
+                session_id=session_id,
+                sim_ms=state.sim_ms,
+                last_event_id=state.last_event_id,
+                resource="event_rows",
+                limit=limits.max_event_rows,
+                current_outcome=current,
+            )
+            return state.model_copy(
+                update={
+                    "state": RunnerStatus.FINISHED,
+                    "stop_reason": "RESOURCE_LIMIT",
+                    "pause_reason": None,
+                    "finished_at": datetime.now(UTC),
+                    "last_event_id": event_id,
+                }
+            )
         await conn.execute(
             text(
                 "UPDATE runner.runner_states SET runner_state = 'RUNNING', "
@@ -851,15 +955,40 @@ async def resume_session_transaction(
             ),
             {"session_id": session_id, "epoch": owner_epoch},
         )
-        await append_event(
+        record = await append_event(
             conn,
             session_id,
             SessionResumedPayload(speed=state.speed),
             sim_ms=state.sim_ms,
         )
-        return state.model_copy(
-            update={"state": RunnerStatus.RUNNING, "owner_epoch": owner_epoch, "pause_reason": None}
+        resumed = state.model_copy(
+            update={
+                "state": RunnerStatus.RUNNING,
+                "owner_epoch": owner_epoch,
+                "pause_reason": None,
+                "last_event_id": record.event_id,
+            }
         )
+        if budget == "finish_after":
+            event_id, _outcome = await write_resource_limit(
+                conn,
+                session_id=session_id,
+                sim_ms=state.sim_ms,
+                last_event_id=record.event_id,
+                resource="event_rows",
+                limit=limits.max_event_rows,
+                current_outcome=current,
+            )
+            return resumed.model_copy(
+                update={
+                    "state": RunnerStatus.FINISHED,
+                    "stop_reason": "RESOURCE_LIMIT",
+                    "pause_reason": None,
+                    "finished_at": datetime.now(UTC),
+                    "last_event_id": event_id,
+                }
+            )
+        return resumed
 
 
 class StaleOwner(RuntimeError):
@@ -871,7 +1000,60 @@ class SessionNotFound(RuntimeError):
 
 
 class SessionConflict(RuntimeError):
-    pass
+    """A command does not fit the current state; a 409 names state and allowed commands."""
+
+    def __init__(
+        self,
+        state: RunnerStatus | None = None,
+        allowed: tuple[str, ...] | None = None,
+    ) -> None:
+        super().__init__("session state conflict")
+        self.state = state
+        self.allowed = (
+            tuple(allowed) if allowed is not None else allowed_commands(state) if state else ()
+        )
+
+
+class LimitExceeded(RuntimeError):
+    """A configured limit rejected a create/start/resume before anything was written."""
+
+    def __init__(self, limit: str, limit_value: int, current: int, action: str) -> None:
+        super().__init__(f"{limit} limit reached")
+        self.limit = limit
+        self.limit_value = limit_value
+        self.current = current
+        self.action = action
+
+
+async def _acquire_limit_lock(conn: AsyncConnection) -> None:
+    """Serialize creation/start/resume limit counts inside the command transaction.
+
+    A fixed transaction advisory lock is taken after the ownership lock (and, for
+    start/resume, after the session row): commands already hold their session row,
+    a tick holds only that row and never takes this lock, and a takeover waits for
+    ownership before taking any session row.  Hence there is no lock cycle.
+    """
+
+    await conn.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": LIMIT_LOCK_KEY})
+
+
+async def _running_session_count(conn: AsyncConnection) -> int:
+    return int(
+        (
+            await conn.execute(
+                text("SELECT count(*) FROM runner.runner_states WHERE runner_state = 'RUNNING'")
+            )
+        ).scalar_one()
+    )
+
+
+def _live_limit(limits: Limits, current: int) -> LimitExceeded:
+    return LimitExceeded(
+        "live_sessions",
+        limits.max_live_sessions,
+        current,
+        "Pause or cancel a running session before starting or resuming another.",
+    )
 
 
 def _observations_from_rows(rows: list[Any], *, code: str, profile: str) -> list[ObservedSnapshot]:
@@ -1219,11 +1401,200 @@ def diagnostics_last_evaluated(diagnostics: DiagnosticEngine) -> int | None:
     return memory.last_evaluated_sim_ms
 
 
-async def commit_next_tick(pool: ApplicationPool, runtime: SessionRuntime) -> WrittenTick:
-    """Advance one tick, reserve its event range and commit it atomically."""
+def _speed_text(speed: int | str) -> str:
+    return "instant" if speed == "instant" else str(speed)
 
+
+def _final_observed_outcome(current: str) -> str:
+    """A limit never invents a failure; a delivered confirmation is kept."""
+
+    if current in {"COMPLETED", "FAILED", "CANCELLED"}:
+        return current
+    return "UNCONFIRMED"
+
+
+def event_budget(
+    last_event_id: int, normal_events: int, max_event_rows: int
+) -> Literal["ok", "finish_after", "finish_instead"]:
+    """How a non-cancel event write treats the last reserved event row.
+
+    ``ok`` leaves at least the reserved row plus one more free row, so the session
+    stays alive with L <= N-2. ``finish_after`` means the normal events fit up to
+    N-1 but would leave only the reserved row: the same transaction must also write
+    RESOURCE_LIMIT at N and finish. ``finish_instead`` means the normal events do
+    not fit below the reserved row: the operation is not executed, and only
+    RESOURCE_LIMIT is written at the next event number (which can be above N when
+    the limit was lowered below the rows already stored).
+    """
+
+    if last_event_id >= max_event_rows - 1:
+        # Only the reserved row is left (or the limit was lowered below the rows
+        # already stored): any non-cancel attempt ends the session with the limit
+        # event instead of doing its normal work.
+        return "finish_instead"
+    after = last_event_id + normal_events
+    if after <= max_event_rows - 1:
+        return "finish_after" if after == max_event_rows - 1 else "ok"
+    return "finish_instead"
+
+
+async def read_observed_outcome(conn: AsyncConnection, session_id: UUID) -> str:
+    value = (
+        await conn.execute(
+            text(
+                "SELECT observed_outcome FROM observed.session_summaries "
+                "WHERE session_id = :session_id"
+            ),
+            {"session_id": session_id},
+        )
+    ).scalar_one_or_none()
+    return str(value) if value is not None else "PENDING"
+
+
+async def write_resource_limit(
+    conn: AsyncConnection,
+    *,
+    session_id: UUID,
+    sim_ms: int,
+    last_event_id: int,
+    resource: str,
+    limit: int,
+    current_outcome: str,
+) -> tuple[int, str]:
+    """Append RESOURCE_LIMIT at the next id and set FINISHED / RESOURCE_LIMIT.
+
+    Callers have already locked the session row. The event is the only event this
+    operation writes (plus any normal event that brought L to N-1). No truth,
+    vehicle, telemetry, transition or finding row is touched, and no
+    SESSION_FINISHED is written. Returns (new last_event_id, final outcome).
+    """
+
+    from ota_sim.persistence.events import append_event
+
+    outcome = _final_observed_outcome(current_outcome)
+    # append_event without an explicit id reserves the next cursor value on the
+    # locked runner row and advances last_event_id; this is the next event. Then
+    # the same transaction marks the session finished with that reason.
+    record = await append_event(
+        conn,
+        session_id,
+        ResourceLimitPayload(resource=resource, limit=limit, observed_outcome=outcome),
+        sim_ms=sim_ms,
+    )
+    event_id = record.event_id
+    await conn.execute(
+        text(
+            "UPDATE runner.runner_states SET last_event_id = :last_event_id, "
+            "runner_state = 'FINISHED', stop_reason = 'RESOURCE_LIMIT', "
+            "finished_at = now(), pause_reason = NULL WHERE session_id = :session_id"
+        ),
+        {"session_id": session_id, "last_event_id": event_id},
+    )
+    if outcome != current_outcome:
+        await conn.execute(
+            text(
+                "UPDATE observed.session_summaries SET observed_outcome = :outcome "
+                "WHERE session_id = :session_id"
+            ),
+            {"outcome": outcome, "session_id": session_id},
+        )
+    return event_id, outcome
+
+
+async def _finish_resource_limit(
+    conn: AsyncConnection,
+    runtime: SessionRuntime,
+    row: Any,
+    resource: str,
+    limit: int,
+) -> WrittenTick:
+    """Write the one reserved RESOURCE_LIMIT event and finish; no tick data changes."""
+
+    event_id, outcome = await write_resource_limit(
+        conn,
+        session_id=runtime.session_id,
+        sim_ms=int(row["sim_ms"]),
+        last_event_id=int(row["last_event_id"]),
+        resource=resource,
+        limit=limit,
+        current_outcome=runtime.observed_outcome,
+    )
+    runtime.runner = runtime.runner.model_copy(
+        update={
+            "state": RunnerStatus.FINISHED,
+            "stop_reason": "RESOURCE_LIMIT",
+            "pause_reason": None,
+            "finished_at": datetime.now(UTC),
+            "last_event_id": event_id,
+        }
+    )
+    runtime.observed_outcome = outcome
+    return WrittenTick(last_event_id=event_id, finished=True)
+
+
+async def commit_next_tick(
+    pool: ApplicationPool, runtime: SessionRuntime, *, limits: Limits | None = None
+) -> WrittenTick:
+    """Advance one tick, reserve its event range and commit it atomically.
+
+    The session row is locked before the budget check, so a tick, pause/cancel/speed
+    and a takeover serialize on that row.  A tick that would exceed the telemetry
+    budget, or would leave no room for the reserved final limit event, is not
+    executed: only the RESOURCE_LIMIT event and the finished runner row are written.
+    """
+
+    limits = limits or Limits()
     plan = plan_next_tick(runtime)
     async with app_transaction(pool) as conn:
+        row = (
+            (
+                await conn.execute(
+                    text(
+                        "SELECT * FROM runner.runner_states "
+                        "WHERE session_id = :session_id FOR UPDATE"
+                    ),
+                    {"session_id": runtime.session_id},
+                )
+            )
+            .mappings()
+            .first()
+        )
+        if row is None:
+            raise SessionNotFound()
+        if (
+            row["runner_state"] != "RUNNING"
+            or int(row["owner_epoch"]) != runtime.owner_epoch
+            or int(row["sim_ms"]) != runtime.runner.sim_ms
+            or _speed_text(row["speed"]) != _speed_text(runtime.speed)
+        ):
+            raise TickRejected()
+
+        last_event_id = int(row["last_event_id"])
+        limit_hit: tuple[str, int] | None = None
+        if plan.telemetry is not None:
+            # Count stored rows, not the accepted-report cursor: late audit rows can
+            # exist without moving the cursor. This runs under the session row lock.
+            telemetry_count = int(
+                (
+                    await conn.execute(
+                        text(
+                            "SELECT count(*) FROM observed.telemetry_samples "
+                            "WHERE session_id = :session_id"
+                        ),
+                        {"session_id": runtime.session_id},
+                    )
+                ).scalar_one()
+            )
+            if telemetry_count + 1 > limits.max_telemetry_samples:
+                limit_hit = ("telemetry_samples", limits.max_telemetry_samples)
+        budget = event_budget(last_event_id, len(plan.events), limits.max_event_rows)
+        if limit_hit is not None:
+            return await _finish_resource_limit(conn, runtime, row, *limit_hit)
+        if budget == "finish_instead":
+            return await _finish_resource_limit(
+                conn, runtime, row, "event_rows", limits.max_event_rows
+            )
+
         reserved = await _reserve(
             conn,
             runtime.session_id,
@@ -1231,8 +1602,33 @@ async def commit_next_tick(pool: ApplicationPool, runtime: SessionRuntime) -> Wr
             previous_sim_ms=runtime.runner.sim_ms,
             new_sim_ms=plan.sim_ms,
             event_count=len(plan.events),
+            expected_speed=_speed_text(runtime.speed),
         )
-        return await _commit_plan(conn, runtime, plan, reserved)
+        written = await _commit_plan(conn, runtime, plan, reserved)
+        if budget == "finish_after" and not plan.terminal:
+            # The tick brought the log to N-1 while the session is still alive:
+            # the same transaction uses the reserved last row and finishes it.
+            event_id, outcome = await write_resource_limit(
+                conn,
+                session_id=runtime.session_id,
+                sim_ms=runtime.sim_ms,
+                last_event_id=written.last_event_id,
+                resource="event_rows",
+                limit=limits.max_event_rows,
+                current_outcome=runtime.observed_outcome,
+            )
+            runtime.runner = runtime.runner.model_copy(
+                update={
+                    "state": RunnerStatus.FINISHED,
+                    "stop_reason": "RESOURCE_LIMIT",
+                    "pause_reason": None,
+                    "finished_at": datetime.now(UTC),
+                    "last_event_id": event_id,
+                }
+            )
+            runtime.observed_outcome = outcome
+            return WrittenTick(last_event_id=event_id, finished=True)
+        return written
 
 
 async def mark_restart_paused(
@@ -1242,9 +1638,11 @@ async def mark_restart_paused(
     owner_epoch: int,
     reason: RestartReason,
     error: BaseException | None = None,
+    limits: Limits | None = None,
 ) -> bool:
     """Pause a still-RUNNING session owned by this epoch with one reason event."""
 
+    limits = limits or Limits()
     async with app_transaction(pool) as conn:
         owner = (
             await conn.execute(text("SELECT epoch FROM runner.runner_ownership FOR SHARE"))
@@ -1273,21 +1671,52 @@ async def mark_restart_paused(
         from ota_sim.persistence.events import RestartPausedPayload, append_event
 
         sim_ms = int(row["sim_ms"])
-        if await event_log_fits(conn, session_id, int(row["last_event_id"])):
-            await append_event(
-                conn,
-                session_id,
-                RestartPausedPayload(reason=reason),
-                sim_ms=sim_ms,
-            )
-            paused_reason = reason.value
-            await conn.execute(
-                text(
-                    "UPDATE runner.runner_states SET runner_state = 'RESTART_PAUSED', "
-                    "pause_reason = :reason WHERE session_id = :session_id"
-                ),
-                {"session_id": session_id, "reason": paused_reason},
-            )
+        last_event_id = int(row["last_event_id"])
+        if await event_log_fits(conn, session_id, last_event_id):
+            budget = event_budget(last_event_id, 1, limits.max_event_rows)
+            if budget == "finish_instead":
+                # Even the reason event does not fit below the reserved row: only
+                # RESOURCE_LIMIT is written and the session is FINISHED.
+                current = await read_observed_outcome(conn, session_id)
+                await write_resource_limit(
+                    conn,
+                    session_id=session_id,
+                    sim_ms=sim_ms,
+                    last_event_id=last_event_id,
+                    resource="event_rows",
+                    limit=limits.max_event_rows,
+                    current_outcome=current,
+                )
+                paused_reason = "RESOURCE_LIMIT"
+            else:
+                record = await append_event(
+                    conn,
+                    session_id,
+                    RestartPausedPayload(reason=reason),
+                    sim_ms=sim_ms,
+                )
+                paused_reason = reason.value
+                await conn.execute(
+                    text(
+                        "UPDATE runner.runner_states SET runner_state = 'RESTART_PAUSED', "
+                        "pause_reason = :reason WHERE session_id = :session_id"
+                    ),
+                    {"session_id": session_id, "reason": paused_reason},
+                )
+                if budget == "finish_after":
+                    # The reason event reached N-1 while the session is alive: the
+                    # reserved last row ends it in the same transaction.
+                    current = await read_observed_outcome(conn, session_id)
+                    await write_resource_limit(
+                        conn,
+                        session_id=session_id,
+                        sim_ms=sim_ms,
+                        last_event_id=record.event_id,
+                        resource="event_rows",
+                        limit=limits.max_event_rows,
+                        current_outcome=current,
+                    )
+                    paused_reason = "RESOURCE_LIMIT"
         else:
             # The event cursor does not fit this log. The session is still taken
             # out, with the unreadable reason and without writing an event number

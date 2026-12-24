@@ -3,12 +3,13 @@
 Milestone M1 is a pure Python core whose timing, state and diagnostic semantics are tested
 independently of any service. M2 adds PostgreSQL storage, the role-separated technician
 boundary, migration/seed commands and the first read/create API. It also includes a
-durable runner: one owner, atomic checkpoints at every virtual second, start/resume and
-crash recovery. A recorded comparison page replays committed engine output and does not
-call the API. Pause, cancel, speed changes, limits, SSE, the Docker image, other pages and
-diagnostics/telemetry read endpoints are still later work. The page's folders, data
-flow and live-adapter seam are documented in [docs/frontend.md](frontend.md); the runner
-recovery procedure is in [docs/runner-recovery.md](runner-recovery.md).
+durable runner: one owner, atomic checkpoints at every virtual second, start, pause,
+resume and cancel, speed changes, resource limits and crash recovery. A recorded
+comparison page replays committed engine output and does not call the API. SSE, the
+Docker image, other pages and diagnostics/telemetry read endpoints are still later work.
+The page's folders, data flow and live-adapter seam are documented in
+[docs/frontend.md](frontend.md); the runner recovery procedure is in
+[docs/runner-recovery.md](runner-recovery.md).
 
 ## Package direction
 
@@ -43,6 +44,7 @@ flowchart LR
 | `ota_sim.observation` | Strict payload schema, sequencing, heartbeat delivery, suppression | Own package | `simulation`, `diagnostics`, persistence or web packages |
 | `ota_sim.diagnostics` | Versioned thresholds, evidence/finding lifecycle, summary values | Own package, `observation.contracts` | `simulation`, `composition`, database or web packages |
 | `ota_sim.composition` | Joining the three sides, headless tick runner, separate audit journal | All three domain packages | Database or web packages |
+| `ota_sim.runner` | Durable ownership, lifecycle and control transactions, limits, injectable clock and achieved-speed meter | The three domain packages, persistence, SQLAlchemy | API route modules |
 | `ota_sim.persistence` | Database settings, two distinct async pools, typed event payloads and the single append-only event writer | SQLAlchemy, asyncpg, domain contracts/config value types | API route modules or simulator engines |
 | `ota_sim.api` | Typed FastAPI read/create routes, validation, pagination, error envelope, readiness | persistence, domain contracts/config, FastAPI | running the simulator or diagnostics engine; technician read code imports only `TechnicianPool` |
 | `ota_sim.manage` | `bootstrap`, `migrate`, `seed` commands only | Alembic, SQLAlchemy, seed sources | API route code |
@@ -122,6 +124,8 @@ There is no wall-clock read and no random draw in the simulation or diagnostic p
 `seed` is carried in `SimulationConfig` so it can be persisted and compared, and the M1
 fixtures make no stochastic selection. The values are deterministic for every run. Wall
 time enters only through the optional `AuditJournal` clock and never flows back into a tick.
+The durable runner's tick waiting and achieved-speed meter use an injectable monotonic
+clock; that value is administrative and never enters the simulation or diagnostics.
 
 The headless runner's `max_ticks` is a composition limit independent of the vehicle
 watchdog. Reaching it stops the batch loop without fabricating a vehicle failure; the
@@ -145,8 +149,9 @@ technician view. A POST therefore cannot return a property a GET does not. Creat
 session is one transaction across `runner.update_sessions`, `runner.runner_states`,
 `observed.session_summaries`, `private.simulation_configs`, `private.session_truth` and
 event 1 (`SESSION_CREATED`, ADMIN, via the typed event writer); any failure rolls all of it
-back. Nothing starts a runner in this milestone. The technician read functions also reject
-an `ApplicationPool` at runtime, not only in their type hints.
+back. Creating a session starts no runner task: only start, resume and the other controls
+do that. A full stored-session count answers 429 and writes nothing. The technician read
+functions also reject an `ApplicationPool` at runtime, not only in their type hints.
 
 `0002_function_defaults` is a separate migration; `0001_initial` is never edited. It revokes
 the database-wide default EXECUTE that PUBLIC holds on functions created by `ota_owner`,
@@ -169,27 +174,32 @@ See [docs/database.md](database.md) for the schema, rights matrix and commands.
 epoch as a typed `RunnerState`, separate from `SimulationState` (private) and
 `ObservedSnapshot` (delivered). It starts no work at session creation. `POST
 /sessions/{id}/start` moves `CREATED` to `RUNNING` and stores the t = 0 report, events and
-checkpoint in the same transaction; `POST /sessions/{id}/resume` moves either paused state
-back to `RUNNING` without advancing virtual time.
+checkpoint in the same transaction; at the event-row budget it ends as `FINISHED` with
+`RESOURCE_LIMIT` instead (below). `start`, `pause`, `resume`, `cancel` and the speed
+change follow the state table under [Controls, speed and limits](#controls-speed-and-limits);
+`resume` moves either paused state back to `RUNNING` without advancing virtual time.
 
 A dedicated autocommit connection holds one PostgreSQL advisory lock and a one-row
-`runner.runner_ownership.epoch` fences every start, resume and tick. A second process
+`runner.runner_ownership.epoch` fences every control command and every tick. A second process
 retries for 20 s and exits before takeover; it never changes a session. On acquiring
 ownership the runner raises the epoch and turns every `RUNNING` session into
 `RESTART_PAUSED`, with one event and a reason (`BACKEND_RESTART` after a process restart,
-`DATABASE_LOST` after losing the lock, `SESSION_ERROR`, or `STATE_UNREADABLE`). Other
-sessions are untouched. There is no automatic resume.
+`DATABASE_LOST` after losing the lock, `SESSION_ERROR`, or `STATE_UNREADABLE`). A
+`RUNNING` session at the event-row budget ends as `FINISHED` with `RESOURCE_LIMIT` in the
+same transaction instead. Other sessions are untouched. There is no automatic resume.
 
 Each tick computes its next state in memory, counts its events, then starts its transaction
-with a conditional update of the runner row (`session_id`, `owner_epoch`, previous
-`sim_ms`, `RUNNING`) that adds that count to `last_event_id`. The returned high-water mark
-is the only source of event ids. Telemetry, events, transitions, changed findings,
-checkpoint, summary and truth commit atomically. The checkpoint's simulator memory includes
-every `SimulationState` field, fractional carry, deterministic RNG record (no random draw,
-the seed), delivery state and diagnostic rule memory. Accepted reports, findings and
-diagnostic events are restored from their rows; no report payload is copied into the
-checkpoint. `DiagnosticEngine.restore` replays the engine's own late/repeated-report
-acceptance rule. The engine attribute guard tests name every attribute and its source.
+by locking the session row `FOR UPDATE` and checking the per-session limits. Unless a limit
+ends the session, it makes a conditional update of the runner row (`session_id`,
+`owner_epoch`, previous `sim_ms`, `RUNNING`, `speed`) that adds the tick's event count to
+`last_event_id`. The returned high-water mark is the only source of event ids. Telemetry,
+events, transitions, changed findings, checkpoint, summary and truth commit atomically.
+The checkpoint's simulator memory includes every `SimulationState` field, fractional carry,
+deterministic RNG record (no random draw, the seed), delivery state and diagnostic rule
+memory. Accepted reports, findings and diagnostic events are restored from their rows; no
+report payload is copied into the checkpoint. `DiagnosticEngine.restore` replays the
+engine's own late/repeated-report acceptance rule. The engine attribute guard tests name
+every attribute and its source.
 
 After any error, including cancellation or a lost COMMIT answer, the task discards its
 memory copy and reads the runner row with `FOR UPDATE` before the other reads. If the tick
@@ -198,6 +208,107 @@ once and then paused with `SESSION_ERROR`. A broken connection is different: it 
 by a read-back and a short pause while the lock watcher decides whether ownership is lost.
 The database and runner-state pools and the lock connection are described in
 [docs/database.md](database.md); the operator procedure is in
+[docs/runner-recovery.md](runner-recovery.md).
+
+## Controls, speed and limits
+
+Controls are runner actions and never vehicle actions. `POST
+/api/v1/sessions/{id}/start`, `/pause`, `/resume` and `/cancel`, and `PATCH
+/api/v1/sessions/{id}/speed` with a body such as `{"speed": 30}`, take effect between two
+ticks. Every command locks the ownership row `FOR SHARE`, then the session row `FOR
+UPDATE`, and answers after its transaction commits. A no-op answer is 200 and changes
+nothing: no event, no new value and no second task. A command that does not fit the state
+answers 409 `CONFLICT`; its details carry the current `state`, the `allowed` commands and
+the same list as `allowed_commands`, and say nothing about the simulation. An unsupported
+speed is 422 in every state. A backend that has lost ownership answers 503
+`DATABASE_UNAVAILABLE` and changes nothing. Commands wait within a fixed limit, including
+for a pool connection: with all ten application connections in use they answer within
+10 s, with 503 if the work could not be done, and a retry is safe.
+
+| State | `start` | `pause` | `resume` | `cancel` | speed, other value |
+|---|---|---|---|---|---|
+| `CREATED` | `RUNNING` | 409 | 409 | `CANCELLED` | 200, stored |
+| `RUNNING` | 200, unchanged | `OPERATOR_PAUSED` | 200, unchanged | `CANCELLED` | 200, next tick |
+| `OPERATOR_PAUSED` | 409 | 200, unchanged | `RUNNING` | `CANCELLED` | 200, stored |
+| `RESTART_PAUSED` | 409 | 200, unchanged | `RUNNING` | `CANCELLED` | 200, stored |
+| `FINISHED` | 409 | 409 | 409 | 409 | 409 |
+| `CANCELLED` | 409 | 409 | 409 | 200, unchanged | 409 |
+
+The table gives the normal state transitions; the event-row budget can end a session in
+the same transaction that would otherwise change it (below). A change normally writes
+exactly one lifecycle event: `SESSION_STARTED`, `SESSION_PAUSED`, `SESSION_RESUMED`,
+`SESSION_CANCELLED` or `SPEED_CHANGED` (old speed, new speed and `sim_ms`; the UTC time
+is `recorded_at`). These are ADMIN events: `technician.session_events` shows them, hides
+PRIVATE rows and hidden ADMIN kinds such as `OWNER_CHANGED`, and its payload is the typed
+one. A pause that does not end at the event budget sets `pause_reason` to `OPERATOR` and
+changes no OTA stage,
+writes no transition and no telemetry and creates no vehicle failure. A cancel writes no
+vehicle state either: no further tick runs and the installed version stays. It does not
+change the observed outcome: that comes from delivered reports only, so without a final
+report a cancelled run is not a failure. `CANCELLED` as an observed outcome only says that
+a delivered report reported that stage. A session whose event numbers do not fit its log
+can still be cancelled: it becomes `CANCELLED`, one safe line goes to the server log and
+no event is written into the damaged log. A speed change on such a session is 409 with
+`cancel` as the only allowed command, and a `RUNNING` row refuses pause the same way; a
+session already paused stays unchanged on pause, and resume answers 200 and leaves it
+`RESTART_PAUSED` with reason `STATE_UNREADABLE`. On the next owner, a run paused by an
+operator stays `OPERATOR_PAUSED`; only `RUNNING` rows are taken over.
+
+Speed sets the interval between tick deadlines and nothing else. The allowed speeds are
+1, 5, 10, 30, 60, 120 and `instant`. At speed s the next tick is due one interval (1/s
+seconds) after the previous tick was due. If work or a slow machine has already passed
+that moment, the tick runs at once and the schedule continues from now; normal work time
+is absorbed, a slow phase is never caught up, and ticks are never skipped, joined or
+repeated. If the machine is too slow, the clock is slower. `instant` is only a speed:
+pause, cancel and speed changes work there as at any other speed, including with ten
+sessions at `instant`. The same seed and configuration give the same observed times,
+counters, findings and outcome at every allowed speed; only the real-time schedule
+differs. Real waiting is administrative and is never an input to diagnostics, so it
+cannot create a finding. The session answer carries both speeds: `speed` (kept for
+compatibility), `requested_speed` (equal to it; the `runner_states.speed` column) and
+`achieved_speed`, the simulated seconds per real second measured over the last 10 s of
+committed ticks. `achieved_speed` is a number once at least 10 s of running data exist in
+the current window. It is `null` before that, while paused or finished, immediately after
+a resume or speed change, and after a restart or lost ownership until the new owner has
+measured 10 s. Waiting and measurement use an injectable monotonic clock
+(`ota_sim.runner.clock.Clock`; `SystemClock` in production), so tests move time without
+real waiting. Pausing freezes sampling, timers, retry deadlines and report age: a real
+pause of any length changes no result.
+
+Limits are configured by the process settings and checked inside the transaction that
+creates or changes the session, so parallel requests cannot pass one together. A rejected
+request answers 429 `LIMIT_EXCEEDED` with `limit`, `limit_value`, `current` and a safe
+`action` in its details, and stores or changes nothing.
+
+| Limit | Default | Effect |
+|---|---|---|
+| Stored sessions | 1,000 | `POST /sessions` answers 429; nothing is deleted automatically |
+| Live sessions (`RUNNING`) | 10 | `start` and `resume` answer 429 and the state is unchanged |
+| Sessions per batch | 500 | checked in the one session-creation function before any database work; there is no batch route yet |
+| Telemetry samples per session | 20,000 | a tick that would exceed the budget is not executed |
+| Event rows per session | 100,000, the last reserved | a tick runs only if its events fit before the reserved row; a tick or command that fills the log ends the session in the same transaction |
+
+At either per-session limit the runner writes one `RESOURCE_LIMIT` event, sets `FINISHED`
+with `stop_reason = RESOURCE_LIMIT` and stops. The telemetry limit is enforced before a
+tick: the tick that would store a sample beyond the budget is not executed. For events
+the last row is reserved. A tick runs only if all its events fit up to the row before the
+last; a tick that does not fit is not executed and only `RESOURCE_LIMIT` is written. If a
+tick or a command that fits brings the log up to that row while the session is still
+alive, the same transaction also writes `RESOURCE_LIMIT` as the last row and finishes the
+session; the command's 200 answer shows the real `FINISHED` state. A living session
+therefore has at least two rows free: one for the next command or restart pause and one
+reserved for `RESOURCE_LIMIT`. This is one rule for every non-cancel event. Cancel on an
+intact log writes its own event and never `RESOURCE_LIMIT`. If a changed limit is lower
+than the rows already stored, the next non-cancel event attempt ends the session in the
+same way without writing its normal event; a no-op command does not trigger it, and
+cancel still works. There is no `SESSION_FINISHED` beside `RESOURCE_LIMIT`, no vehicle
+failure and no truth change. The observed outcome becomes
+`UNCONFIRMED` unless a delivered report has already confirmed `COMPLETED`, `FAILED` or
+`CANCELLED`; an existing `UNCONFIRMED` stays `UNCONFIRMED`. `stop_reason` is private: it
+is not in `technician.sessions` or in any session answer. The lock sequence that makes
+counting and creation one transaction, the environment overrides and why it cannot
+deadlock with a tick or a takeover are in
+[docs/database.md](database.md#serializing-controls-and-limits); the operator view is in
 [docs/runner-recovery.md](runner-recovery.md).
 
 ## Version numbers

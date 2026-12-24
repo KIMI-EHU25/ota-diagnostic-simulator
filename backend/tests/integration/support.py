@@ -61,6 +61,8 @@ SESSION_FIELDS = frozenset(
         "runner_state",
         "pause_reason",
         "speed",
+        "requested_speed",
+        "achieved_speed",
         "sim_ms",
         "last_event_id",
         "observed_outcome",
@@ -73,6 +75,9 @@ SESSION_FIELDS = frozenset(
         "finished_at",
     }
 )
+# The technician.sessions view stays unchanged: stop_reason/owner_epoch are private and
+# requested/achieved speed are an API overlay. View-column assertions use this set.
+SESSION_VIEW_FIELDS = SESSION_FIELDS - {"requested_speed", "achieved_speed"}
 ERROR_FIELDS = frozenset({"code", "message", "request_id", "details"})
 
 # Names that may not appear as properties of a technician response schema.  Scenario
@@ -608,6 +613,7 @@ def start_api_server(
     port: int | None = None,
     wait_ready: bool = True,
     timeout: float = 50.0,
+    extra_env: Mapping[str, str] | None = None,
 ) -> ApiServer:
     """Start ``uvicorn ota_sim.api.app:app`` in a subprocess and wait for health."""
 
@@ -628,7 +634,7 @@ def start_api_server(
             str(port),
         ],
         cwd=REPO_ROOT,
-        env=manage_env(urls),
+        env=manage_env(urls, extra_env),
         stdout=server.log_handle,
         stderr=subprocess.STDOUT,
     )

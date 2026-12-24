@@ -78,7 +78,7 @@ To run simulations locally: prepare PostgreSQL as described in [docs/database.md
 ## Limitations
 
 - **The public demo is recorded.** It is not connected to the backend, a vehicle or a network. Simulations run only on a local installation, started through the REST API; there is no page for them yet.
-- Not available yet: pause, cancel and speed controls, live stream, further pages, hardware.
+- Not available yet: live stream, further pages, hardware.
 - After a gap in the reports the engine can summarize an update as normal before it has enough new evidence. The page says "No abnormality confirmed" instead.
 - The model has no step in which a vehicle still says "downloading" while it processes data that has already arrived. Such a phase would be reported as a stall.
 - Everything is synthetic, and the thresholds are design choices. Nothing here measures real vehicles, networks or technicians. Automated page tests use Chromium only.

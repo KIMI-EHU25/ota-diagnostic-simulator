@@ -10,3 +10,7 @@ TASK_SWEEP_INTERVAL_SECONDS = 1.0
 CHECKPOINT_SCHEMA_VERSION = 1
 CONFIG_SCHEMA_VERSION = 1
 MAX_TIME_MS = 2_147_483_647
+# Serializes limit counting and creating/starting; acquired inside the transaction.
+LIMIT_LOCK_KEY = 0x4F54415F4C494D49  # "OTA_LIMI"
+# Every control command is bounded: a pool wait or a stuck task cannot hold an API answer.
+COMMAND_TIMEOUT_SECONDS = 5.0

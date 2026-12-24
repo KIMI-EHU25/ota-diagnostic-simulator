@@ -20,6 +20,9 @@ from ota_sim.api.errors import ApiError
 from ota_sim.diagnostics.policy import load_policy_v1
 from ota_sim.persistence.events import SessionCreatedPayload, append_event
 from ota_sim.persistence.pools import ApplicationPool
+from ota_sim.runner.config import LIMIT_LOCK_KEY
+from ota_sim.runner.limits import Limits
+from ota_sim.runner.store import LimitExceeded
 from ota_sim.simulation.config import SimulationConfig
 
 _CREATE_SESSION_SQL = text(
@@ -137,13 +140,47 @@ async def create_session(
     target_version: str,
     seed: int,
     speed: int | str,
+    limits: Limits | None = None,
+    batch_size: int = 1,
 ) -> UUID:
-    """Create the six rows of a new session and event 1 in one transaction."""
+    """Create the six rows of a new session and event 1 in one transaction.
+
+    The stored-session count and this insert are one transaction under the
+    transaction-scoped limit advisory lock (after the ownership row FOR SHARE).
+    ``batch_size`` is the one creation-function check for a future batch route;
+    a batch larger than the configured limit is refused before any row is written.
+    """
+
+    limits = limits or Limits()
+    if type(batch_size) is not int or batch_size < 1:
+        raise ValueError("batch_size must be a positive integer")
+    if batch_size > limits.max_batch_sessions:
+        raise LimitExceeded(
+            "batch_sessions",
+            limits.max_batch_sessions,
+            batch_size,
+            f"Split the batch into at most {limits.max_batch_sessions} sessions.",
+        )
 
     session_id = uuid.uuid4()
     speed_text = "instant" if speed == "instant" else str(speed)
 
     async with pool.begin() as conn:
+        # Ownership FOR SHARE first (same order as commands and takeover), then the
+        # fixed transaction advisory lock that serializes the limit count and insert.
+        await conn.execute(text("SELECT epoch FROM runner.runner_ownership FOR SHARE"))
+        await conn.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": LIMIT_LOCK_KEY})
+        stored = int(
+            (await conn.execute(text("SELECT count(*) FROM runner.update_sessions"))).scalar_one()
+        )
+        if stored >= limits.max_sessions:
+            raise LimitExceeded(
+                "stored_sessions",
+                limits.max_sessions,
+                stored,
+                "No session is deleted automatically; remove sessions or raise the "
+                "configured limit.",
+            )
         vehicle = (
             (
                 await conn.execute(

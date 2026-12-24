@@ -11,6 +11,8 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
+from ota_sim.runner.limits import Limits, LimitsError
+
 APP_DATABASE_URL_ENV = "OTA_DATABASE_URL"
 TECHNICIAN_DATABASE_URL_ENV = "OTA_TECHNICIAN_DATABASE_URL"
 
@@ -30,6 +32,7 @@ class Settings:
 
     app_database_url: str = field(repr=False)
     technician_database_url: str = field(repr=False)
+    limits: Limits = field(default_factory=Limits)
 
 
 def _require_url(environ: Mapping[str, str], name: str) -> str:
@@ -55,7 +58,12 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
     """Read both URLs, naming the first missing or malformed variable."""
 
     source = os.environ if environ is None else environ
+    try:
+        limits = Limits.from_environ(source)
+    except LimitsError as error:
+        raise SettingsError(str(error)) from None
     return Settings(
         app_database_url=_require_url(source, APP_DATABASE_URL_ENV),
         technician_database_url=_require_url(source, TECHNICIAN_DATABASE_URL_ENV),
+        limits=limits,
     )

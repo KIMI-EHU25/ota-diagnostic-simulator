@@ -41,6 +41,14 @@ class VehicleCreate(BaseModel):
     last_confirmed_version: Identifier
 
 
+class SpeedUpdate(BaseModel):
+    """PATCH /sessions/{id}/speed body; an unsupported value is a 422 everywhere."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    speed: PlaybackSpeed
+
+
 class SessionCreate(BaseModel):
     """POST /sessions body. Nothing starts a runner."""
 
@@ -99,6 +107,8 @@ class SessionOut(BaseModel):
     runner_state: RunnerState
     pause_reason: str | None
     speed: PlaybackSpeed
+    requested_speed: PlaybackSpeed
+    achieved_speed: float | None = None
     sim_ms: int
     last_event_id: int
     observed_outcome: ObservedOutcome
@@ -110,7 +120,7 @@ class SessionOut(BaseModel):
     started_at: datetime | None
     finished_at: datetime | None
 
-    @field_validator("speed", mode="before")
+    @field_validator("speed", "requested_speed", mode="before")
     @classmethod
     def decode_speed_text(cls, value: object) -> object:
         """The view stores speed as text; JSON carries a number unless it is instant."""

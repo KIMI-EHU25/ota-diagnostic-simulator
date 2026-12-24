@@ -468,7 +468,7 @@ def test_technician_views_hide_private_columns_and_unlisted_admin_events(
         assert not hits, f"marker(s) {hits} visible through {view}"
         assert "987654321" not in text
     assert state["session_row"] is not None
-    assert set(state["session_row"]) == support.SESSION_FIELDS
+    assert set(state["session_row"]) == support.SESSION_VIEW_FIELDS
     assert state["session_row"]["runner_state"] == "CREATED"
     assert state["session_row"]["pause_reason"] is None
     assert state["session_row"]["last_event_id"] == 1

@@ -60,3 +60,22 @@ class RunnerState(BaseModel):
             started_at=mapping["started_at"],
             finished_at=mapping["finished_at"],
         )
+
+
+# Commands that are answered 200 (a change or an unchanged no-op) in each state.
+# A 409 names the state and this list; terminal states accept none except that a
+# repeated cancel of CANCELLED is unchanged.
+COMMANDS_BY_STATE: dict[RunnerStatus, tuple[str, ...]] = {
+    RunnerStatus.CREATED: ("start", "cancel", "speed"),
+    RunnerStatus.RUNNING: ("start", "pause", "resume", "cancel", "speed"),
+    RunnerStatus.OPERATOR_PAUSED: ("pause", "resume", "cancel", "speed"),
+    RunnerStatus.RESTART_PAUSED: ("pause", "resume", "cancel", "speed"),
+    RunnerStatus.FINISHED: (),
+    RunnerStatus.CANCELLED: ("cancel",),
+}
+
+
+def allowed_commands(state: RunnerStatus) -> tuple[str, ...]:
+    """The commands a 409 for this state names as allowed."""
+
+    return COMMANDS_BY_STATE[state]

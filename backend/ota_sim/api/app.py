@@ -15,6 +15,7 @@ from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import FastAPI, Query, Request
+from sqlalchemy.exc import DisconnectionError, InterfaceError, OperationalError
 
 from ota_sim import ENGINE_VERSION
 from ota_sim.api import lab_reads, pagination, readiness, schemas, technician_reads, writes
@@ -25,14 +26,20 @@ from ota_sim.api.errors import (
 )
 from ota_sim.api.pagination import InvalidCursor, ScenarioCursor, SessionCursor, VehicleCursor
 from ota_sim.persistence.pools import ApplicationPool, TechnicianPool, create_pools
-from ota_sim.persistence.settings import load_settings
+from ota_sim.persistence.settings import Settings, load_settings
+from ota_sim.runner.db import ConnectionLayerError
 from ota_sim.runner.service import RunnerSupervisor, RunnerUnavailable
 from ota_sim.runner.store import (
+    LimitExceeded,
     SessionConflict,
     SessionNotFound,
     StaleOwner,
     StateUnreadable,
 )
+
+# A command uses the application pool directly; a checked-out connection that dies
+# mid-command raises a SQLAlchemy DBAPI error rather than ConnectionLayerError.
+_COMMAND_DB_ERRORS = (OperationalError, InterfaceError, DisconnectionError)
 
 _ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
     422: {
@@ -102,10 +109,63 @@ def _configure_logging() -> None:
         access.addFilter(_DropAccessLog())
 
 
-def create_app(app_pool: ApplicationPool, technician_pool: TechnicianPool) -> FastAPI:
+def _conflict_error(error: SessionConflict) -> ApiError:
+    state = error.state.value if error.state is not None else "UNKNOWN"
+    allowed = list(error.allowed)
+    if allowed:
+        message = f"The session is {state}. Allowed commands: {', '.join(allowed)}."
+    else:
+        message = f"The session is {state}. No commands are allowed."
+    return ApiError(
+        409,
+        "CONFLICT",
+        message=message,
+        details={"state": state, "allowed": allowed, "allowed_commands": allowed},
+    )
+
+
+def _limit_error(error: LimitExceeded) -> ApiError:
+    message = f"Limit {error.limit} reached: {error.current} of {error.limit_value}. {error.action}"
+    return ApiError(
+        429,
+        "LIMIT_EXCEEDED",
+        message=message,
+        details={
+            "limit": error.limit,
+            "limit_value": error.limit_value,
+            "current": error.current,
+            "action": error.action,
+        },
+    )
+
+
+def create_app(
+    app_pool: ApplicationPool,
+    technician_pool: TechnicianPool,
+    settings: Settings | None = None,
+) -> FastAPI:
     """Build the app around exactly one application pool and one technician pool."""
 
-    runner = RunnerSupervisor(app_pool, technician_pool)
+    settings = settings or load_settings()
+    runner = RunnerSupervisor(app_pool, technician_pool, limits=settings.limits)
+
+    def session_out(row: dict[str, Any]) -> schemas.SessionOut:
+        payload = dict(row)
+        payload["requested_speed"] = row["speed"]
+        state = row["runner_state"]
+        payload["achieved_speed"] = (
+            runner.achieved_speed(UUID(str(row["id"]))) if state == "RUNNING" else None
+        )
+        return schemas.SessionOut.model_validate(payload)
+
+    async def session_response(session_id: UUID) -> schemas.SessionOut:
+        row = await technician_reads.get_session(technician_pool, session_id)
+        if row is None:
+            raise ApiError(500, "INTERNAL_ERROR")
+        return session_out(row)
+
+    def unavailable() -> ApiError:
+        return ApiError(503, "DATABASE_UNAVAILABLE")
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -258,7 +318,7 @@ def create_app(app_pool: ApplicationPool, technician_pool: TechnicianPool) -> Fa
         _check_query(request, frozenset({"limit", "cursor"}))
         after = _decode_cursor(pagination.decode_session_cursor, cursor)
         rows, more = await technician_reads.list_sessions(technician_pool, limit=limit, after=after)
-        items = [schemas.SessionOut.model_validate(row) for row in rows]
+        items = [session_out(row) for row in rows]
         next_cursor = None
         if more and rows:
             last = rows[-1]
@@ -276,7 +336,7 @@ def create_app(app_pool: ApplicationPool, technician_pool: TechnicianPool) -> Fa
         row = await technician_reads.get_session(technician_pool, session_id)
         if row is None:
             raise ApiError.not_found()
-        return schemas.SessionOut.model_validate(row)
+        return session_out(row)
 
     @app.post(
         "/api/v1/sessions",
@@ -287,20 +347,21 @@ def create_app(app_pool: ApplicationPool, technician_pool: TechnicianPool) -> Fa
     )
     async def create_session(request: Request, body: schemas.SessionCreate) -> schemas.SessionOut:
         _check_query(request, frozenset())
-        session_id = await writes.create_session(
-            app_pool,
-            vehicle_id=body.vehicle_id,
-            scenario_id=body.scenario_id,
-            target_version=body.target_version,
-            seed=body.seed,
-            speed=body.speed,
-        )
+        try:
+            session_id = await writes.create_session(
+                app_pool,
+                vehicle_id=body.vehicle_id,
+                scenario_id=body.scenario_id,
+                target_version=body.target_version,
+                seed=body.seed,
+                speed=body.speed,
+                limits=settings.limits,
+            )
+        except LimitExceeded as error:
+            raise _limit_error(error) from None
         # The response is read back through the technician view, never from write
         # values, so a POST cannot reveal more than a GET.
-        row = await technician_reads.get_session(technician_pool, session_id)
-        if row is None:
-            raise ApiError(500, "INTERNAL_ERROR")
-        return schemas.SessionOut.model_validate(row)
+        return await session_response(session_id)
 
     @app.post(
         "/api/v1/sessions/{session_id}/start",
@@ -318,16 +379,53 @@ def create_app(app_pool: ApplicationPool, technician_pool: TechnicianPool) -> Fa
             raise ApiError(
                 409,
                 "CONFLICT",
-                message="The session cannot be started because its stored state cannot be read.",
+                message=(
+                    "The session cannot be started because its stored state cannot be "
+                    "read. The session is CREATED. Allowed commands: cancel, speed."
+                ),
+                details={
+                    "state": "CREATED",
+                    "allowed": ["cancel", "speed"],
+                    "allowed_commands": ["cancel", "speed"],
+                },
             ) from None
-        except (SessionConflict, StaleOwner):
-            raise ApiError(409, "CONFLICT") from None
-        except RunnerUnavailable:
-            raise ApiError(503, "DATABASE_UNAVAILABLE") from None
-        row = await technician_reads.get_session(technician_pool, session_id)
-        if row is None:
-            raise ApiError(500, "INTERNAL_ERROR")
-        return schemas.SessionOut.model_validate(row)
+        except SessionConflict as error:
+            raise _conflict_error(error) from None
+        except LimitExceeded as error:
+            raise _limit_error(error) from None
+        except (
+            *_COMMAND_DB_ERRORS,
+            StaleOwner,
+            RunnerUnavailable,
+            TimeoutError,
+            ConnectionLayerError,
+        ):
+            raise unavailable() from None
+        return await session_response(session_id)
+
+    @app.post(
+        "/api/v1/sessions/{session_id}/pause",
+        response_model=schemas.SessionOut,
+        responses=_responses(not_found=True, conflict=True),
+        tags=["sessions"],
+    )
+    async def pause_session(session_id: UUID, request: Request) -> schemas.SessionOut:
+        _check_query(request, frozenset())
+        try:
+            await runner.pause_session(session_id)
+        except SessionNotFound:
+            raise ApiError.not_found() from None
+        except SessionConflict as error:
+            raise _conflict_error(error) from None
+        except (
+            *_COMMAND_DB_ERRORS,
+            StaleOwner,
+            RunnerUnavailable,
+            TimeoutError,
+            ConnectionLayerError,
+        ):
+            raise unavailable() from None
+        return await session_response(session_id)
 
     @app.post(
         "/api/v1/sessions/{session_id}/resume",
@@ -341,18 +439,74 @@ def create_app(app_pool: ApplicationPool, technician_pool: TechnicianPool) -> Fa
             await runner.resume_session(session_id)
         except SessionNotFound:
             raise ApiError.not_found() from None
-        except (SessionConflict, StaleOwner):
-            raise ApiError(409, "CONFLICT") from None
-        except RunnerUnavailable:
-            raise ApiError(503, "DATABASE_UNAVAILABLE") from None
-        row = await technician_reads.get_session(technician_pool, session_id)
-        if row is None:
-            raise ApiError(500, "INTERNAL_ERROR")
-        return schemas.SessionOut.model_validate(row)
+        except SessionConflict as error:
+            raise _conflict_error(error) from None
+        except LimitExceeded as error:
+            raise _limit_error(error) from None
+        except (
+            *_COMMAND_DB_ERRORS,
+            StaleOwner,
+            RunnerUnavailable,
+            TimeoutError,
+            ConnectionLayerError,
+        ):
+            raise unavailable() from None
+        return await session_response(session_id)
+
+    @app.post(
+        "/api/v1/sessions/{session_id}/cancel",
+        response_model=schemas.SessionOut,
+        responses=_responses(not_found=True, conflict=True),
+        tags=["sessions"],
+    )
+    async def cancel_session(session_id: UUID, request: Request) -> schemas.SessionOut:
+        _check_query(request, frozenset())
+        try:
+            await runner.cancel_session(session_id)
+        except SessionNotFound:
+            raise ApiError.not_found() from None
+        except SessionConflict as error:
+            raise _conflict_error(error) from None
+        except (
+            *_COMMAND_DB_ERRORS,
+            StaleOwner,
+            RunnerUnavailable,
+            TimeoutError,
+            ConnectionLayerError,
+        ):
+            raise unavailable() from None
+        return await session_response(session_id)
+
+    @app.patch(
+        "/api/v1/sessions/{session_id}/speed",
+        response_model=schemas.SessionOut,
+        responses=_responses(not_found=True, conflict=True),
+        tags=["sessions"],
+    )
+    async def set_session_speed(
+        session_id: UUID, request: Request, body: schemas.SpeedUpdate
+    ) -> schemas.SessionOut:
+        _check_query(request, frozenset())
+        try:
+            await runner.set_speed(session_id, body.speed)
+        except SessionNotFound:
+            raise ApiError.not_found() from None
+        except SessionConflict as error:
+            raise _conflict_error(error) from None
+        except (
+            *_COMMAND_DB_ERRORS,
+            StaleOwner,
+            RunnerUnavailable,
+            TimeoutError,
+            ConnectionLayerError,
+        ):
+            raise unavailable() from None
+        return await session_response(session_id)
 
     return app
 
 
 _configure_logging()
-application_pool, technician_pool = create_pools(load_settings())
-app = create_app(application_pool, technician_pool)
+_settings = load_settings()
+application_pool, technician_pool = create_pools(_settings)
+app = create_app(application_pool, technician_pool, _settings)

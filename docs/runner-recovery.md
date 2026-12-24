@@ -4,18 +4,88 @@ The application runs **one Uvicorn worker and one runner owner**. The owner hold
 session-level PostgreSQL advisory lock on a dedicated autocommit connection. A second
 server against the same database retries the lock for 20 s, then exits with a clear
 message before any restart recovery can run. Never start two workers; there is no
-automatic resume after a loss of ownership.
+automatic resume after a loss of ownership. Operator controls — pause, resume, cancel and
+speed — are durable transactions; each answers after its commit and is safe to retry.
 
 ## What is durable
 
-Every tick is one transaction. Its first statement advances the runner cursor and reserves
-the tick's event ids (`runner_states.sim_ms`, `last_event_id`); telemetry, events, state
-transitions, changed findings, the checkpoint, the summary and private truth commit with it.
-The checkpoint stores only simulator memory (including fractional carry), no RNG use with
-the seed, delivery memory and diagnostic rule memory. Accepted reports, findings and
-diagnostic events are restored from their own rows. If a commit answer is lost, the task
-reads the session back and continues from what actually committed; it never assumes success
-or failure.
+Every tick is one transaction. Under the session row lock it checks the per-session
+telemetry and event-row budgets, then advances the runner cursor and reserves the tick's
+event ids (`runner_states.sim_ms`, `last_event_id`); telemetry, events, state transitions,
+changed findings, the checkpoint, the summary and private truth commit with it. The
+checkpoint stores only simulator memory (including fractional carry), no RNG use with the
+seed, delivery memory and diagnostic rule memory. Accepted reports, findings and diagnostic
+events are restored from their own rows. If a commit answer is lost, the task reads the
+session back and continues from what actually committed; it never assumes success or
+failure.
+
+A control command is one transaction too: it locks the ownership row `FOR SHARE` and the
+session row `FOR UPDATE`, changes the runner row and appends its lifecycle event
+(`SESSION_STARTED`, `SESSION_PAUSED`, `SESSION_RESUMED`, `SESSION_CANCELLED` or
+`SPEED_CHANGED`), then answers. Normally exactly one lifecycle event is written; `start`
+also stores the t = 0 report, events and checkpoint. At the event-row budget the same
+transaction also writes `RESOURCE_LIMIT`. A no-op appends nothing. A client that loses an
+answer can repeat its request: a repeat of a committed change is a no-op 200. Pause and
+cancel take effect between two ticks and never cut a tick. Pause does not advance
+`sim_ms`, so sampling, timers, retry deadlines and report age stand still; a real pause of
+any length changes no result. See [Limits](#limits) for how the event-row budget can also
+end a session in the same transaction.
+
+## Operator controls
+
+The state table in [architecture.md](architecture.md#controls-speed-and-limits) is the
+rule. The routes, with `BASE=http://127.0.0.1:8000/api/v1` and a session `$ID`, are:
+
+```bash
+curl -sS -X POST "$BASE/sessions/$ID/pause"
+curl -sS -X POST "$BASE/sessions/$ID/resume"
+curl -sS -X POST "$BASE/sessions/$ID/cancel"
+curl -sS -X PATCH "$BASE/sessions/$ID/speed" \
+  -H 'content-type: application/json' -d '{"speed": 30}'
+```
+
+A successful command is 200 with the session answer, which shows `runner_state`, `speed`
+and its alias `requested_speed`, and `achieved_speed`. `start` on `RUNNING`, `resume` on
+`RUNNING`, `pause` on either paused state and `cancel` on `CANCELLED` are 200 no-ops, and
+so is the same speed. Any other state combination is 409 `CONFLICT`; `details` names the
+current `state` and the allowed commands in `allowed` and `allowed_commands`, and the
+message says what is allowed. An unsupported speed (anything outside 1, 5, 10, 30, 60,
+120 and `instant`) is 422 in every state. A 429 `LIMIT_EXCEEDED` from `start` or `resume`
+means the live-session limit is full: pause or cancel a running session, or raise
+`OTA_MAX_LIVE_SESSIONS` and restart the backend, then retry. A 503
+`DATABASE_UNAVAILABLE` means the process lost ownership, or a command could not finish in
+time; nothing was changed if it did not commit, and retrying is safe.
+
+What to expect:
+
+- **Pause** changes `RUNNING` to `OPERATOR_PAUSED` with `pause_reason=OPERATOR` and one
+  `SESSION_PAUSED` event. It touches no vehicle stage, transition, telemetry or finding.
+  `sim_ms` stops. A speed change on a paused session is stored immediately and used when
+  it resumes.
+- **Cancel** changes a non-terminal session to `CANCELLED` with `stop_reason=CANCELLED`,
+  clears `pause_reason` and writes one `SESSION_CANCELLED` event. No further tick runs and
+  the installed version stays. The cancel does not change `observed_outcome`: only a
+  delivered report can make it `COMPLETED`, `FAILED` or `CANCELLED`, otherwise it stays
+  `PENDING` or `UNCONFIRMED`. A cancelled runner is not a vehicle failure. A repeated
+  cancel is 200 unchanged; `FINISHED` is 409.
+- **Speed** sets the tick interval only: the next tick is due one interval after the
+  previous tick was due, and if that moment has already passed it runs at once with the
+  schedule continuing from now. Normal work time is absorbed and a slow machine never
+  causes catch-up; `achieved_speed` is a measurement, so ten sessions at 120x can show
+  less than 120. After a resume or a speed change `achieved_speed` is `null` for the
+  first 10 s of running data. It is also `null` while paused, for a finished or cancelled
+  session, and after a restart or lost ownership. `speed` / `requested_speed` always
+  shows the stored request. `instant` is only a speed: pause, cancel and speed changes
+  work there as at any other speed, including with ten sessions at `instant`.
+- **A per-session limit** ends the session as `FINISHED` with the private
+  `stop_reason=RESOURCE_LIMIT` and one `RESOURCE_LIMIT` event. A tick that would exceed
+  the telemetry budget is not executed. For events, the last row is reserved: a tick runs
+  only if its events fit before it, and a tick or command that fills the log to that
+  point ends the session in the same transaction; a command's 200 answer then shows
+  `FINISHED`. There
+  is no `SESSION_FINISHED`, no vehicle failure and no truth change; the observed outcome
+  is `UNCONFIRMED` unless already confirmed. The session cannot be resumed; inspect the
+  event, raise the limit if appropriate, and create a new session for further work.
 
 ## Backend died (SIGKILL, crash, lost process)
 
@@ -24,20 +94,28 @@ or failure.
 2. Takeover raises `runner.runner_ownership.epoch`, locks every `RUNNING` runner row in ID
    order and turns it into `RESTART_PAUSED`, with one `RESTART_PAUSED` event whose
    `reason` is `BACKEND_RESTART` at the same `sim_ms`. No elapsed virtual time is added.
-   Manually paused, restart-paused and terminal sessions are not changed.
+   Manually paused, restart-paused and terminal sessions are not changed. A session paused
+   by an operator stays `OPERATOR_PAUSED` with `pause_reason=OPERATOR`; `CANCELLED` and
+   `FINISHED` stay as they are. The stored speed and `pause_reason` survive the restart.
+   A `RUNNING` session whose event log is at the event-row budget ends as `FINISHED` with
+   `RESOURCE_LIMIT` in the same transaction instead of `RESTART_PAUSED` (the reserved
+   limit event is written and the `paused` log line carries `reason=RESOURCE_LIMIT`).
 3. Nothing resumes automatically. Inspect and resume with
    `POST /api/v1/sessions/{id}/resume`. `RUNNING` returns 200 unchanged; paused rows
    become `RUNNING` under the new owner epoch. Start is not a resume: `POST .../start` on
-   a paused or terminal session is 409.
+   a paused or terminal session is 409. After ownership returns, `achieved_speed` is
+   `null` until the new owner has 10 s of running data; resuming also resets that window.
 
 Useful read-only checks after takeover:
 
 ```sql
 SELECT epoch FROM runner.runner_ownership;
-SELECT session_id, runner_state, pause_reason, sim_ms, last_event_id, owner_epoch
+SELECT session_id, runner_state, pause_reason, stop_reason, speed, sim_ms, last_event_id, owner_epoch
 FROM runner.runner_states ORDER BY session_id;
 SELECT session_id, event_id, sim_ms, event_type, payload->>'reason' AS reason
 FROM runner.session_events WHERE event_type = 'RESTART_PAUSED' ORDER BY session_id, event_id;
+SELECT session_id, event_id, sim_ms, event_type, recorded_at, payload
+FROM runner.session_events ORDER BY session_id, event_id;
 ```
 
 For any session, the
@@ -55,10 +133,66 @@ reason `STATE_UNREADABLE`.
    raises the epoch and performs the same takeover with reason `DATABASE_LOST` at each
    session's last committed `sim_ms`. No automatic resume follows.
 3. `GET /api/v1/health/live` remains 200; `GET /api/v1/health/ready` returns 503 until the
-   lock, both pools and the Alembic head are usable again.
+   lock, both pools and the Alembic head are usable again. While ownership is lost, every
+   control command answers 503 `DATABASE_UNAVAILABLE` and changes nothing.
 4. Resume with `POST /api/v1/sessions/{id}/resume` and poll the session until it is
    `FINISHED`. If a tick was committing when the database stopped, the read-back decides
    whether that tick is in the checkpoint; resuming does not replay or duplicate it.
+
+## Controls across a crash and a busy pool
+
+- A restart does not undo a control that committed. A speed change stays in effect and is
+  present in the next tick's conditional reservation; an operator pause stays
+  `OPERATOR_PAUSED`; a cancel stays `CANCELLED` and no tick runs after it. A control that
+  did not commit did not happen. After the new owner is ready, repeat the request: a
+  repeat of a committed change is a 200 no-op, and the state table is the same for the
+  retry. A retry of `pause` that finds the session `RESTART_PAUSED` returns 200 unchanged
+  and does not turn it into an operator pause; use `resume` to start it again. A retry of
+  `start` on a session taken over as `RESTART_PAUSED` is 409; `resume` is the command to
+  use.
+- A paused session has no task on either owner. Resuming starts one task from the stored
+  checkpoint and the same `sim_ms`; the stored speed is used and the achieved-speed window
+  starts empty. No virtual time is added for the pause or the outage, and a resume never
+  catches up.
+- When all ten application pool connections are held, a command waits at most its 5 s
+  command timeout and answers within 10 s: if it did not get a connection it is 503
+  `DATABASE_UNAVAILABLE` and changes nothing. It does not wait for a running task. No
+  task and no pool connection is lost, and a retry after the pool is free is safe.
+- A command that returns 503 after a lost answer may or may not have committed. Do not
+  guess from the error: repeat the request. The state table makes the second answer final
+  and no second task is created.
+
+## Limits
+
+The defaults and the environment variables are in
+[database.md](database.md#runner-limits-and-environment): 1,000 stored sessions, 10 live
+`RUNNING` sessions, 500 sessions per batch, 20,000 telemetry samples per session and
+100,000 event rows per session with the last row reserved. Limits are checked in the
+transaction that creates or starts a session, so parallel requests cannot both pass the
+last slot.
+
+- A stored-session limit makes `POST /api/v1/sessions` answer 429 `LIMIT_EXCEEDED` and
+  store nothing. Nothing is deleted automatically and there is no delete route. Raise
+  `OTA_MAX_SESSIONS` and restart, or have an operator remove old sessions outside the
+  API.
+- A live-session limit makes `start` and `resume` answer 429 and leaves the state
+  unchanged. Pause or cancel a `RUNNING` session before starting or resuming another, or
+  raise `OTA_MAX_LIVE_SESSIONS` and restart. `pause` and `cancel` are never blocked by
+  this limit. A `RUNNING` no-op start or resume does not consume a slot.
+- The per-session budgets do not answer 429; they end the session. A tick that would
+  exceed the telemetry budget is not executed and the session ends with `RESOURCE_LIMIT`.
+  For events the last row is reserved: a tick whose events do not fit before it is not
+  executed and only `RESOURCE_LIMIT` is written; a tick or command that fits and fills
+  the log up to the row before the reserved one ends the session in the same transaction.
+  A living session keeps at least two rows free (one for the next non-cancel event, one
+  reserved for `RESOURCE_LIMIT`), so a cancel on an intact log always writes its own
+  `SESSION_CANCELLED` event and never `RESOURCE_LIMIT`. If a limit was lowered below the
+  rows already stored, the next non-cancel event attempt ends the session the same way
+  without its normal event; a no-op command does not trigger it, and cancel still works.
+  A finished session keeps its events; you can inspect `RESOURCE_LIMIT` in
+  `technician.session_events` or read it directly from `runner.session_events`.
+- Changing a limit needs a backend restart because the settings are read at startup. It
+  does not change sessions already stored or finished.
 
 ## One session fails while others continue
 
@@ -76,26 +210,44 @@ reason `STATE_UNREADABLE`.
   `last_event_id` does not name the exact contiguous event log is paused by takeover as
   `RESTART_PAUSED` / `STATE_UNREADABLE` without writing an event whose number does not fit
   and with its other rows unchanged; other RUNNING sessions are taken over normally. A
-  resume answers 200 and leaves such a session in that state. Deleting an accepted report
-  row (the accepted report count no longer equals the delivery memory's `delivered_count`)
-  is also `STATE_UNREADABLE`; late and repeated audit rows are not accepted reports and do
-  not trigger it.
+  resume answers 200 and leaves such a session in that state. Such a session can still be
+  cancelled: it becomes `CANCELLED`, no event is written into the damaged log and one
+  `runner: cancelled` line is logged. A speed change on it is 409 with `cancel` as the
+  only allowed command, and a `RUNNING` damaged row refuses pause the same way; start on
+  a damaged `CREATED` row is 409 naming state `CREATED` and only `cancel` allowed.
+  Deleting an accepted report row (the accepted report count no longer equals the
+  delivery memory's `delivered_count`) is also `STATE_UNREADABLE`; late and repeated audit
+  rows are not accepted reports and do not trigger it.
 
 ## Operator log lines
 
-Every pause by the runner and every failed takeover writes one safe stderr line containing
-only identity, second, reason, error kind and SQLSTATE — never SQL, a bind parameter, a
-driver message, a trigger message, a URL, seed or hidden state:
+Every pause by the runner, a cancel that could not write an event into a damaged log, and
+every failed takeover writes one safe stderr line containing only identity, second, reason,
+error kind and SQLSTATE — never SQL, a bind parameter, a driver message, a trigger
+message, a URL, seed or hidden state:
 
 ```
-runner: paused session_id=<uuid> sim_ms=<int> reason=<BACKEND_RESTART|DATABASE_LOST|SESSION_ERROR|STATE_UNREADABLE> error=<ClassName|none> sqlstate=<5 chars|none>
+runner: paused session_id=<uuid> sim_ms=<int> reason=<BACKEND_RESTART|DATABASE_LOST|SESSION_ERROR|STATE_UNREADABLE|RESOURCE_LIMIT> error=<ClassName|none> sqlstate=<5 chars|none>
+runner: cancelled session_id=<uuid> sim_ms=<int> reason=STATE_UNREADABLE error=StateUnreadable sqlstate=none
 runner: takeover failed session_id=<uuid|none> sim_ms=<int|none> reason=<...> error=<ClassName> sqlstate=<...>
 ```
 
+An ordinary operator pause, resume, cancel or speed change writes no extra runner log
+line: its `SESSION_PAUSED`, `SESSION_RESUMED`, `SESSION_CANCELLED` or `SPEED_CHANGED`
+event is the record. The `cancelled` line is written only when the event cursor does not
+fit the log: the session becomes `CANCELLED`, no event is written and the existing log is
+left as it is. A resume that finds a damaged log and moves an operator-paused session to
+`RESTART_PAUSED` writes the `paused` line and no event.
+
 The normal takeover records one `paused` line per paused session after its transaction
-commits. A `SESSION_ERROR` line carries the error kind and SQLSTATE of the failing
-operation (for example a raising trigger is `RaiseError` / `P0001`); it carries no trigger
-message. A task must never end with an unretrieved asyncio exception.
+commits. A takeover that ends a session at the event-row budget writes `RESOURCE_LIMIT`
+and records one `paused` line with `reason=RESOURCE_LIMIT` and `error=none`; the session
+is `FINISHED`, not paused. A task pause (`SESSION_ERROR` or `STATE_UNREADABLE`) that ends
+a session at the event-row budget logs `paused` with `reason=RESOURCE_LIMIT` and the
+error kind and SQLSTATE of the failing operation. A `SESSION_ERROR` line carries the
+error kind and SQLSTATE of the failing operation (for example a raising trigger is
+`RaiseError` / `P0001`); it carries no trigger message. A task must never end with an
+unretrieved asyncio exception.
 
 ## Full-check commands
 
@@ -107,9 +259,16 @@ Use only a disposable `_test` database (never port 5432):
 ./scripts/test-db.sh uv run --frozen pytest -m runner_process -o addopts=""
 ```
 
-The normal backend CI job excludes the long process tests. The dedicated
-`runner-process` CI job has no PostgreSQL service container: it pins `ubuntu-24.04`,
-puts the runner image's PostgreSQL 16 programs (`/usr/lib/postgresql/16/bin`) on `PATH`,
-and runs `scripts/test-db.sh` so the database crash test can stop and restart the same
-local cluster. The job was exercised as a normal user in an Ubuntu 24.04 container with
-PostgreSQL 16.16; the hosted machine itself has not been run from here.
+CI runs the non-process backend suite in four disjoint jobs — `backend-unit` (no
+database), `backend-integration-1`, `backend-integration-2` and `backend-integration-3`
+(PostgreSQL service) — plus `backend-static` for the lockfile, export and Ruff checks.
+The `backend-coverage` job checks that the four parts cover every
+`-m "not runner_process"` test exactly once and reports one combined coverage result
+for all of them. The long process tests stay
+out of those parts and run in the dedicated `runner-process` job, which has no
+PostgreSQL service container: it pins `ubuntu-24.04`, puts the runner image's
+PostgreSQL 16 programs (`/usr/lib/postgresql/16/bin`) on `PATH`, and runs
+`scripts/test-db.sh` so the database crash test can stop and restart the same local
+cluster. That job also runs the controls recovery tests marked `runner_process`. The
+job was exercised as a normal user in an Ubuntu 24.04 container with PostgreSQL 16.16;
+the hosted machine itself has not been run from here.

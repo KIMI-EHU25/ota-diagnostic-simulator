@@ -23,20 +23,31 @@ from ota_sim.runner.db import (
     emit_runner_log,
     event_log_fits,
 )
-from ota_sim.runner.store import StateUnreadable
+from ota_sim.runner.limits import Limits
+from ota_sim.runner.store import (
+    StateUnreadable,
+    event_budget,
+    read_observed_outcome,
+    write_resource_limit,
+)
 
 
 class OwnershipBusy(RuntimeError):
     """Another backend already holds the single runner ownership lock."""
 
 
-async def take_over(pool: ApplicationPool, reason: RestartReason) -> int:
+async def take_over(
+    pool: ApplicationPool, reason: RestartReason, *, limits: Limits | None = None
+) -> int:
     """Raise the epoch and pause every RUNNING session, in one transaction.
 
     Lock order is ownership row -> session rows in ID order -> events. No other
-    session, and no checkpoint of a non-RUNNING session, is touched.
+    session, and no checkpoint of a non-RUNNING session, is touched. A restart
+    pause that would leave only the reserved event row ends the session with
+    RESOURCE_LIMIT in the same transaction, as any other event does.
     """
 
+    limits = limits or Limits()
     paused_lines: list[tuple[object, int, str, BaseException | None]] = []
     async with pool.begin() as conn:
         epoch_row = (
@@ -83,8 +94,30 @@ async def take_over(pool: ApplicationPool, reason: RestartReason) -> int:
                     )
                 )
                 continue
+            last_event_id = int(row["last_event_id"])
+            budget = event_budget(last_event_id, 1, limits.max_event_rows)
+            if budget == "finish_instead":
+                current = await read_observed_outcome(conn, session_id)
+                await write_resource_limit(
+                    conn,
+                    session_id=session_id,
+                    sim_ms=sim_ms,
+                    last_event_id=last_event_id,
+                    resource="event_rows",
+                    limit=limits.max_event_rows,
+                    current_outcome=current,
+                )
+                await conn.execute(
+                    text(
+                        "UPDATE runner.runner_states SET owner_epoch = :epoch "
+                        "WHERE session_id = :session_id"
+                    ),
+                    {"epoch": new_epoch, "session_id": session_id},
+                )
+                paused_lines.append((session_id, sim_ms, "RESOURCE_LIMIT", None))
+                continue
             try:
-                await append_event(
+                record = await append_event(
                     conn,
                     session_id,
                     RestartPausedPayload(reason=reason),
@@ -98,6 +131,19 @@ async def take_over(pool: ApplicationPool, reason: RestartReason) -> int:
                     ),
                     {"session_id": session_id, "reason": reason.value, "epoch": new_epoch},
                 )
+                if budget == "finish_after":
+                    current = await read_observed_outcome(conn, session_id)
+                    await write_resource_limit(
+                        conn,
+                        session_id=session_id,
+                        sim_ms=sim_ms,
+                        last_event_id=record.event_id,
+                        resource="event_rows",
+                        limit=limits.max_event_rows,
+                        current_outcome=current,
+                    )
+                    paused_lines.append((session_id, sim_ms, "RESOURCE_LIMIT", None))
+                    continue
             except Exception as error:
                 raise TakeoverFailure(session_id, sim_ms, error) from error
             paused_lines.append((session_id, sim_ms, reason.value, None))

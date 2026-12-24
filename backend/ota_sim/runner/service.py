@@ -11,17 +11,27 @@ from sqlalchemy import text
 
 from ota_sim.persistence.events import RestartReason
 from ota_sim.persistence.pools import ApplicationPool, TechnicianPool
+from ota_sim.runner.clock import Clock, SystemClock
 from ota_sim.runner.config import (
+    COMMAND_TIMEOUT_SECONDS,
     LOCK_CHECK_INTERVAL_SECONDS,
     TASK_SWEEP_INTERVAL_SECONDS,
+)
+from ota_sim.runner.controls import (
+    ControlOutcome,
+    cancel_session_transaction,
+    pause_session_transaction,
+    set_speed_transaction,
 )
 from ota_sim.runner.db import (
     ConnectionLayerError,
     TakeoverFailure,
     emit_runner_log,
 )
+from ota_sim.runner.limits import Limits
 from ota_sim.runner.ownership import OwnershipLock, take_over
-from ota_sim.runner.state import RunnerState
+from ota_sim.runner.speed import SpeedMeter
+from ota_sim.runner.state import RunnerState, RunnerStatus
 from ota_sim.runner.store import (
     LoadedRuntime,
     SessionNotFound,
@@ -64,9 +74,20 @@ def _connection_invalidated(error: BaseException) -> bool:
 class RunnerSupervisor:
     """One owner lock, one takeover, and one task per RUNNING session."""
 
-    def __init__(self, app_pool: ApplicationPool, technician_pool: TechnicianPool) -> None:
+    def __init__(
+        self,
+        app_pool: ApplicationPool,
+        technician_pool: TechnicianPool,
+        *,
+        limits: Limits | None = None,
+        clock: Clock | None = None,
+    ) -> None:
         self.app_pool = app_pool
         self.technician_pool = technician_pool
+        self.limits = limits or Limits()
+        self._clock: Clock = clock or SystemClock()
+        self._speed = SpeedMeter()
+        self._control_locks: dict[UUID, asyncio.Lock] = {}
         self._app_url = app_pool.engine.url.render_as_string(hide_password=False)
         self._lock = OwnershipLock(self._app_url)
         self.epoch = 0
@@ -119,7 +140,7 @@ class RunnerSupervisor:
                 if not held or self._stop.is_set():
                     continue
                 try:
-                    epoch = await take_over(self.app_pool, pending_reason)
+                    epoch = await take_over(self.app_pool, pending_reason, limits=self.limits)
                 except asyncio.CancelledError:
                     raise
                 except TakeoverFailure as error:
@@ -146,6 +167,7 @@ class RunnerSupervisor:
                     continue
                 self.epoch = epoch
                 self.ready = True
+                self._speed.clear()
                 pending_reason = RestartReason.DATABASE_LOST
                 await self._sweep()
             last_sweep = time.monotonic()
@@ -163,6 +185,7 @@ class RunnerSupervisor:
                 # The held lock connection is gone. No tick may continue against
                 # the old epoch: stop all tasks, close the pool, and try again.
                 self.ready = False
+                self._speed.clear()
                 await self._stop_all_tasks()
                 await self._close_pools()
                 await self._lock.release()
@@ -265,7 +288,9 @@ class RunnerSupervisor:
                 owner_epoch=epoch,
                 reason=reason,
                 error=error,
+                limits=self.limits,
             )
+            self._speed.reset(session_id)
         except asyncio.CancelledError:
             raise
         except Exception as pause_error:
@@ -287,6 +312,7 @@ class RunnerSupervisor:
         retried_after_failure = False
         load_failures = 0
         last_error: BaseException | None = None
+        due: float | None = None
         epoch = self.epoch
         try:
             while not self._stop.is_set() and self.ready:
@@ -319,6 +345,7 @@ class RunnerSupervisor:
                     if loaded.runtime is None:
                         return
                     runtime = loaded.runtime
+                    self._speed.record(session_id, self._clock.monotonic(), runtime.sim_ms)
                     if failed_at is not None:
                         if runtime.sim_ms == failed_at:
                             if retried_after_failure:
@@ -331,12 +358,13 @@ class RunnerSupervisor:
                             failed_at = None
                             retried_after_failure = False
                 interval = 0.0 if runtime.speed == "instant" else 1.0 / int(runtime.speed)
-                if interval > 0:
-                    await asyncio.sleep(interval)
-                else:
-                    await asyncio.sleep(0)
+                if due is None:
+                    due = self._clock.monotonic() + interval
+                remaining = due - self._clock.monotonic()
+                if remaining > 0:
+                    await self._clock.sleep(remaining)
                 try:
-                    written = await commit_next_tick(self.app_pool, runtime)
+                    written = await commit_next_tick(self.app_pool, runtime, limits=self.limits)
                 except asyncio.CancelledError:
                     runtime = None
                     await self._best_effort_readback(session_id)
@@ -377,6 +405,8 @@ class RunnerSupervisor:
                     if loaded.runtime is None:
                         return
                     runtime = loaded.runtime
+                    due = None
+                    self._speed.record(session_id, self._clock.monotonic(), runtime.sim_ms)
                     if runtime.sim_ms == failed_sim:
                         if retried_after_failure:
                             await self._pause_session(
@@ -394,7 +424,16 @@ class RunnerSupervisor:
                     failed_at = None
                     retried_after_failure = False
                     if written.finished:
+                        self._speed.reset(session_id)
                         return
+                    self._speed.record(session_id, self._clock.monotonic(), runtime.sim_ms)
+                    # The next tick is due one interval after this one was due.
+                    # Work time is absorbed; if a real delay passed that moment the
+                    # next tick runs at once and the schedule restarts from now.
+                    due += interval
+                    now = self._clock.monotonic()
+                    if due <= now:
+                        due = now
         except asyncio.CancelledError:
             runtime = None
             await self._best_effort_readback(session_id)
@@ -423,13 +462,106 @@ class RunnerSupervisor:
             raise RunnerUnavailable()
         return self.epoch
 
-    async def start_session(self, session_id: UUID) -> LoadedRuntime:
+    def _control_lock(self, session_id: UUID) -> asyncio.Lock:
+        lock = self._control_locks.get(session_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._control_locks[session_id] = lock
+        return lock
+
+    async def _command_epoch(self) -> int:
+        """Own epoch only while the lock connection is alive; lost ownership is 503."""
+
         epoch = self._require_ready()
-        result = await start_session_transaction(
-            self.app_pool, session_id=session_id, owner_epoch=epoch
-        )
-        self.ensure_task(session_id)
-        return result
+        if not await self._lock.ping():
+            raise RunnerUnavailable()
+        return epoch
+
+    def achieved_speed(self, session_id: UUID) -> float | None:
+        """Rolling simulated seconds per real second over the last ten seconds."""
+
+        if not self.ready:
+            return None
+        return self._speed.achieved(session_id, self._clock.monotonic())
+
+    async def start_session(self, session_id: UUID) -> LoadedRuntime:
+        async with asyncio.timeout(COMMAND_TIMEOUT_SECONDS):
+            async with self._control_lock(session_id):
+                epoch = await self._command_epoch()
+                result = await start_session_transaction(
+                    self.app_pool,
+                    session_id=session_id,
+                    owner_epoch=epoch,
+                    limits=self.limits,
+                )
+                if result.runner.state is RunnerStatus.RUNNING:
+                    if result.runtime is not None:
+                        self._speed.reset(session_id)
+                        self._speed.record(
+                            session_id, self._clock.monotonic(), result.runner.sim_ms
+                        )
+                    self.ensure_task(session_id)
+                else:
+                    # A start that meets the event budget is FINISHED at once.
+                    self._speed.reset(session_id)
+                return result
+
+    async def pause_session(self, session_id: UUID) -> RunnerState:
+        async with asyncio.timeout(COMMAND_TIMEOUT_SECONDS):
+            async with self._control_lock(session_id):
+                epoch = await self._command_epoch()
+                outcome = await pause_session_transaction(
+                    self.app_pool,
+                    session_id=session_id,
+                    owner_epoch=epoch,
+                    limits=self.limits,
+                )
+                if outcome.changed:
+                    await self._cancel_task(session_id)
+                    self._speed.reset(session_id)
+                return outcome.state
+
+    async def cancel_session(self, session_id: UUID) -> RunnerState:
+        async with asyncio.timeout(COMMAND_TIMEOUT_SECONDS):
+            async with self._control_lock(session_id):
+                epoch = await self._command_epoch()
+                outcome = await cancel_session_transaction(
+                    self.app_pool, session_id=session_id, owner_epoch=epoch
+                )
+                if outcome.state.state is RunnerStatus.CANCELLED:
+                    await self._cancel_task(session_id)
+                    self._speed.reset(session_id)
+                return outcome.state
+
+    async def set_speed(self, session_id: UUID, speed: int | str) -> RunnerState:
+        async with asyncio.timeout(COMMAND_TIMEOUT_SECONDS):
+            async with self._control_lock(session_id):
+                epoch = await self._command_epoch()
+                outcome: ControlOutcome = await set_speed_transaction(
+                    self.app_pool,
+                    session_id=session_id,
+                    owner_epoch=epoch,
+                    speed=speed,
+                    limits=self.limits,
+                )
+                if outcome.changed:
+                    self._speed.reset(session_id)
+                    if outcome.state.state is RunnerStatus.RUNNING:
+                        self._speed.record(
+                            session_id, self._clock.monotonic(), outcome.state.sim_ms
+                        )
+                        # Fence the old speed out of the next tick, then give the
+                        # session a fresh waiting loop at the new interval.
+                        await self._cancel_task(session_id)
+                        self.ensure_task(session_id)
+                    else:
+                        # A speed change at the event budget ends the session; its
+                        # old waiting task must not outlive the command.
+                        await self._cancel_task(session_id)
+                elif outcome.state.state is RunnerStatus.RUNNING:
+                    # A retried no-op after a 503 must still have its one task.
+                    self.ensure_task(session_id)
+                return outcome.state
 
     async def _cancel_task(self, session_id: UUID) -> None:
         task = self._tasks.get(session_id)
@@ -456,16 +588,27 @@ class RunnerSupervisor:
             return None
 
     async def resume_session(self, session_id: UUID) -> RunnerState:
-        epoch = self._require_ready()
-        # A task may still be sleeping between ticks when a test or operator paused
-        # the row directly in SQL. It would otherwise resume its old in-memory copy
-        # without reading the checkpoint. Cancel such a task before the resume
-        # transaction; a genuinely RUNNING session keeps its one task.
-        current = await self._current_state(session_id)
-        if current in {"OPERATOR_PAUSED", "RESTART_PAUSED"}:
-            await self._cancel_task(session_id)
-        state = await resume_session_transaction(
-            self.app_pool, session_id=session_id, owner_epoch=epoch
-        )
-        self.ensure_task(session_id)
-        return state
+        async with asyncio.timeout(COMMAND_TIMEOUT_SECONDS):
+            async with self._control_lock(session_id):
+                epoch = await self._command_epoch()
+                # A task may still be sleeping between ticks when a test or operator
+                # paused the row directly in SQL. Cancel it before the resume
+                # transaction; a genuinely RUNNING session keeps its one task.
+                current = await self._current_state(session_id)
+                was_paused = current in {"OPERATOR_PAUSED", "RESTART_PAUSED"}
+                if was_paused:
+                    await self._cancel_task(session_id)
+                state = await resume_session_transaction(
+                    self.app_pool,
+                    session_id=session_id,
+                    owner_epoch=epoch,
+                    limits=self.limits,
+                )
+                if state.state is RunnerStatus.RUNNING:
+                    if was_paused:
+                        self._speed.reset(session_id)
+                        self._speed.record(session_id, self._clock.monotonic(), state.sim_ms)
+                    self.ensure_task(session_id)
+                else:
+                    self._speed.reset(session_id)
+                return state

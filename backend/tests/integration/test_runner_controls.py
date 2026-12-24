@@ -1,0 +1,2533 @@
+"""R12 runner controls: the state table, races, versions and the busy pool.
+
+The 30 cells of the R12 state table are exercised against the real
+``RunnerSupervisor`` with a :class:`ManualClock`, so the runner cannot tick between
+a command and its snapshot.  The HTTP error envelopes, ownership loss and the
+damaged event log use a real ``uvicorn`` subprocess or the shared API server.
+Every in-process test runs on a disposable database derived from the configured
+one, because the shared API server owns the configured database's runner lock.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import random
+import time
+import uuid
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+import asyncpg
+import httpx
+import pytest
+from sqlalchemy import text
+
+from ota_sim.api import writes
+from ota_sim.persistence.events import RestartReason
+from ota_sim.persistence.pools import ApplicationPool, TechnicianPool
+from ota_sim.runner.clock import ManualClock
+from ota_sim.runner.limits import Limits
+from ota_sim.runner.ownership import take_over
+from ota_sim.runner.service import RunnerSupervisor
+from ota_sim.runner.state import RunnerStatus
+from ota_sim.runner.store import LimitExceeded, SessionConflict
+
+from . import support
+from .support import DatabaseUrls, assert_error, connected
+from .test_runner_db import (
+    _assert_contiguous_ids,
+    all_session_rows,
+    session_state,
+)
+
+pytestmark = pytest.mark.integration
+
+STARTING_VERSION = "SYN-1.4.0"
+TARGET_VERSION = "SYN-1.5.0"
+SPEED = 120
+TICK_INTERVAL = 1.0 / SPEED
+EPS = 1e-5
+
+STATES: tuple[str, ...] = (
+    "CREATED",
+    "RUNNING",
+    "OPERATOR_PAUSED",
+    "RESTART_PAUSED",
+    "FINISHED",
+    "CANCELLED",
+)
+COMMANDS: tuple[str, ...] = ("start", "pause", "resume", "cancel", "speed")
+
+# The commands a 409 names as allowed, copied from the R12 A table (not imported).
+ALLOWED: dict[str, tuple[str, ...]] = {
+    "CREATED": ("start", "cancel", "speed"),
+    "RUNNING": ("start", "pause", "resume", "cancel", "speed"),
+    "OPERATOR_PAUSED": ("pause", "resume", "cancel", "speed"),
+    "RESTART_PAUSED": ("pause", "resume", "cancel", "speed"),
+    "FINISHED": (),
+    "CANCELLED": ("cancel",),
+}
+
+CHANGE = "change"
+NOOP = "noop"
+CONFLICT = "conflict"
+
+
+@dataclass(frozen=True)
+class CellRule:
+    """Expected result of one cell: what kind, what state and which lifecycle event."""
+
+    kind: str
+    next_state: str
+    event: str | None = None
+
+
+def _cell(state: str, command: str) -> CellRule:
+    if command == "start":
+        if state == "CREATED":
+            return CellRule(CHANGE, "RUNNING", "SESSION_STARTED")
+        if state == "RUNNING":
+            return CellRule(NOOP, "RUNNING")
+        return CellRule(CONFLICT, state)
+    if command == "pause":
+        if state == "RUNNING":
+            return CellRule(CHANGE, "OPERATOR_PAUSED", "SESSION_PAUSED")
+        if state in {"OPERATOR_PAUSED", "RESTART_PAUSED"}:
+            return CellRule(NOOP, state)
+        return CellRule(CONFLICT, state)
+    if command == "resume":
+        if state in {"OPERATOR_PAUSED", "RESTART_PAUSED"}:
+            return CellRule(CHANGE, "RUNNING", "SESSION_RESUMED")
+        if state == "RUNNING":
+            return CellRule(NOOP, "RUNNING")
+        return CellRule(CONFLICT, state)
+    if command == "cancel":
+        if state == "CANCELLED":
+            return CellRule(NOOP, "CANCELLED")
+        if state == "FINISHED":
+            return CellRule(CONFLICT, "FINISHED")
+        return CellRule(CHANGE, "CANCELLED", "SESSION_CANCELLED")
+    if command == "speed":
+        if state in {"FINISHED", "CANCELLED"}:
+            return CellRule(CONFLICT, state)
+        return CellRule(CHANGE, state, "SPEED_CHANGED")
+    raise AssertionError(f"unknown command {command!r}")
+
+
+# Speed used by a cell created at ``speed``: an "other value" for the speed column,
+# mixing numeric and "instant" on purpose.
+INITIAL_SPEED: dict[str, int | str] = {
+    "CREATED": SPEED,
+    "RUNNING": SPEED,
+    "OPERATOR_PAUSED": SPEED,
+    "RESTART_PAUSED": SPEED,
+    "FINISHED": "instant",
+    "CANCELLED": SPEED,
+}
+OTHER_SPEED: dict[str, int | str] = {
+    "CREATED": 30,
+    "RUNNING": 30,
+    "OPERATOR_PAUSED": "instant",
+    "RESTART_PAUSED": 60,
+    "FINISHED": 30,
+    "CANCELLED": 30,
+}
+
+LIFECYCLE_EVENTS = frozenset(
+    {
+        "SESSION_CREATED",
+        "SESSION_STARTED",
+        "SESSION_PAUSED",
+        "SESSION_RESUMED",
+        "SESSION_CANCELLED",
+        "SESSION_FINISHED",
+        "SPEED_CHANGED",
+        "RESTART_PAUSED",
+        "RESOURCE_LIMIT",
+        "OWNER_CHANGED",
+    }
+)
+TERMINAL_EVENTS = frozenset({"SESSION_FINISHED", "SESSION_CANCELLED", "RESOURCE_LIMIT"})
+
+# Runtime is bounded: the races create 200 sessions each and one busy-pool test
+# holds several sessions at once.
+MATRIX_LIMITS = Limits(max_sessions=500, max_live_sessions=20)
+RACE_LIMITS = Limits(max_sessions=2000, max_live_sessions=50)
+
+# Short but complete healthy scenarios.  Both keep every OTA stage at its one
+# second minimum; only the download size (and so the download stage) differs.
+SHORT_CONFIGS: dict[int, dict[str, Any]] = {
+    9000: {
+        "idle_ms": 1000,
+        "update_available_ms": 1000,
+        "precheck_ms": 1000,
+        "connecting_ms": 1000,
+        "verification_ms": 1000,
+        "ready_hold_ms": 1000,
+        "installation_ms": 1000,
+        "post_install_check_ms": 1000,
+        "package_size_bytes": 1_250_000,
+        "bandwidth_mbps": 10,
+    },
+    16000: {
+        "idle_ms": 1000,
+        "update_available_ms": 1000,
+        "precheck_ms": 1000,
+        "connecting_ms": 1000,
+        "verification_ms": 1000,
+        "ready_hold_ms": 1000,
+        "installation_ms": 1000,
+        "post_install_check_ms": 1000,
+        "package_size_bytes": 10_000_000,
+        "bandwidth_mbps": 10,
+    },
+}
+
+
+# --------------------------------------------------------------------------------------
+# Disposable database and generic wait helpers
+# --------------------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def control_urls(db_urls: DatabaseUrls, database_ready: DatabaseUrls) -> Iterator[DatabaseUrls]:
+    """A database of its own, so no other module's API server can own these sessions."""
+
+    database = support.derived_database_name(db_urls, "runner_controls")
+    urls = db_urls.with_database(database)
+    support.drop_database(db_urls, database)
+    try:
+        support.bootstrap_session_database(urls)
+        yield urls
+    finally:
+        support.drop_database(db_urls, database)
+
+
+@pytest.fixture(autouse=True)
+def control_database(control_urls: DatabaseUrls) -> Iterator[DatabaseUrls]:
+    support.reset_database(control_urls)
+    yield control_urls
+
+
+async def _wait_until(predicate: Callable[[], Any], *, timeout: float = 10.0, what: str) -> Any:
+    deadline = time.monotonic() + timeout
+    while True:
+        value = predicate()
+        if value:
+            return value
+        if time.monotonic() > deadline:
+            raise AssertionError(f"timed out after {timeout}s waiting for {what}")
+        await asyncio.sleep(0.001)
+
+
+async def _wait_until_async(
+    predicate: Callable[[], Any], *, timeout: float = 10.0, what: str
+) -> Any:
+    deadline = time.monotonic() + timeout
+    while True:
+        value = await predicate()
+        if value:
+            return value
+        if time.monotonic() > deadline:
+            raise AssertionError(f"timed out after {timeout}s waiting for {what}")
+        await asyncio.sleep(0.002)
+
+
+def _pools(urls: DatabaseUrls) -> tuple[ApplicationPool, TechnicianPool]:
+    return (
+        ApplicationPool(urls.app.render_as_string(hide_password=False)),
+        TechnicianPool(urls.technician.render_as_string(hide_password=False)),
+    )
+
+
+async def _ready(supervisor: RunnerSupervisor) -> None:
+    await _wait_until(lambda: supervisor.ready, timeout=20.0, what="supervisor ready")
+
+
+async def _scenario_id(owner: asyncpg.Connection, slug: str = "healthy") -> UUID:
+    value = await owner.fetchval("SELECT id FROM private.scenario_presets WHERE slug = $1", slug)
+    assert value is not None, f"seeded scenario {slug!r} is missing"
+    return UUID(str(value))
+
+
+async def _new_session(
+    pool: ApplicationPool,
+    scenario_id: UUID,
+    code: str,
+    *,
+    speed: int | str,
+    limits: Limits | None = None,
+    vehicle_id: UUID | None = None,
+) -> UUID:
+    if vehicle_id is None:
+        vehicle_id = await writes.create_vehicle(
+            pool,
+            synthetic_code=code,
+            profile="synthetic-sedan-lr-v1",
+            last_confirmed_version=STARTING_VERSION,
+        )
+    return await writes.create_session(
+        pool,
+        vehicle_id=vehicle_id,
+        scenario_id=scenario_id,
+        target_version=TARGET_VERSION,
+        seed=42,
+        speed=speed,
+        limits=limits,
+    )
+
+
+async def _precreate_vehicles(pool: ApplicationPool, codes: Sequence[str]) -> dict[str, UUID]:
+    """Insert the 200 race-only vehicles in one transaction (fixture rows only)."""
+
+    vehicle_ids = {code: uuid.uuid4() for code in codes}
+    async with pool.begin() as connection:
+        await connection.execute(
+            text(
+                "INSERT INTO observed.vehicles "
+                "(id, synthetic_code, profile, last_confirmed_version) "
+                "VALUES (:id, :code, :profile, :version)"
+            ),
+            [
+                {
+                    "id": vehicle_ids[code],
+                    "code": code,
+                    "profile": "synthetic-sedan-lr-v1",
+                    "version": STARTING_VERSION,
+                }
+                for code in codes
+            ],
+        )
+    return vehicle_ids
+
+
+async def _shorten_config(owner: asyncpg.Connection, session_id: UUID, ticks: int) -> None:
+    await owner.execute(
+        "UPDATE private.simulation_configs SET config = config || $2::jsonb WHERE session_id = $1",
+        session_id,
+        json.dumps(SHORT_CONFIGS[ticks]),
+    )
+
+
+def _json_speed(text_speed: str) -> int | str:
+    return "instant" if text_speed == "instant" else int(text_speed)
+
+
+async def _runner_row(owner: asyncpg.Connection, session_id: UUID) -> dict[str, Any]:
+    row = await owner.fetchrow(
+        "SELECT runner_state, sim_ms, speed, owner_epoch, last_event_id, pause_reason, "
+        "stop_reason, started_at, finished_at FROM runner.runner_states WHERE session_id = $1",
+        session_id,
+    )
+    assert row is not None, f"runner state for {session_id} is missing"
+    return dict(row)
+
+
+async def _full_state(owner: asyncpg.Connection, session_id: UUID) -> dict[str, Any]:
+    """Every row of the session plus the vehicle's shown version, exactly as stored."""
+
+    rows = await all_session_rows(owner, session_id)
+    vehicle = await owner.fetchrow(
+        "SELECT v.synthetic_code, v.last_confirmed_version FROM observed.vehicles AS v "
+        "JOIN runner.update_sessions AS s ON s.vehicle_id = v.id WHERE s.id = $1",
+        session_id,
+    )
+    assert vehicle is not None
+    rows["vehicle"] = [dict(vehicle)]
+    return rows
+
+
+def _session_task_names() -> set[str]:
+    names: set[str] = set()
+    for task in asyncio.all_tasks():
+        name = task.get_name()
+        if name.startswith("runner-session-") and not task.done():
+            names.add(name.removeprefix("runner-session-"))
+    return names
+
+
+async def _assert_tasks(
+    supervisor: RunnerSupervisor, expected_running: set[UUID], what: str = "tasks"
+) -> None:
+    """No task missing and no extra task: the dict and the live tasks agree."""
+
+    expected_names = {str(session_id) for session_id in expected_running}
+    deadline = time.monotonic() + 5.0
+    last = ""
+    while True:
+        names = _session_task_names()
+        tracked = {str(session_id) for session_id in supervisor._tasks}
+        last = f"live={sorted(names)} tracked={sorted(tracked)} expected={sorted(expected_names)}"
+        if names == expected_names and tracked == expected_names:
+            return
+        if time.monotonic() > deadline:
+            raise AssertionError(f"{what}: task set mismatch ({last})")
+        await asyncio.sleep(0.002)
+
+
+# --------------------------------------------------------------------------------------
+# The 30 cells of the A table
+# --------------------------------------------------------------------------------------
+
+
+async def _build_state_matrix(
+    app_pool: ApplicationPool,
+    tech_pool: TechnicianPool,
+    owner: asyncpg.Connection,
+    scenario_id: UUID,
+    clock: ManualClock,
+    limits: Limits,
+) -> tuple[RunnerSupervisor, dict[tuple[str, str], UUID]]:
+    """Create one fresh session per (state, command) cell and return the owning supervisor.
+
+    The RESTART_PAUSED rows come from a real takeover: a first owner starts them and is
+    stopped, the second owner takes over and pauses them.  FINISHED rows come from a
+    real short run to natural COMPLETED, so no task is left behind for a terminal row.
+    """
+
+    cells: dict[tuple[str, str], UUID] = {}
+    supervisor = RunnerSupervisor(app_pool, tech_pool, limits=limits, clock=clock)
+    await supervisor.start()
+    await _ready(supervisor)
+
+    # RESTART_PAUSED: RUNNING -> stop the owner -> next owner's takeover pauses them.
+    restart_ids: list[UUID] = []
+    for index, command in enumerate(COMMANDS):
+        session_id = await _new_session(
+            app_pool,
+            scenario_id,
+            f"SYN-STATE-R{index}",
+            speed=INITIAL_SPEED["RESTART_PAUSED"],
+            limits=limits,
+        )
+        cells[("RESTART_PAUSED", command)] = session_id
+        await supervisor.start_session(session_id)
+        restart_ids.append(session_id)
+    await _wait_until(
+        lambda: clock.pending_sleeps == len(restart_ids), what="restart candidates sleeping"
+    )
+    for _ in range(3):
+        clock.advance(TICK_INTERVAL + EPS)
+        await _wait_until(
+            lambda: clock.pending_sleeps == len(restart_ids), what="restart candidates ticked"
+        )
+    await supervisor.stop()
+    await _wait_until(lambda: clock.pending_sleeps == 0, what="first owner tasks gone")
+    supervisor = RunnerSupervisor(app_pool, tech_pool, limits=limits, clock=clock)
+    await supervisor.start()
+    await _ready(supervisor)
+    for session_id in restart_ids:
+        row = await _runner_row(owner, session_id)
+        assert row["runner_state"] == "RESTART_PAUSED", row
+        assert row["pause_reason"] == "BACKEND_RESTART", row
+        assert row["sim_ms"] == 3000, row
+
+    # FINISHED: natural COMPLETED runs of a nine-tick scenario at instant speed.
+    finished_ids: list[UUID] = []
+    for index, command in enumerate(COMMANDS):
+        session_id = await _new_session(
+            app_pool,
+            scenario_id,
+            f"SYN-STATE-F{index}",
+            speed=INITIAL_SPEED["FINISHED"],
+            limits=limits,
+        )
+        cells[("FINISHED", command)] = session_id
+        await _shorten_config(owner, session_id, 9000)
+        await supervisor.start_session(session_id)
+        finished_ids.append(session_id)
+    await _wait_until_async(
+        lambda: _all_in_state(owner, finished_ids, "FINISHED"),
+        timeout=30.0,
+        what="five short runs to finish naturally",
+    )
+    await _assert_tasks(supervisor, set(), what="after natural finishes")
+
+    # RUNNING: start and tick twice so every cell works at a non-zero sim_ms.
+    running_ids: list[UUID] = []
+    for index, command in enumerate(COMMANDS):
+        session_id = await _new_session(
+            app_pool,
+            scenario_id,
+            f"SYN-STATE-N{index}",
+            speed=INITIAL_SPEED["RUNNING"],
+            limits=limits,
+        )
+        cells[("RUNNING", command)] = session_id
+        await supervisor.start_session(session_id)
+        running_ids.append(session_id)
+    await _wait_until(
+        lambda: clock.pending_sleeps == len(running_ids), what="running cells sleeping"
+    )
+    for _ in range(2):
+        clock.advance(TICK_INTERVAL + EPS)
+        await _wait_until(
+            lambda: clock.pending_sleeps == len(running_ids), what="running cells ticked"
+        )
+
+    # OPERATOR_PAUSED: start, tick once, then pause through the real command.
+    paused_ids: list[UUID] = []
+    for index, command in enumerate(COMMANDS):
+        session_id = await _new_session(
+            app_pool,
+            scenario_id,
+            f"SYN-STATE-P{index}",
+            speed=INITIAL_SPEED["OPERATOR_PAUSED"],
+            limits=limits,
+        )
+        cells[("OPERATOR_PAUSED", command)] = session_id
+        await supervisor.start_session(session_id)
+        paused_ids.append(session_id)
+    await _wait_until(
+        lambda: clock.pending_sleeps == len(running_ids) + len(paused_ids),
+        what="pause candidates sleeping",
+    )
+    clock.advance(TICK_INTERVAL + EPS)
+    await _wait_until(
+        lambda: clock.pending_sleeps == len(running_ids) + len(paused_ids),
+        what="pause candidates ticked",
+    )
+    for session_id in paused_ids:
+        await supervisor.pause_session(session_id)
+    await _wait_until(
+        lambda: clock.pending_sleeps == len(running_ids), what="paused cells' tasks gone"
+    )
+
+    # CANCELLED: cancel a CREATED row (its cancel cell is the CREATED one above).
+    cancelled_ids: list[UUID] = []
+    for index, command in enumerate(COMMANDS):
+        session_id = await _new_session(
+            app_pool,
+            scenario_id,
+            f"SYN-STATE-C{index}",
+            speed=INITIAL_SPEED["CANCELLED"],
+            limits=limits,
+        )
+        cells[("CANCELLED", command)] = session_id
+        await supervisor.cancel_session(session_id)
+        cancelled_ids.append(session_id)
+
+    # CREATED: untouched rows.
+    for index, command in enumerate(COMMANDS):
+        session_id = await _new_session(
+            app_pool,
+            scenario_id,
+            f"SYN-STATE-X{index}",
+            speed=INITIAL_SPEED["CREATED"],
+            limits=limits,
+        )
+        cells[("CREATED", command)] = session_id
+
+    await _assert_tasks(supervisor, set(running_ids), what="after matrix setup")
+    return supervisor, cells
+
+
+async def _all_in_state(
+    owner: asyncpg.Connection, session_ids: Sequence[UUID], wanted: str
+) -> bool:
+    rows = await owner.fetch(
+        "SELECT runner_state FROM runner.runner_states WHERE session_id = ANY($1::uuid[])",
+        list(session_ids),
+    )
+    states = [str(row["runner_state"]) for row in rows]
+    return len(states) == len(session_ids) and all(state == wanted for state in states)
+
+
+@dataclass(frozen=True)
+class Outcome:
+    kind: str
+    state: str | None
+    allowed: tuple[str, ...] | None = None
+
+
+async def _invoke_command(
+    supervisor: RunnerSupervisor,
+    session_id: UUID,
+    command: str,
+    *,
+    new_speed: int | str | None = None,
+) -> Outcome:
+    try:
+        if command == "start":
+            result = await supervisor.start_session(session_id)
+            state = result.runner.state.value
+        elif command == "pause":
+            state = (await supervisor.pause_session(session_id)).state.value
+        elif command == "resume":
+            state = (await supervisor.resume_session(session_id)).state.value
+        elif command == "cancel":
+            state = (await supervisor.cancel_session(session_id)).state.value
+        elif command == "speed":
+            assert new_speed is not None
+            state = (await supervisor.set_speed(session_id, new_speed)).state.value
+        else:  # pragma: no cover - guarded by the parametrised table
+            raise AssertionError(f"unknown command {command!r}")
+    except SessionConflict as error:
+        return Outcome(CONFLICT, str(error.state), tuple(error.allowed))
+    return Outcome("ok", state)
+
+
+def _changed_fields(before: dict[str, Any], after: dict[str, Any]) -> dict[str, tuple[Any, Any]]:
+    return {key: (before[key], after[key]) for key in before if before[key] != after[key]}
+
+
+async def _check_cell(
+    supervisor: RunnerSupervisor,
+    owner: asyncpg.Connection,
+    session_id: UUID,
+    state: str,
+    command: str,
+    before: dict[str, Any],
+    *,
+    epoch: int,
+) -> str:
+    """Apply one command and check status, rows, events and payloads; returns next state."""
+
+    rule = _cell(state, command)
+    target = OTHER_SPEED[state] if command == "speed" else None
+    outcome = await _invoke_command(supervisor, session_id, command, new_speed=target)
+    after = await _full_state(owner, session_id)
+    where = f"{state} x {command}"
+
+    before_events = before["events"]
+    after_events = after["events"]
+    assert after_events[: len(before_events)] == before_events, f"{where}: history was rewritten"
+    delta = after_events[len(before_events) :]
+    _assert_contiguous_ids([event["event_id"] for event in after_events], context=where)
+    assert after["runner"][0]["runner_state"] == rule.next_state, (
+        f"{where}: state is {after['runner'][0]['runner_state']}, expected {rule.next_state}"
+    )
+    assert after["runner"][0]["last_event_id"] == after_events[-1]["event_id"], (
+        f"{where}: event cursor {after['runner'][0]['last_event_id']} != "
+        f"{after_events[-1]['event_id']}"
+    )
+
+    if rule.kind == CONFLICT:
+        assert outcome.kind == CONFLICT, f"{where}: expected a conflict, got {outcome}"
+        assert outcome.state == state, f"{where}: conflict names {outcome.state}, not {state}"
+        assert outcome.allowed == ALLOWED[state], (
+            f"{where}: allowed commands {outcome.allowed} != {ALLOWED[state]}"
+        )
+        assert delta == [], f"{where}: a conflict wrote events {[e['event_type'] for e in delta]}"
+        assert after == before, f"{where}: a conflict changed the session rows"
+        return state
+
+    assert outcome.kind == "ok", f"{where}: unexpected {outcome}"
+    assert outcome.state == rule.next_state, (
+        f"{where}: command reported {outcome.state}, expected {rule.next_state}"
+    )
+
+    if rule.kind == NOOP:
+        assert delta == [], f"{where}: a no-op wrote events {[e['event_type'] for e in delta]}"
+        assert after == before, f"{where}: a no-op changed the session rows"
+        # A repeated no-op must also stay exactly identical.
+        repeat = await _invoke_command(supervisor, session_id, command, new_speed=target)
+        assert repeat == outcome, f"{where}: repeated no-op answered {repeat}, not {outcome}"
+        assert await _full_state(owner, session_id) == before, (
+            f"{where}: a repeated no-op changed the session rows"
+        )
+        return state
+
+    # ---- a change: exactly one lifecycle event with the R12 payload ----------------
+    lifecycle = [event for event in delta if event["event_type"] in LIFECYCLE_EVENTS]
+    assert [event["event_type"] for event in lifecycle] == [rule.event], (
+        f"{where}: lifecycle events {[item['event_type'] for item in lifecycle]} != [{rule.event}]"
+    )
+    event = lifecycle[0]
+    assert event["event_type"] == rule.event
+    assert event["visibility"] == "ADMIN", f"{where}: {event['visibility']}"
+    assert event["schema_version"] == 1, f"{where}: schema version {event['schema_version']}"
+    assert event["recorded_at"], f"{where}: event has no recorded_at"
+    before_row = before["runner"][0]
+    after_row = after["runner"][0]
+    initial_speed = _json_speed(before_row["speed"])
+
+    if command == "start":
+        assert delta[0] is event, f"{where}: the start event is not the first new event"
+        assert event["payload"] == {"speed": initial_speed}, f"{where}: {event['payload']}"
+        assert event["sim_ms"] == 0, f"{where}: start sim_ms is {event['sim_ms']}"
+        assert len(after["checkpoint"]) == 1 and len(before["checkpoint"]) == 0, (
+            f"{where}: start did not create exactly one checkpoint"
+        )
+        assert len(after["telemetry"]) == len(before["telemetry"]) + 1, (
+            f"{where}: start did not write exactly one t=0 telemetry sample"
+        )
+        for table in (
+            "findings",
+            "transitions",
+            "summary",
+            "truth",
+            "config",
+            "session",
+            "vehicle",
+        ):
+            assert after[table] == before[table], f"{where}: start changed {table}"
+        assert after_row["runner_state"] == "RUNNING"
+        assert after_row["owner_epoch"] == epoch, f"{where}: owner epoch {after_row['owner_epoch']}"
+        assert after_row["sim_ms"] == 0
+        assert after_row["pause_reason"] is None
+        assert after_row["stop_reason"] is None
+        assert after_row["started_at"] is not None and after_row["finished_at"] is None
+        assert after_row["speed"] == before_row["speed"]
+        assert after_row["last_event_id"] == before_row["last_event_id"] + len(delta)
+    else:
+        assert len(delta) == 1, (
+            f"{where}: expected exactly one event for the change, got "
+            f"{[e['event_type'] for e in delta]}"
+        )
+        assert event["sim_ms"] == before_row["sim_ms"], (
+            f"{where}: command event sim_ms {event['sim_ms']} moved the clock"
+        )
+        if command == "speed":
+            assert event["payload"] == {
+                "old_speed": initial_speed,
+                "new_speed": target,
+            }, f"{where}: {event['payload']}"
+        elif command == "pause":
+            assert event["payload"] == {"reason": "OPERATOR"}, f"{where}: {event['payload']}"
+        elif command == "resume":
+            assert event["payload"] == {"speed": initial_speed}, f"{where}: {event['payload']}"
+        elif command == "cancel":
+            assert event["payload"] == {}, f"{where}: {event['payload']}"
+
+        # Pause, resume, cancel and speed may not touch simulation data or the vehicle.
+        for table in (
+            "checkpoint",
+            "telemetry",
+            "findings",
+            "transitions",
+            "summary",
+            "truth",
+            "config",
+            "session",
+            "vehicle",
+        ):
+            assert after[table] == before[table], f"{where}: {command} changed {table}"
+        diff = _changed_fields(before_row, after_row)
+
+        if command == "pause":
+            assert set(diff) == {"runner_state", "pause_reason", "last_event_id"}, (where, diff)
+            assert after_row["runner_state"] == "OPERATOR_PAUSED"
+            assert after_row["pause_reason"] == "OPERATOR"
+            assert after_row["last_event_id"] == before_row["last_event_id"] + 1
+        elif command == "resume":
+            assert set(diff) == {"runner_state", "pause_reason", "last_event_id"}, (where, diff)
+            assert after_row["runner_state"] == "RUNNING"
+            assert after_row["pause_reason"] is None
+            assert after_row["owner_epoch"] == epoch
+            assert after_row["last_event_id"] == before_row["last_event_id"] + 1
+        elif command == "cancel":
+            assert set(diff) <= {
+                "runner_state",
+                "pause_reason",
+                "stop_reason",
+                "finished_at",
+                "last_event_id",
+            }, (where, diff)
+            assert after_row["runner_state"] == "CANCELLED"
+            assert after_row["stop_reason"] == "CANCELLED"
+            assert after_row["pause_reason"] is None
+            assert after_row["finished_at"] is not None
+            assert after_row["last_event_id"] == before_row["last_event_id"] + 1
+            assert after_row["sim_ms"] == before_row["sim_ms"]
+            assert after_row["speed"] == before_row["speed"]
+            assert after_row["started_at"] == before_row["started_at"]
+        elif command == "speed":
+            assert set(diff) == {"speed", "last_event_id"}, (where, diff)
+            assert _json_speed(after_row["speed"]) == target
+            assert after_row["last_event_id"] == before_row["last_event_id"] + 1
+
+    # Every changed command must be a no-op when repeated (start -> RUNNING start,
+    # pause -> paused pause, resume -> RUNNING resume, cancel -> CANCELLED cancel,
+    # speed -> same speed again).
+    repeat = await _invoke_command(supervisor, session_id, command, new_speed=target)
+    assert repeat.kind == "ok" and repeat.state == rule.next_state, (
+        f"{where}: repeated {command} answered {repeat}, expected a {rule.next_state} no-op"
+    )
+    assert await _full_state(owner, session_id) == after, (
+        f"{where}: a repeated {command} changed the session rows"
+    )
+    return rule.next_state
+
+
+def test_state_table_every_cell_status_rows_events_and_tasks(
+    control_urls: DatabaseUrls,
+) -> None:
+    async def scenario() -> None:
+        app_pool, tech_pool = _pools(control_urls)
+        clock = ManualClock()
+        supervisor: RunnerSupervisor | None = None
+        try:
+            async with connected(control_urls.owner_dsn) as owner:
+                scenario_id = await _scenario_id(owner)
+                supervisor, cells = await _build_state_matrix(
+                    app_pool, tech_pool, owner, scenario_id, clock, MATRIX_LIMITS
+                )
+                epoch = supervisor.epoch
+                before = {
+                    session_id: await _full_state(owner, session_id)
+                    for session_id in cells.values()
+                }
+                expected_running = {
+                    session_id for (state, _), session_id in cells.items() if state == "RUNNING"
+                }
+                await _assert_tasks(supervisor, expected_running, what="before any cell")
+
+                for state in STATES:
+                    for command in COMMANDS:
+                        session_id = cells[(state, command)]
+                        rule = _cell(state, command)
+                        next_state = await _check_cell(
+                            supervisor,
+                            owner,
+                            session_id,
+                            state,
+                            command,
+                            before[session_id],
+                            epoch=epoch,
+                        )
+                        assert next_state == rule.next_state
+                        if next_state == "RUNNING":
+                            expected_running.add(session_id)
+                        else:
+                            expected_running.discard(session_id)
+                        await _assert_tasks(
+                            supervisor, expected_running, what=f"after {state} x {command}"
+                        )
+
+                # The 30 cells ended in the table's final states; cancel everything
+                # still RUNNING so no task survives the table.
+                for session_id in list(expected_running):
+                    await supervisor.cancel_session(session_id)
+                expected_running.clear()
+                await _assert_tasks(supervisor, set(), what="after cleaning the table")
+                assert supervisor._tasks == {}
+        finally:
+            if supervisor is not None:
+                await supervisor.stop()
+            await app_pool.dispose()
+            await tech_pool.dispose()
+
+    asyncio.run(scenario())
+
+
+# --------------------------------------------------------------------------------------
+# HTTP error envelopes on the shared API server: 409 details and 422 for bad speeds
+# --------------------------------------------------------------------------------------
+
+SIMULATION_WORDS = (
+    "scenario",
+    "seed",
+    "telemetry",
+    "stage",
+    "transition",
+    "finding",
+    "installed",
+    "SYN-1.4.0",
+    "SYN-1.5.0",
+    "DOWNLOADING",
+    "VERIFYING",
+    "COMPLETED",
+)
+
+# 409 cases of the A table other than RUNNING (which accepts all five commands).  The
+# terminal rows also refuse the speed that is already stored.
+API_CONFLICTS: dict[str, list[tuple[str, int | str | None]]] = {
+    "CREATED": [("pause", None), ("resume", None)],
+    "OPERATOR_PAUSED": [("start", None)],
+    "RESTART_PAUSED": [("start", None)],
+    "FINISHED": [
+        ("start", None),
+        ("pause", None),
+        ("resume", None),
+        ("cancel", None),
+        ("speed", 1),
+        ("speed", 30),
+    ],
+    "CANCELLED": [
+        ("start", None),
+        ("pause", None),
+        ("resume", None),
+        ("speed", 1),
+        ("speed", 30),
+    ],
+}
+INVALID_SPEEDS: tuple[object, ...] = (7, "fast", True, 0, 2.5)
+
+
+def _run(coroutine: Any) -> Any:
+    return asyncio.run(coroutine)
+
+
+def _sql(urls: DatabaseUrls, statement: str, *args: object) -> None:
+    async def run() -> None:
+        async with connected(urls.owner_dsn) as connection:
+            await connection.execute(statement, *args)
+
+    _run(run())
+
+
+def _stored_state(urls: DatabaseUrls, session_id: str | UUID) -> dict[str, Any]:
+    async def run() -> dict[str, Any]:
+        async with connected(urls.owner_dsn) as connection:
+            return await _full_state(connection, UUID(str(session_id)))
+
+    return _run(run())
+
+
+def _ownership_epoch(urls: DatabaseUrls) -> int:
+    async def run() -> int:
+        async with connected(urls.owner_dsn) as connection:
+            return int(await connection.fetchval("SELECT epoch FROM runner.runner_ownership"))
+
+    return _run(run())
+
+
+def _api_create_session(client: httpx.Client, *, speed: int | str = 1) -> dict[str, Any]:
+    vehicle = support.create_vehicle(client)
+    scenario = support.scenario_id_by_slug(client, "healthy")
+    return support.create_session(client, vehicle["id"], scenario, speed=speed)
+
+
+def _control_request(
+    client: httpx.Client,
+    session_id: str,
+    command: str,
+    *,
+    speed: int | str | None = None,
+) -> httpx.Response:
+    if command == "speed":
+        return client.patch(f"/sessions/{session_id}/speed", json={"speed": speed})
+    return client.post(f"/sessions/{session_id}/{command}")
+
+
+def _wait_for_api_state(
+    client: httpx.Client, session_id: str, wanted: str, *, timeout: float = 20.0
+) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    last: dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        response = client.get(f"/sessions/{session_id}")
+        assert response.status_code == 200, response.text[:300]
+        last = response.json()
+        if last["runner_state"] == wanted:
+            return last
+        time.sleep(0.03)
+    raise AssertionError(f"session {session_id} did not reach {wanted}: {last}")
+
+
+def _api_start_running(client: httpx.Client, *, speed: int | str = 1) -> str:
+    session = _api_create_session(client, speed=speed)
+    response = client.post(f"/sessions/{session['id']}/start")
+    assert response.status_code == 200, response.text[:500]
+    _wait_for_api_state(client, session["id"], "RUNNING")
+    return str(session["id"])
+
+
+def _api_state_sessions(client: httpx.Client, urls: DatabaseUrls) -> dict[str, str]:
+    """One fresh session in each of the six runner states, via the real API."""
+
+    states: dict[str, str] = {}
+    states["CREATED"] = str(_api_create_session(client)["id"])
+    states["RUNNING"] = _api_start_running(client)
+
+    paused = _api_create_session(client)
+    started = client.post(f"/sessions/{paused['id']}/start")
+    assert started.status_code == 200, started.text[:500]
+    _wait_for_api_state(client, paused["id"], "RUNNING")
+    stopped = client.post(f"/sessions/{paused['id']}/pause")
+    assert stopped.status_code == 200, stopped.text[:500]
+    _wait_for_api_state(client, paused["id"], "OPERATOR_PAUSED")
+    states["OPERATOR_PAUSED"] = str(paused["id"])
+
+    restart = _api_create_session(client)
+    started = client.post(f"/sessions/{restart['id']}/start")
+    assert started.status_code == 200, started.text[:500]
+    _wait_for_api_state(client, restart["id"], "RUNNING")
+    stopped = client.post(f"/sessions/{restart['id']}/pause")
+    assert stopped.status_code == 200, stopped.text[:500]
+    _wait_for_api_state(client, restart["id"], "OPERATOR_PAUSED")
+    _sql(
+        urls,
+        "UPDATE runner.runner_states SET runner_state = 'RESTART_PAUSED', "
+        "pause_reason = 'TEST_RESTART' WHERE session_id = $1",
+        UUID(restart["id"]),
+    )
+    _wait_for_api_state(client, restart["id"], "RESTART_PAUSED")
+    states["RESTART_PAUSED"] = str(restart["id"])
+
+    finished = _api_create_session(client)
+    started = client.post(f"/sessions/{finished['id']}/start")
+    assert started.status_code == 200, started.text[:500]
+    _wait_for_api_state(client, finished["id"], "RUNNING")
+    _sql(
+        urls,
+        "UPDATE runner.runner_states SET runner_state = 'FINISHED', "
+        "stop_reason = 'TEST_FINISHED', finished_at = now(), pause_reason = NULL "
+        "WHERE session_id = $1",
+        UUID(finished["id"]),
+    )
+    _wait_for_api_state(client, finished["id"], "FINISHED")
+    states["FINISHED"] = str(finished["id"])
+
+    cancelled = _api_create_session(client)
+    response = client.post(f"/sessions/{cancelled['id']}/cancel")
+    assert response.status_code == 200, response.text[:500]
+    _wait_for_api_state(client, cancelled["id"], "CANCELLED")
+    states["CANCELLED"] = str(cancelled["id"])
+    return states
+
+
+def test_api_conflict_envelopes_name_state_and_allowed_commands_only(
+    api_client: httpx.Client, db_urls: DatabaseUrls
+) -> None:
+    states = _api_state_sessions(api_client, db_urls)
+    for state, cases in API_CONFLICTS.items():
+        session_id = states[state]
+        before = _stored_state(db_urls, session_id)
+        for command, speed in cases:
+            response = _control_request(api_client, session_id, command, speed=speed)
+            body = assert_error(response, 409, "CONFLICT", forbidden=SIMULATION_WORDS)
+            allowed = list(ALLOWED[state])
+            assert body["details"] == {
+                "state": state,
+                "allowed": allowed,
+                "allowed_commands": allowed,
+            }, (state, command, body["details"])
+            if allowed:
+                expected_message = (
+                    f"The session is {state}. Allowed commands: {', '.join(allowed)}."
+                )
+            else:
+                expected_message = f"The session is {state}. No commands are allowed."
+            assert body["message"] == expected_message, (state, command, body["message"])
+            assert _stored_state(db_urls, session_id) == before, (
+                f"409 for {state} x {command} changed the session rows"
+            )
+
+
+def test_api_rejects_unsupported_speed_in_every_state_including_terminal(
+    api_client: httpx.Client, db_urls: DatabaseUrls
+) -> None:
+    states = _api_state_sessions(api_client, db_urls)
+    for state, session_id in states.items():
+        if state == "RUNNING":
+            before_row = _run(_runner_row_for(db_urls, UUID(session_id)))
+            before_speed_changes = _count_events(db_urls, UUID(session_id), "SPEED_CHANGED")
+        else:
+            before = _stored_state(db_urls, session_id)
+        for invalid in INVALID_SPEEDS:
+            response = api_client.patch(f"/sessions/{session_id}/speed", json={"speed": invalid})
+            body = assert_error(response, 422, "VALIDATION_ERROR", forbidden=SIMULATION_WORDS)
+            assert body["details"] is not None  # the envelope always carries details
+        if state == "RUNNING":
+            after_row = _run(_runner_row_for(db_urls, UUID(session_id)))
+            assert after_row["speed"] == before_row["speed"], (
+                "an invalid speed changed the stored speed of a RUNNING session"
+            )
+            assert after_row["runner_state"] == "RUNNING"
+            assert (
+                _count_events(db_urls, UUID(session_id), "SPEED_CHANGED") == before_speed_changes
+            ), "an invalid speed wrote SPEED_CHANGED"
+        else:
+            assert _stored_state(db_urls, session_id) == before, (
+                f"an invalid speed changed the rows of a {state} session"
+            )
+
+
+async def _runner_row_for(urls: DatabaseUrls, session_id: UUID) -> dict[str, Any]:
+    async with connected(urls.owner_dsn) as connection:
+        return await _runner_row(connection, session_id)
+
+
+def _count_events(urls: DatabaseUrls, session_id: UUID, event_type: str) -> int:
+    async def run() -> int:
+        async with connected(urls.owner_dsn) as connection:
+            value = await connection.fetchval(
+                "SELECT count(*) FROM runner.session_events "
+                "WHERE session_id = $1 AND event_type = $2",
+                session_id,
+                event_type,
+            )
+            return int(value)
+
+    return _run(run())
+
+
+# --------------------------------------------------------------------------------------
+# Ownership loss: every command is a 503 and changes nothing
+# --------------------------------------------------------------------------------------
+
+
+async def _take_over_once(urls: DatabaseUrls) -> int:
+    pool = ApplicationPool(urls.app.render_as_string(hide_password=False))
+    try:
+        return await take_over(pool, RestartReason.BACKEND_RESTART)
+    finally:
+        await pool.dispose()
+
+
+def test_api_commands_after_another_owner_took_over_are_503_and_change_nothing(
+    control_urls: DatabaseUrls, tmp_path: Path
+) -> None:
+    server = support.start_api_server(control_urls, tmp_path / "lost-owner.log")
+    try:
+        with httpx.Client(base_url=server.api_url, timeout=30.0) as client:
+            created = str(_api_create_session(client)["id"])
+            running_pause = _api_start_running(client)
+            running_cancel = _api_start_running(client)
+            running_speed = _api_start_running(client)
+            paused_resume = _api_start_running(client)
+            stopped = client.post(f"/sessions/{paused_resume}/pause")
+            assert stopped.status_code == 200, stopped.text[:500]
+            _wait_for_api_state(client, paused_resume, "OPERATOR_PAUSED")
+
+            old_epoch = _ownership_epoch(control_urls)
+            new_epoch = _run(_take_over_once(control_urls))
+            assert new_epoch == old_epoch + 1
+
+            after_takeover = {
+                name: client.get(f"/sessions/{session_id}").json()["runner_state"]
+                for name, session_id in {
+                    "created": created,
+                    "running_pause": running_pause,
+                    "running_cancel": running_cancel,
+                    "running_speed": running_speed,
+                    "paused_resume": paused_resume,
+                }.items()
+            }
+            assert after_takeover == {
+                "created": "CREATED",
+                "running_pause": "RESTART_PAUSED",
+                "running_cancel": "RESTART_PAUSED",
+                "running_speed": "RESTART_PAUSED",
+                "paused_resume": "OPERATOR_PAUSED",
+            }, after_takeover
+
+            targets = (
+                ("start", created, "CREATED", None),
+                ("pause", running_pause, "RESTART_PAUSED", None),
+                ("resume", paused_resume, "OPERATOR_PAUSED", None),
+                ("cancel", running_cancel, "RESTART_PAUSED", None),
+                ("speed", running_speed, "RESTART_PAUSED", 60),
+            )
+            for command, session_id, expected_state, new_speed in targets:
+                before = _stored_state(control_urls, session_id)
+                response = _control_request(client, session_id, command, speed=new_speed)
+                assert_error(response, 503, "DATABASE_UNAVAILABLE")
+                after = _stored_state(control_urls, session_id)
+                assert after == before, (
+                    f"the old owner's {command} changed session {session_id} after "
+                    "another owner took over"
+                )
+                row = _run(_runner_row_for(control_urls, UUID(session_id)))
+                assert row["runner_state"] == expected_state, (command, row)
+                expected_epoch = {
+                    "CREATED": 0,
+                    "OPERATOR_PAUSED": old_epoch,
+                    "RESTART_PAUSED": new_epoch,
+                }[expected_state]
+                assert row["owner_epoch"] == expected_epoch, (command, row)
+            assert _ownership_epoch(control_urls) == new_epoch
+    finally:
+        server.stop()
+
+
+# --------------------------------------------------------------------------------------
+# A damaged event cursor: cancel still works, speed is a conflict, one log line
+# --------------------------------------------------------------------------------------
+
+
+def test_damaged_event_log_is_cancelled_without_an_event_and_speed_conflicts(
+    control_urls: DatabaseUrls, capsys: pytest.CaptureFixture[str]
+) -> None:
+    async def scenario() -> None:
+        app_pool, tech_pool = _pools(control_urls)
+        clock = ManualClock()
+        supervisor = RunnerSupervisor(app_pool, tech_pool, limits=MATRIX_LIMITS, clock=clock)
+        await supervisor.start()
+        await _ready(supervisor)
+        try:
+            async with connected(control_urls.owner_dsn) as owner:
+                scenario_id = await _scenario_id(owner)
+                session_id = await _new_session(
+                    app_pool, scenario_id, "SYN-DAMAGED", speed=SPEED, limits=MATRIX_LIMITS
+                )
+                await supervisor.start_session(session_id)
+                await _wait_until(
+                    lambda: clock.pending_sleeps == 1, what="damaged candidate sleeping"
+                )
+                clock.advance(TICK_INTERVAL + EPS)
+                await _wait_until(
+                    lambda: clock.pending_sleeps == 1, what="damaged candidate ticked"
+                )
+                before = await _full_state(owner, session_id)
+                assert len(before["events"]) >= 4
+                # The cursor no longer names a contiguous 1..n log: R11 STATE_UNREADABLE.
+                await owner.execute(
+                    "UPDATE runner.runner_states SET last_event_id = 1 WHERE session_id = $1",
+                    session_id,
+                )
+                damaged = await _full_state(owner, session_id)
+                assert damaged["runner"][0]["last_event_id"] == 1
+                assert damaged["runner"][0]["sim_ms"] == 1000
+                assert not [
+                    line
+                    for line in capsys.readouterr().err.splitlines()
+                    if line.startswith("runner: cancelled ")
+                ]
+
+                pause = await _invoke_command(supervisor, session_id, "pause")
+                assert pause.kind == CONFLICT and pause.state == "RUNNING"
+                assert pause.allowed == ("cancel",), pause
+                assert await _full_state(owner, session_id) == damaged
+
+                speed = await _invoke_command(supervisor, session_id, "speed", new_speed=30)
+                assert speed.kind == CONFLICT and speed.state == "RUNNING"
+                assert speed.allowed == ("cancel",), speed
+                assert await _full_state(owner, session_id) == damaged
+
+                cancelled = await _invoke_command(supervisor, session_id, "cancel")
+                assert cancelled.kind == "ok" and cancelled.state == "CANCELLED"
+                after = await _full_state(owner, session_id)
+
+                # No event number may be written into a log whose numbers do not fit.
+                assert after["events"] == damaged["events"]
+                assert after["runner"][0]["last_event_id"] == 1
+                assert after["runner"][0]["runner_state"] == "CANCELLED"
+                assert after["runner"][0]["stop_reason"] == "CANCELLED"
+                assert after["runner"][0]["pause_reason"] is None
+                assert after["runner"][0]["finished_at"] is not None
+                assert after["runner"][0]["sim_ms"] == damaged["runner"][0]["sim_ms"]
+                assert after["runner"][0]["owner_epoch"] == damaged["runner"][0]["owner_epoch"]
+                for table in (
+                    "checkpoint",
+                    "telemetry",
+                    "findings",
+                    "transitions",
+                    "summary",
+                    "truth",
+                    "config",
+                    "session",
+                    "vehicle",
+                ):
+                    assert after[table] == damaged[table], table
+                assert await _full_state(owner, session_id) == after
+
+                repeated = await _invoke_command(supervisor, session_id, "cancel")
+                assert repeated.kind == "ok" and repeated.state == "CANCELLED"
+                assert await _full_state(owner, session_id) == after
+                await _assert_tasks(supervisor, set(), what="after damaged cancel")
+
+                # A CREATED session whose cursor does not fit its log must be a safe
+                # 409 too, never an event-id collision/500 on start.
+                created_id = await _new_session(
+                    app_pool,
+                    scenario_id,
+                    "SYN-DAMAGED-CREATED",
+                    speed=SPEED,
+                    limits=MATRIX_LIMITS,
+                )
+                await owner.execute(
+                    "UPDATE runner.runner_states SET last_event_id = 0 WHERE session_id = $1",
+                    created_id,
+                )
+                created_damaged = await _full_state(owner, created_id)
+                started = await _invoke_command(supervisor, created_id, "start")
+                assert started.kind == CONFLICT and started.state == "CREATED", started
+                assert started.allowed == ("cancel",), started
+                assert await _full_state(owner, created_id) == created_damaged
+                bad_speed = await _invoke_command(supervisor, created_id, "speed", new_speed=30)
+                assert bad_speed.kind == CONFLICT and bad_speed.state == "CREATED", bad_speed
+                assert bad_speed.allowed == ("cancel",), bad_speed
+                assert await _full_state(owner, created_id) == created_damaged
+                await _assert_tasks(supervisor, set(), what="after damaged start conflict")
+        finally:
+            await supervisor.stop()
+            await app_pool.dispose()
+            await tech_pool.dispose()
+
+    asyncio.run(scenario())
+
+    captured = capsys.readouterr()
+    cancelled_lines = [
+        line for line in captured.err.splitlines() if line.startswith("runner: cancelled ")
+    ]
+    assert len(cancelled_lines) == 1, captured.err
+    line = cancelled_lines[0]
+    assert "reason=STATE_UNREADABLE" in line, line
+    # The one log line names the session and the simulated second, nothing private.
+    assert "session_id=" in line and "sim_ms=1000" in line, line
+    assert "task failed" not in captured.err, captured.err
+
+
+# --------------------------------------------------------------------------------------
+# Live-session cap: a no-op start or resume of a RUNNING session is not a 429
+# --------------------------------------------------------------------------------------
+
+
+def test_noop_start_and_resume_at_live_limit_are_not_429(
+    control_urls: DatabaseUrls,
+) -> None:
+    limits = Limits(max_live_sessions=1, max_sessions=100)
+
+    async def scenario() -> None:
+        app_pool, tech_pool = _pools(control_urls)
+        clock = ManualClock()
+        supervisor = RunnerSupervisor(app_pool, tech_pool, limits=limits, clock=clock)
+        await supervisor.start()
+        await _ready(supervisor)
+        try:
+            async with connected(control_urls.owner_dsn) as owner:
+                scenario_id = await _scenario_id(owner)
+                a = await _new_session(
+                    app_pool, scenario_id, "SYN-CAP-A", speed=SPEED, limits=limits
+                )
+                b = await _new_session(
+                    app_pool, scenario_id, "SYN-CAP-B", speed=SPEED, limits=limits
+                )
+                c = await _new_session(
+                    app_pool, scenario_id, "SYN-CAP-C", speed=SPEED, limits=limits
+                )
+
+                await supervisor.start_session(a)
+                await _assert_tasks(supervisor, {a}, what="A running at the cap")
+                a_running = await _full_state(owner, a)
+
+                # At the cap, start/resume of the RUNNING session is an unchanged 200.
+                noop_start = await supervisor.start_session(a)
+                assert noop_start.runtime is None
+                assert noop_start.runner.state is RunnerStatus.RUNNING
+                assert await _full_state(owner, a) == a_running
+                noop_resume = await supervisor.resume_session(a)
+                assert noop_resume.state is RunnerStatus.RUNNING
+                assert await _full_state(owner, a) == a_running
+                await _assert_tasks(supervisor, {a}, what="no-op start/resume at cap")
+
+                # A real start at the cap is a 429 naming limit, current and action.
+                b_created = await _full_state(owner, b)
+                with pytest.raises(LimitExceeded) as start_error:
+                    await supervisor.start_session(b)
+                error = start_error.value
+                assert error.limit == "live_sessions"
+                assert error.limit_value == 1 and error.current == 1
+                assert "Pause or cancel" in error.action
+                assert await _full_state(owner, b) == b_created
+                await _assert_tasks(supervisor, {a}, what="after refused start at cap")
+
+                # Pausing A frees the one live slot; resuming it fills it again.
+                await supervisor.pause_session(a)
+                await _assert_tasks(supervisor, set(), what="A paused")
+                resumed = await supervisor.resume_session(a)
+                assert resumed.state is RunnerStatus.RUNNING
+                await _assert_tasks(supervisor, {a}, what="A resumed")
+
+                # Pause A and start B: the cap is full with B, and resuming A is 429.
+                await supervisor.pause_session(a)
+                await supervisor.start_session(b)
+                await _assert_tasks(supervisor, {b}, what="B running at the cap")
+                a_paused = await _full_state(owner, a)
+                b_running = await _full_state(owner, b)
+                with pytest.raises(LimitExceeded) as resume_error:
+                    await supervisor.resume_session(a)
+                error = resume_error.value
+                assert error.limit == "live_sessions"
+                assert error.limit_value == 1 and error.current == 1
+                assert await _full_state(owner, a) == a_paused
+                await _assert_tasks(supervisor, {b}, what="after refused resume at cap")
+
+                # A no-op resume and a no-op start of the live B are still 200.
+                live_resume = await supervisor.resume_session(b)
+                assert live_resume.state is RunnerStatus.RUNNING
+                assert await _full_state(owner, b) == b_running
+                live_start = await supervisor.start_session(b)
+                assert live_start.runtime is None
+                assert live_start.runner.state is RunnerStatus.RUNNING
+                assert await _full_state(owner, b) == b_running
+                await _assert_tasks(supervisor, {b}, what="no-op resume/start at cap")
+
+                # A real start of another row is still refused.
+                c_created = await _full_state(owner, c)
+                with pytest.raises(LimitExceeded):
+                    await supervisor.start_session(c)
+                assert await _full_state(owner, c) == c_created
+                await _assert_tasks(supervisor, {b}, what="after refused start C")
+        finally:
+            await supervisor.stop()
+            await app_pool.dispose()
+            await tech_pool.dispose()
+
+    asyncio.run(scenario())
+
+
+# --------------------------------------------------------------------------------------
+# Race harness: 200 repetitions, each checked against a small serial model
+# --------------------------------------------------------------------------------------
+
+RACE_REPETITIONS = 200
+
+
+@contextlib.asynccontextmanager
+async def _supervised(
+    urls: DatabaseUrls, *, limits: Limits, clock: ManualClock | None = None
+) -> AsyncIterator[tuple[RunnerSupervisor, ApplicationPool, TechnicianPool, ManualClock]]:
+    app_pool, tech_pool = _pools(urls)
+    clock = clock or ManualClock()
+    supervisor = RunnerSupervisor(app_pool, tech_pool, limits=limits, clock=clock)
+    try:
+        await supervisor.start()
+        await _ready(supervisor)
+        yield supervisor, app_pool, tech_pool, clock
+    finally:
+        await supervisor.stop()
+        await app_pool.dispose()
+        await tech_pool.dispose()
+
+
+async def _events_full(owner: asyncpg.Connection, session_id: UUID) -> list[dict[str, Any]]:
+    rows = await owner.fetch(
+        "SELECT event_id, sim_ms, event_type, visibility, schema_version, payload, recorded_at "
+        "FROM runner.session_events WHERE session_id = $1 ORDER BY event_id",
+        session_id,
+    )
+    events: list[dict[str, Any]] = []
+    for row in rows:
+        event = dict(row)
+        payload = event["payload"]
+        event["payload"] = json.loads(payload) if isinstance(payload, str) else payload
+        events.append(event)
+    return events
+
+
+async def _trace(owner: asyncpg.Connection, session_id: UUID) -> dict[str, Any]:
+    """The part of a session a race is judged by, in two reads.
+
+    ``session_state`` is one round trip for the runner row, truth and counters; the
+    separate event read keeps the full payload and recorded_at for the event checks.
+    """
+
+    state = await session_state(owner, session_id)
+    return {
+        "runner": state["runner"],
+        "events": await _events_full(owner, session_id),
+        "truth": state["truth"],
+        "telemetry": int(state["telemetry_count"]),
+    }
+
+
+def _delta(before: dict[str, Any], after: dict[str, Any]) -> list[dict[str, Any]]:
+    return after["events"][len(before["events"]) :]
+
+
+def _lifecycle(delta: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [event for event in delta if event["event_type"] in LIFECYCLE_EVENTS]
+
+
+def _terminal_events(events: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [event for event in events if event["event_type"] in TERMINAL_EVENTS]
+
+
+def _assert_append_only(before: dict[str, Any], after: dict[str, Any], where: str) -> None:
+    assert after["events"][: len(before["events"])] == before["events"], (
+        f"{where}: the event history was rewritten"
+    )
+    _assert_contiguous_ids([event["event_id"] for event in after["events"]], context=where)
+    assert after["runner"]["last_event_id"] == after["events"][-1]["event_id"], (
+        f"{where}: event cursor {after['runner']['last_event_id']} != "
+        f"{after['events'][-1]['event_id']}"
+    )
+
+
+def _assert_event(
+    event: dict[str, Any], kind: str, sim_ms: int, payload: dict[str, Any], where: str
+) -> None:
+    assert event["event_type"] == kind, f"{where}: {event['event_type']} != {kind}"
+    assert event["sim_ms"] == sim_ms, f"{where}: sim_ms {event['sim_ms']} != {sim_ms}"
+    assert event["payload"] == payload, f"{where}: payload {event['payload']} != {payload}"
+    assert event["visibility"] == "ADMIN", f"{where}: visibility {event['visibility']}"
+    assert event["recorded_at"] is not None, f"{where}: recorded_at is missing"
+
+
+def _event_types(events: Sequence[dict[str, Any]]) -> list[str]:
+    return [event["event_type"] for event in events]
+
+
+async def _delayed_control(
+    delay: float,
+    supervisor: RunnerSupervisor,
+    session_id: UUID,
+    command: str,
+    *,
+    new_speed: int | str | None = None,
+) -> Outcome:
+    if delay > 0:
+        await asyncio.sleep(delay)
+    return await _invoke_command(supervisor, session_id, command, new_speed=new_speed)
+
+
+async def _delayed_advance(delay: float, clock: ManualClock, interval: float) -> None:
+    if delay > 0:
+        await asyncio.sleep(delay)
+    clock.advance(interval + EPS)
+
+
+async def _drive_ticks(clock: ManualClock, count: int) -> None:
+    """Advance the manual clock one tick at a time, waiting for each commit to land."""
+
+    for index in range(count):
+        await _wait_until(
+            lambda: clock.pending_sleeps >= 1, what=f"tick {index + 1}: task sleeping"
+        )
+        clock.advance(TICK_INTERVAL + EPS)
+        await _wait_until(
+            lambda: clock.pending_sleeps >= 1, what=f"tick {index + 1}: tick committed"
+        )
+
+
+async def _start_short_session(
+    owner: asyncpg.Connection,
+    app_pool: ApplicationPool,
+    supervisor: RunnerSupervisor,
+    clock: ManualClock,
+    scenario_id: UUID,
+    code: str,
+    *,
+    ticks: int,
+    limits: Limits,
+    vehicle_id: UUID | None = None,
+) -> UUID:
+    session_id = await _new_session(
+        app_pool, scenario_id, code, speed=SPEED, limits=limits, vehicle_id=vehicle_id
+    )
+    await _shorten_config(owner, session_id, ticks)
+    await supervisor.start_session(session_id)
+    await _wait_until(lambda: clock.pending_sleeps == 1, what=f"{code}: first wait before a tick")
+    return session_id
+
+
+async def _drive_to_sim(
+    clock: ManualClock,
+    owner: asyncpg.Connection,
+    session_id: UUID,
+    target_sim_ms: int,
+) -> None:
+    row = await _runner_row(owner, session_id)
+    assert row["runner_state"] == "RUNNING" and row["sim_ms"] == 0, row
+    assert target_sim_ms % 1000 == 0
+    await _drive_ticks(clock, target_sim_ms // 1000)
+    row = await _runner_row(owner, session_id)
+    assert row["runner_state"] == "RUNNING", row
+    assert row["sim_ms"] == target_sim_ms, row
+    await _wait_until(
+        lambda: clock.pending_sleeps == 1, what=f"{session_id}: waiting at {target_sim_ms}"
+    )
+
+
+# ---- start / start --------------------------------------------------------------------
+
+
+def test_race_start_start_200(control_urls: DatabaseUrls) -> None:
+    """Two starts race on one CREATED row: one SESSION_STARTED, one task, no tick."""
+
+    async def scenario() -> None:
+        async with (
+            _supervised(control_urls, limits=RACE_LIMITS) as (
+                supervisor,
+                app_pool,
+                _tech,
+                _clock,
+            ),
+            connected(control_urls.owner_dsn) as owner,
+        ):
+            scenario_id = await _scenario_id(owner)
+            rng = random.Random(1201)
+            vehicles = await _precreate_vehicles(
+                app_pool, [f"SYN-RACE-SS-{i:03d}" for i in range(RACE_REPETITIONS)]
+            )
+            for rep in range(RACE_REPETITIONS):
+                where = f"start/start rep {rep}"
+                code = f"SYN-RACE-SS-{rep:03d}"
+                session_id = await _new_session(
+                    app_pool,
+                    scenario_id,
+                    code,
+                    speed=SPEED,
+                    limits=RACE_LIMITS,
+                    vehicle_id=vehicles[code],
+                )
+                before = await _trace(owner, session_id)
+                assert before["runner"]["runner_state"] == "CREATED"
+                outcomes = await asyncio.gather(
+                    _delayed_control(rng.uniform(0, 0.004), supervisor, session_id, "start"),
+                    _delayed_control(rng.uniform(0, 0.004), supervisor, session_id, "start"),
+                )
+                after = await _trace(owner, session_id)
+
+                # Serial model: [start, start] -> both collect the same one change.
+                assert outcomes == [
+                    Outcome("ok", "RUNNING"),
+                    Outcome("ok", "RUNNING"),
+                ], (where, outcomes)
+                assert after["runner"]["runner_state"] == "RUNNING", where
+                assert after["runner"]["sim_ms"] == 0, where
+                assert after["runner"]["owner_epoch"] == supervisor.epoch, where
+                _assert_append_only(before, after, where)
+                delta = _delta(before, after)
+                assert _event_types(delta) == [
+                    "SESSION_STARTED",
+                    "TELEMETRY_RECEIVED",
+                ], (where, _event_types(delta))
+                _assert_event(delta[0], "SESSION_STARTED", 0, {"speed": SPEED}, where)
+                assert _event_types(_lifecycle(after["events"])) == [
+                    "SESSION_CREATED",
+                    "SESSION_STARTED",
+                ], (where, _event_types(after["events"]))
+                assert _terminal_events(after["events"]) == [], where
+                assert after["telemetry"] == 1, where
+                assert len(after["events"]) == 3, where
+                await _assert_tasks(supervisor, {session_id}, where)
+
+                # Clean up the RUNNING row so the next repetition starts with no task.
+                cancelled = await supervisor.cancel_session(session_id)
+                assert cancelled.state is RunnerStatus.CANCELLED
+                await _assert_tasks(supervisor, set(), where + " cleanup")
+                cleaned_row = await _runner_row(owner, session_id)
+                assert cleaned_row["runner_state"] == "CANCELLED"
+
+    asyncio.run(scenario())
+
+
+# ---- resume / resume ------------------------------------------------------------------
+
+
+def test_race_resume_resume_200(control_urls: DatabaseUrls) -> None:
+    """Two resumes race on an OPERATOR_PAUSED row: one SESSION_RESUMED, one task."""
+
+    async def scenario() -> None:
+        async with (
+            _supervised(control_urls, limits=RACE_LIMITS) as (
+                supervisor,
+                app_pool,
+                _tech,
+                _clock,
+            ),
+            connected(control_urls.owner_dsn) as owner,
+        ):
+            scenario_id = await _scenario_id(owner)
+            rng = random.Random(1202)
+            vehicles = await _precreate_vehicles(
+                app_pool, [f"SYN-RACE-RR-{i:03d}" for i in range(RACE_REPETITIONS)]
+            )
+            for rep in range(RACE_REPETITIONS):
+                where = f"resume/resume rep {rep}"
+                code = f"SYN-RACE-RR-{rep:03d}"
+                session_id = await _new_session(
+                    app_pool,
+                    scenario_id,
+                    code,
+                    speed=SPEED,
+                    limits=RACE_LIMITS,
+                    vehicle_id=vehicles[code],
+                )
+                await supervisor.start_session(session_id)
+                paused = await supervisor.pause_session(session_id)
+                assert paused.state is RunnerStatus.OPERATOR_PAUSED
+                before = await _trace(owner, session_id)
+                assert before["runner"]["runner_state"] == "OPERATOR_PAUSED"
+                assert before["runner"]["sim_ms"] == 0
+                outcomes = await asyncio.gather(
+                    _delayed_control(rng.uniform(0, 0.004), supervisor, session_id, "resume"),
+                    _delayed_control(rng.uniform(0, 0.004), supervisor, session_id, "resume"),
+                )
+                after = await _trace(owner, session_id)
+
+                # Serial model: [resume, resume] -> one change, the second is unchanged.
+                assert outcomes == [
+                    Outcome("ok", "RUNNING"),
+                    Outcome("ok", "RUNNING"),
+                ], (where, outcomes)
+                assert after["runner"]["runner_state"] == "RUNNING", where
+                assert after["runner"]["sim_ms"] == 0, where
+                assert after["runner"]["owner_epoch"] == supervisor.epoch, where
+                _assert_append_only(before, after, where)
+                delta = _delta(before, after)
+                assert _event_types(_lifecycle(delta)) == ["SESSION_RESUMED"], (
+                    where,
+                    _event_types(delta),
+                )
+                _assert_event(delta[0], "SESSION_RESUMED", 0, {"speed": SPEED}, where)
+                assert _event_types(after["events"]).count("SESSION_RESUMED") == 1
+                assert _terminal_events(after["events"]) == [], where
+                assert after["telemetry"] == before["telemetry"] == 1, where
+                await _assert_tasks(supervisor, {session_id}, where)
+
+                cancelled = await supervisor.cancel_session(session_id)
+                assert cancelled.state is RunnerStatus.CANCELLED
+                await _assert_tasks(supervisor, set(), where + " cleanup")
+
+    asyncio.run(scenario())
+
+
+# ---- pause / cancel -------------------------------------------------------------------
+
+
+def test_race_pause_cancel_200(control_urls: DatabaseUrls) -> None:
+    """Pause and cancel race on a RUNNING row: both orders end CANCELLED, one end."""
+
+    async def scenario() -> None:
+        async with (
+            _supervised(control_urls, limits=RACE_LIMITS) as (
+                supervisor,
+                app_pool,
+                _tech,
+                clock,
+            ),
+            connected(control_urls.owner_dsn) as owner,
+        ):
+            scenario_id = await _scenario_id(owner)
+            rng = random.Random(1203)
+            vehicles = await _precreate_vehicles(
+                app_pool, [f"SYN-RACE-PC-{i:03d}" for i in range(RACE_REPETITIONS)]
+            )
+            for rep in range(RACE_REPETITIONS):
+                where = f"pause/cancel rep {rep}"
+                code = f"SYN-RACE-PC-{rep:03d}"
+                session_id = await _new_session(
+                    app_pool,
+                    scenario_id,
+                    code,
+                    speed=SPEED,
+                    limits=RACE_LIMITS,
+                    vehicle_id=vehicles[code],
+                )
+                await supervisor.start_session(session_id)
+                before = await _trace(owner, session_id)
+                assert before["runner"]["runner_state"] == "RUNNING"
+                pause_out, cancel_out = await asyncio.gather(
+                    _delayed_control(rng.uniform(0, 0.004), supervisor, session_id, "pause"),
+                    _delayed_control(rng.uniform(0, 0.004), supervisor, session_id, "cancel"),
+                )
+                after = await _trace(owner, session_id)
+                await _assert_tasks(supervisor, set(), where)
+
+                # Serial model of the table, two orders of the same pair:
+                #   [pause, cancel] -> PAUSED then CANCELLED, pause 200, cancel 200
+                #   [cancel, pause] -> CANCELLED only, pause 409 naming CANCELLED
+                if pause_out.kind == "ok":
+                    assert pause_out == Outcome("ok", "OPERATOR_PAUSED"), (where, pause_out)
+                    assert cancel_out == Outcome("ok", "CANCELLED"), (where, cancel_out)
+                    delta = _delta(before, after)
+                    assert _event_types(_lifecycle(delta)) == [
+                        "SESSION_PAUSED",
+                        "SESSION_CANCELLED",
+                    ], (where, _event_types(delta))
+                    _assert_event(
+                        _lifecycle(delta)[0], "SESSION_PAUSED", 0, {"reason": "OPERATOR"}, where
+                    )
+                    _assert_event(_lifecycle(delta)[1], "SESSION_CANCELLED", 0, {}, where)
+                else:
+                    assert pause_out == Outcome(CONFLICT, "CANCELLED", ("cancel",)), (
+                        where,
+                        pause_out,
+                    )
+                    assert cancel_out == Outcome("ok", "CANCELLED"), (where, cancel_out)
+                    delta = _delta(before, after)
+                    assert _event_types(_lifecycle(delta)) == ["SESSION_CANCELLED"], (
+                        where,
+                        _event_types(delta),
+                    )
+                    _assert_event(_lifecycle(delta)[0], "SESSION_CANCELLED", 0, {}, where)
+
+                assert after["runner"]["runner_state"] == "CANCELLED", where
+                assert after["runner"]["stop_reason"] == "CANCELLED", where
+                assert after["runner"]["sim_ms"] == 0, where
+                assert after["telemetry"] == before["telemetry"] == 1, where
+                assert after["truth"] == before["truth"], where
+                _assert_append_only(before, after, where)
+                terminal = _terminal_events(after["events"])
+                assert _event_types(terminal) == ["SESSION_CANCELLED"], (where, terminal)
+                assert after["events"][-1]["event_type"] == "SESSION_CANCELLED", where
+                assert after["events"][-1]["sim_ms"] == 0, where
+
+                # After the terminal command there is no tick, even if time moves on.
+                clock.advance(3 * TICK_INTERVAL)
+                await asyncio.sleep(0.005)
+                assert await _trace(owner, session_id) == after, (
+                    f"{where}: a tick happened after CANCELLED"
+                )
+
+    asyncio.run(scenario())
+
+
+# ---- tick / pause ---------------------------------------------------------------------
+
+
+def test_race_tick_pause_200(control_urls: DatabaseUrls) -> None:
+    """The next tick and a pause race: the tick either commits first or is rejected."""
+
+    async def scenario() -> None:
+        async with (
+            _supervised(control_urls, limits=RACE_LIMITS) as (
+                supervisor,
+                app_pool,
+                _tech,
+                clock,
+            ),
+            connected(control_urls.owner_dsn) as owner,
+        ):
+            scenario_id = await _scenario_id(owner)
+            rng = random.Random(1204)
+            vehicles = await _precreate_vehicles(
+                app_pool, [f"SYN-RACE-TP-{i:03d}" for i in range(RACE_REPETITIONS)]
+            )
+            for rep in range(RACE_REPETITIONS):
+                where = f"tick/pause rep {rep}"
+                code = f"SYN-RACE-TP-{rep:03d}"
+                session_id = await _new_session(
+                    app_pool,
+                    scenario_id,
+                    code,
+                    speed=SPEED,
+                    limits=RACE_LIMITS,
+                    vehicle_id=vehicles[code],
+                )
+                await supervisor.start_session(session_id)
+                before = await _trace(owner, session_id)
+                assert before["runner"]["runner_state"] == "RUNNING"
+                assert before["runner"]["sim_ms"] == 0
+                _, pause_out = await asyncio.gather(
+                    _delayed_advance(rng.uniform(0, 0.004), clock, TICK_INTERVAL),
+                    _delayed_control(rng.uniform(0, 0.004), supervisor, session_id, "pause"),
+                )
+                after = await _trace(owner, session_id)
+                await _assert_tasks(supervisor, set(), where)
+
+                # Serial model: [tick, pause] moves the clock to 1000 then pauses;
+                # [pause, tick] pauses at 0 and the tick is rejected.  In both the
+                # only lifecycle event is SESSION_PAUSED at the final simulated second.
+                assert pause_out == Outcome("ok", "OPERATOR_PAUSED"), (where, pause_out)
+                assert after["runner"]["runner_state"] == "OPERATOR_PAUSED", where
+                assert after["runner"]["pause_reason"] == "OPERATOR", where
+                _assert_append_only(before, after, where)
+                delta = _delta(before, after)
+                lifecycle = _lifecycle(delta)
+                assert _event_types(lifecycle) == ["SESSION_PAUSED"], (
+                    where,
+                    _event_types(delta),
+                )
+                final_sim = after["runner"]["sim_ms"]
+                assert final_sim in {0, 1000}, (where, final_sim)
+                _assert_event(
+                    lifecycle[0],
+                    "SESSION_PAUSED",
+                    final_sim,
+                    {"reason": "OPERATOR"},
+                    where,
+                )
+                assert _terminal_events(after["events"]) == [], where
+                assert after["telemetry"] == 1 + final_sim // 1000, (
+                    where,
+                    after["telemetry"],
+                    final_sim,
+                )
+                if final_sim == 0:
+                    assert _event_types(delta) == ["SESSION_PAUSED"], (
+                        where,
+                        _event_types(delta),
+                    )
+                else:
+                    # Exactly one whole tick (stage + report) happened before the pause.
+                    assert _event_types(delta)[-1] == "SESSION_PAUSED"
+                    assert _event_types(delta).count("TELEMETRY_RECEIVED") == 1, (
+                        where,
+                        _event_types(delta),
+                    )
+                    assert _event_types(delta).count("STAGE_CHANGED") == 1, (
+                        where,
+                        _event_types(delta),
+                    )
+
+                # A paused row has no task and takes no further ticks.
+                clock.advance(3 * TICK_INTERVAL)
+                await asyncio.sleep(0.005)
+                assert await _trace(owner, session_id) == after, (
+                    f"{where}: a tick happened after the pause"
+                )
+                cancelled = await supervisor.cancel_session(session_id)
+                assert cancelled.state is RunnerStatus.CANCELLED
+                await _assert_tasks(supervisor, set(), where + " cleanup")
+
+    asyncio.run(scenario())
+
+
+async def _settle_terminal(
+    owner: asyncpg.Connection,
+    supervisor: RunnerSupervisor,
+    session_id: UUID,
+    *,
+    where: str,
+) -> None:
+    """Wait until the race left a terminal row and no task behind."""
+
+    async def terminal() -> bool:
+        row = await _runner_row(owner, session_id)
+        return row["runner_state"] in {"FINISHED", "CANCELLED"}
+
+    await _wait_until_async(terminal, timeout=10.0, what=f"{where}: terminal row")
+    await _assert_tasks(supervisor, set(), where)
+
+
+# ---- finish / cancel ------------------------------------------------------------------
+
+
+def test_race_finish_cancel_200(control_urls: DatabaseUrls) -> None:
+    """The finishing tick and a cancel race at the last simulated second.
+
+    Serial orders of the table:
+      [finish tick, cancel] -> FINISHED/COMPLETED at 9000, cancel is 409 (allowed none);
+                               the installed truth is the target version.
+      [cancel, finish tick] -> CANCELLED at 8000, the tick is rejected, no
+                               SESSION_FINISHED is written; truth stays starting.
+    Every trace must match exactly one of those orders and have one terminal event.
+    """
+
+    async def scenario() -> None:
+        async with (
+            _supervised(control_urls, limits=RACE_LIMITS) as (
+                supervisor,
+                app_pool,
+                _tech,
+                clock,
+            ),
+            connected(control_urls.owner_dsn) as owner,
+        ):
+            scenario_id = await _scenario_id(owner)
+            rng = random.Random(1205)
+            vehicles = await _precreate_vehicles(
+                app_pool, [f"SYN-RACE-FC-{i:03d}" for i in range(RACE_REPETITIONS)]
+            )
+            for rep in range(RACE_REPETITIONS):
+                where = f"finish/cancel rep {rep}"
+                code = f"SYN-RACE-FC-{rep:03d}"
+                session_id = await _start_short_session(
+                    owner,
+                    app_pool,
+                    supervisor,
+                    clock,
+                    scenario_id,
+                    code,
+                    ticks=9000,
+                    limits=RACE_LIMITS,
+                    vehicle_id=vehicles[code],
+                )
+                await _drive_ticks(clock, 8)  # sim 8000: the next tick would finish
+                before = await _trace(owner, session_id)
+                assert before["runner"]["sim_ms"] == 8000, where
+                assert before["runner"]["runner_state"] == "RUNNING", where
+                await _wait_until(
+                    lambda: clock.pending_sleeps == 1, what=f"{where}: waiting at 8000"
+                )
+
+                _, cancel_out = await asyncio.gather(
+                    _delayed_advance(rng.uniform(0, 0.004), clock, TICK_INTERVAL),
+                    _delayed_control(rng.uniform(0, 0.004), supervisor, session_id, "cancel"),
+                )
+                await _settle_terminal(owner, supervisor, session_id, where=where)
+                after = await _trace(owner, session_id)
+                _assert_append_only(before, after, where)
+                lifecycle = _lifecycle(_delta(before, after))
+                terminal = _terminal_events(after["events"])
+                assert len(terminal) == 1, (where, _event_types(terminal))
+                assert after["events"][-1]["event_type"] in TERMINAL_EVENTS, where
+                assert after["telemetry"] == 1 + after["runner"]["sim_ms"] // 1000, (
+                    where,
+                    after["telemetry"],
+                )
+                assert after["runner"]["speed"] == str(SPEED), where
+
+                if cancel_out.kind == "ok":
+                    # Serial order [cancel, finishing tick]: cancel won the row.
+                    assert cancel_out == Outcome("ok", "CANCELLED"), (where, cancel_out)
+                    assert after["runner"]["runner_state"] == "CANCELLED", where
+                    assert after["runner"]["stop_reason"] == "CANCELLED", where
+                    assert after["runner"]["sim_ms"] == 8000, where
+                    assert _event_types(lifecycle) == ["SESSION_CANCELLED"], (
+                        where,
+                        _event_types(lifecycle),
+                    )
+                    _assert_event(lifecycle[0], "SESSION_CANCELLED", 8000, {}, where)
+                    assert _event_types(terminal) == ["SESSION_CANCELLED"], where
+                    assert "SESSION_FINISHED" not in _event_types(after["events"]), where
+                    assert after["truth"]["installed_version"] == STARTING_VERSION, where
+                else:
+                    # Serial order [finishing tick, cancel]: the tick ended the run.
+                    assert cancel_out == Outcome(CONFLICT, "FINISHED", ()), (where, cancel_out)
+                    assert after["runner"]["runner_state"] == "FINISHED", where
+                    assert after["runner"]["stop_reason"] == "COMPLETED", where
+                    assert after["runner"]["sim_ms"] == 9000, where
+                    assert _event_types(lifecycle) == ["SESSION_FINISHED"], (
+                        where,
+                        _event_types(lifecycle),
+                    )
+                    _assert_event(
+                        lifecycle[0],
+                        "SESSION_FINISHED",
+                        9000,
+                        {"observed_outcome": "COMPLETED"},
+                        where,
+                    )
+                    assert _event_types(terminal) == ["SESSION_FINISHED"], where
+                    assert "SESSION_CANCELLED" not in _event_types(after["events"]), where
+                    assert after["truth"]["installed_version"] == TARGET_VERSION, where
+                assert _event_types(after["events"]).count("SESSION_CANCELLED") <= 1, where
+                assert _event_types(after["events"]).count("SESSION_FINISHED") <= 1, where
+
+    asyncio.run(scenario())
+
+
+# ---- speed / finish -------------------------------------------------------------------
+
+
+def test_race_speed_finish_200(control_urls: DatabaseUrls) -> None:
+    """A speed change and the finishing tick race at the last simulated second.
+
+    Serial orders of the table:
+      [speed 120 -> 30, finish tick] -> SPEED_CHANGED at 8000, then FINISHED at 9000,
+                                        speed stays 30, one terminal event.
+      [finish tick, speed]           -> FINISHED/COMPLETED, speed 409 (allowed none) and
+                                        no SPEED_CHANGED at all.
+    If the speed command commits first, its task restart may delay the finishing tick by
+    one new interval; the test lets that tick run so the trace stays a valid serial order.
+    """
+
+    async def scenario() -> None:
+        async with (
+            _supervised(control_urls, limits=RACE_LIMITS) as (
+                supervisor,
+                app_pool,
+                _tech,
+                clock,
+            ),
+            connected(control_urls.owner_dsn) as owner,
+        ):
+            scenario_id = await _scenario_id(owner)
+            rng = random.Random(1206)
+            vehicles = await _precreate_vehicles(
+                app_pool, [f"SYN-RACE-SF-{i:03d}" for i in range(RACE_REPETITIONS)]
+            )
+            for rep in range(RACE_REPETITIONS):
+                where = f"speed/finish rep {rep}"
+                code = f"SYN-RACE-SF-{rep:03d}"
+                session_id = await _start_short_session(
+                    owner,
+                    app_pool,
+                    supervisor,
+                    clock,
+                    scenario_id,
+                    code,
+                    ticks=9000,
+                    limits=RACE_LIMITS,
+                    vehicle_id=vehicles[code],
+                )
+                await _drive_ticks(clock, 8)
+                before = await _trace(owner, session_id)
+                assert before["runner"]["sim_ms"] == 8000, where
+                await _wait_until(
+                    lambda: clock.pending_sleeps == 1, what=f"{where}: waiting at 8000"
+                )
+
+                _, speed_out = await asyncio.gather(
+                    _delayed_advance(rng.uniform(0, 0.004), clock, TICK_INTERVAL),
+                    _delayed_control(
+                        rng.uniform(0, 0.004),
+                        supervisor,
+                        session_id,
+                        "speed",
+                        new_speed=30,
+                    ),
+                )
+                row = await _runner_row(owner, session_id)
+                if speed_out.kind == "ok":
+                    assert speed_out.state == "RUNNING", (where, speed_out)
+                    if row["runner_state"] == "RUNNING":
+                        # Speed committed first; its new task waits one 30x interval.
+                        await _wait_until(
+                            lambda: clock.pending_sleeps == 1,
+                            what=f"{where}: 30x wait after the speed change",
+                        )
+                        clock.advance(1.0 / 30 + EPS)
+                        await _wait_until_async(
+                            lambda sid=session_id: _is_finished(owner, sid),
+                            timeout=10.0,
+                            what=f"{where}: finish after the speed change",
+                        )
+                    else:
+                        assert row["runner_state"] == "FINISHED", (where, row)
+                else:
+                    assert speed_out == Outcome(CONFLICT, "FINISHED", ()), (where, speed_out)
+                    assert row["runner_state"] == "FINISHED", (where, row)
+                await _assert_tasks(supervisor, set(), where)
+                after = await _trace(owner, session_id)
+                _assert_append_only(before, after, where)
+                lifecycle = _lifecycle(_delta(before, after))
+                terminal = _terminal_events(after["events"])
+                assert after["runner"]["runner_state"] == "FINISHED", where
+                assert after["runner"]["stop_reason"] == "COMPLETED", where
+                assert after["runner"]["sim_ms"] == 9000, where
+                assert after["truth"]["installed_version"] == TARGET_VERSION, where
+                assert after["telemetry"] == 10, where
+                assert len(terminal) == 1 and terminal[0]["event_type"] == "SESSION_FINISHED", (
+                    where,
+                    _event_types(terminal),
+                )
+                assert after["events"][-1]["event_type"] == "SESSION_FINISHED", where
+                assert "SESSION_CANCELLED" not in _event_types(after["events"]), where
+                assert _event_types(after["events"]).count("SESSION_FINISHED") == 1, where
+                assert _event_types(after["events"]).count("SPEED_CHANGED") == (
+                    1 if speed_out.kind == "ok" else 0
+                ), (where, speed_out, _event_types(after["events"]))
+
+                if speed_out.kind == "ok":
+                    # Serial order [speed, finishing tick].
+                    assert _event_types(lifecycle) == [
+                        "SPEED_CHANGED",
+                        "SESSION_FINISHED",
+                    ], (where, _event_types(lifecycle))
+                    _assert_event(
+                        lifecycle[0],
+                        "SPEED_CHANGED",
+                        8000,
+                        {"old_speed": SPEED, "new_speed": 30},
+                        where,
+                    )
+                    _assert_event(
+                        lifecycle[1],
+                        "SESSION_FINISHED",
+                        9000,
+                        {"observed_outcome": "COMPLETED"},
+                        where,
+                    )
+                    assert after["runner"]["speed"] == "30", where
+                else:
+                    # Serial order [finishing tick, speed].
+                    assert _event_types(lifecycle) == ["SESSION_FINISHED"], (
+                        where,
+                        _event_types(lifecycle),
+                    )
+                    _assert_event(
+                        lifecycle[0],
+                        "SESSION_FINISHED",
+                        9000,
+                        {"observed_outcome": "COMPLETED"},
+                        where,
+                    )
+                    assert after["runner"]["speed"] == str(SPEED), where
+
+    asyncio.run(scenario())
+
+
+async def _is_finished(owner: asyncpg.Connection, session_id: UUID) -> bool:
+    row = await _runner_row(owner, session_id)
+    return row["runner_state"] == "FINISHED"
+
+
+# --------------------------------------------------------------------------------------
+# SIM-04 versions: the real cancel command before, near and at natural completion
+# --------------------------------------------------------------------------------------
+
+
+async def _technician_visible_version(urls: DatabaseUrls, session_id: UUID) -> str:
+    """The vehicle version a technician sees through the technician.vehicles view."""
+
+    async with connected(urls.technician_dsn) as connection:
+        value = await connection.fetchval(
+            "SELECT v.last_confirmed_version FROM technician.vehicles AS v "
+            "JOIN technician.sessions AS s ON s.vehicle_id = v.id WHERE s.id = $1",
+            session_id,
+        )
+    assert value is not None, f"technician view has no vehicle for session {session_id}"
+    return str(value)
+
+
+async def _observed_outcome(owner: asyncpg.Connection, session_id: UUID) -> str:
+    value = await owner.fetchval(
+        "SELECT observed_outcome FROM observed.session_summaries WHERE session_id = $1",
+        session_id,
+    )
+    assert value is not None
+    return str(value)
+
+
+def test_cancel_versions_mid_run_last_ten_seconds_and_at_completion(
+    control_urls: DatabaseUrls,
+) -> None:
+    async def scenario() -> None:
+        async with (
+            _supervised(control_urls, limits=RACE_LIMITS) as (
+                supervisor,
+                app_pool,
+                _tech,
+                clock,
+            ),
+            connected(control_urls.owner_dsn) as owner,
+        ):
+            scenario_id = await _scenario_id(owner)
+
+            async def cancel_case(code: str, target_sim_ms: int) -> dict[str, Any]:
+                session_id = await _start_short_session(
+                    owner,
+                    app_pool,
+                    supervisor,
+                    clock,
+                    scenario_id,
+                    code,
+                    ticks=16000,
+                    limits=RACE_LIMITS,
+                )
+                await _drive_to_sim(clock, owner, session_id, target_sim_ms)
+                before = await _trace(owner, session_id)
+                assert before["runner"]["runner_state"] == "RUNNING"
+                assert before["runner"]["sim_ms"] == target_sim_ms
+                outcome = await _invoke_command(supervisor, session_id, "cancel")
+                assert outcome == Outcome("ok", "CANCELLED"), outcome
+                await _assert_tasks(supervisor, set(), f"{code}: cancel")
+                after = await _trace(owner, session_id)
+                where = f"{code} cancel at sim_ms={target_sim_ms}"
+                _assert_append_only(before, after, where)
+                assert after["runner"]["runner_state"] == "CANCELLED", where
+                assert after["runner"]["stop_reason"] == "CANCELLED", where
+                assert after["runner"]["pause_reason"] is None, where
+                assert after["runner"]["sim_ms"] == target_sim_ms, where
+                full_row = await _runner_row(owner, session_id)
+                assert full_row["finished_at"] is not None, where
+                delta = _delta(before, after)
+                assert _event_types(_lifecycle(delta)) == ["SESSION_CANCELLED"], (
+                    where,
+                    _event_types(delta),
+                )
+                _assert_event(_lifecycle(delta)[0], "SESSION_CANCELLED", target_sim_ms, {}, where)
+                terminal = _terminal_events(after["events"])
+                assert _event_types(terminal) == ["SESSION_CANCELLED"], where
+                assert "SESSION_FINISHED" not in _event_types(after["events"]), where
+                assert after["truth"]["installed_version"] == STARTING_VERSION, where
+                shown = await _technician_visible_version(control_urls, session_id)
+                assert shown == STARTING_VERSION, (where, shown)
+                assert await _observed_outcome(owner, session_id) in {
+                    "PENDING",
+                    "UNCONFIRMED",
+                }, where
+                # No tick may happen after the cancel.
+                clock.advance(3 * TICK_INTERVAL)
+                await asyncio.sleep(0.005)
+                assert await _trace(owner, session_id) == after, (
+                    f"{where}: a tick happened after cancel"
+                )
+                return after
+
+            # 1. In the middle of the run (7 simulated seconds of 16).
+            await cancel_case("SYN-VER-MID", 7000)
+
+            # 2. In the last ten seconds before completion: 11 of 16 -> 5 s left.
+            remaining = 16000 - 11000
+            assert 0 < remaining < 10_000, remaining
+            await cancel_case("SYN-VER-LAST", 11000)
+
+            # 3. At the same moment as the final tick, several interleavings.
+            rng = random.Random(2026)
+            seen: list[str] = []
+            for attempt in range(6):
+                code = f"SYN-VER-SAME-{attempt}"
+                session_id = await _start_short_session(
+                    owner,
+                    app_pool,
+                    supervisor,
+                    clock,
+                    scenario_id,
+                    code,
+                    ticks=16000,
+                    limits=RACE_LIMITS,
+                )
+                await _drive_to_sim(clock, owner, session_id, 15000)
+                before = await _trace(owner, session_id)
+                await _wait_until(
+                    lambda: clock.pending_sleeps == 1, what=f"{code}: waiting at 15000"
+                )
+                if attempt % 2 == 0:
+                    advance_delay, cancel_delay = 0.0, rng.uniform(0.0005, 0.002)
+                else:
+                    advance_delay, cancel_delay = rng.uniform(0.0005, 0.002), 0.0
+                where = f"same-moment attempt {attempt}"
+                _, cancel_out = await asyncio.gather(
+                    _delayed_advance(advance_delay, clock, TICK_INTERVAL),
+                    _delayed_control(cancel_delay, supervisor, session_id, "cancel"),
+                )
+                await _settle_terminal(owner, supervisor, session_id, where=where)
+                after = await _trace(owner, session_id)
+                _assert_append_only(before, after, where)
+                terminal = _terminal_events(after["events"])
+                assert len(terminal) == 1, (where, _event_types(terminal))
+                assert after["events"][-1]["event_type"] in TERMINAL_EVENTS, where
+                assert _event_types(after["events"]).count("SESSION_CANCELLED") <= 1, where
+                assert _event_types(after["events"]).count("SESSION_FINISHED") <= 1, where
+                truth_version = after["truth"]["installed_version"]
+                shown = await _technician_visible_version(control_urls, session_id)
+
+                if cancel_out.kind == "ok":
+                    # [cancel, final tick]: the finishing tick is rejected.
+                    assert cancel_out == Outcome("ok", "CANCELLED"), (where, cancel_out)
+                    assert after["runner"]["runner_state"] == "CANCELLED", where
+                    assert after["runner"]["sim_ms"] == 15000, where
+                    assert _event_types(terminal) == ["SESSION_CANCELLED"], where
+                    assert "SESSION_FINISHED" not in _event_types(after["events"]), where
+                    assert truth_version == STARTING_VERSION, (where, truth_version)
+                    assert shown == STARTING_VERSION, (where, shown)
+                    assert await _observed_outcome(owner, session_id) in {
+                        "PENDING",
+                        "UNCONFIRMED",
+                    }, where
+                    seen.append("CANCELLED")
+                else:
+                    # [final tick, cancel]: natural COMPLETED, cancel is 409.
+                    assert cancel_out == Outcome(CONFLICT, "FINISHED", ()), (where, cancel_out)
+                    assert after["runner"]["runner_state"] == "FINISHED", where
+                    assert after["runner"]["stop_reason"] == "COMPLETED", where
+                    assert after["runner"]["sim_ms"] == 16000, where
+                    assert _event_types(terminal) == ["SESSION_FINISHED"], where
+                    _assert_event(
+                        terminal[0],
+                        "SESSION_FINISHED",
+                        16000,
+                        {"observed_outcome": "COMPLETED"},
+                        where,
+                    )
+                    assert "SESSION_CANCELLED" not in _event_types(after["events"]), where
+                    assert truth_version == TARGET_VERSION, (where, truth_version)
+                    assert shown == TARGET_VERSION, (where, shown)
+                    assert await _observed_outcome(owner, session_id) == "COMPLETED", where
+                    seen.append("FINISHED")
+                # Exactly one right answer: installed truth and shown version agree.
+                assert truth_version == shown, (where, truth_version, shown)
+
+            assert set(seen) <= {"CANCELLED", "FINISHED"} and seen, seen
+
+    asyncio.run(scenario())
+
+
+def test_natural_finish_sets_target_version_in_truth_and_technician_view(
+    control_urls: DatabaseUrls,
+) -> None:
+    async def scenario() -> None:
+        async with (
+            _supervised(control_urls, limits=RACE_LIMITS) as (
+                supervisor,
+                app_pool,
+                _tech,
+                clock,
+            ),
+            connected(control_urls.owner_dsn) as owner,
+        ):
+            scenario_id = await _scenario_id(owner)
+            session_id = await _start_short_session(
+                owner,
+                app_pool,
+                supervisor,
+                clock,
+                scenario_id,
+                "SYN-VER-FINISH",
+                ticks=16000,
+                limits=RACE_LIMITS,
+            )
+            before = await _trace(owner, session_id)
+            assert before["truth"]["installed_version"] == STARTING_VERSION
+            await _drive_to_sim(clock, owner, session_id, 15000)
+            clock.advance(TICK_INTERVAL + EPS)
+            await _wait_until_async(
+                lambda: _is_finished(owner, session_id),
+                timeout=10.0,
+                what="natural 16-tick run to finish",
+            )
+            await _assert_tasks(supervisor, set(), "after natural finish")
+
+            after = await _trace(owner, session_id)
+            assert after["runner"]["runner_state"] == "FINISHED"
+            assert after["runner"]["stop_reason"] == "COMPLETED"
+            assert after["runner"]["sim_ms"] == 16000
+            assert after["truth"]["installed_version"] == TARGET_VERSION
+            shown = await _technician_visible_version(control_urls, session_id)
+            assert shown == TARGET_VERSION, shown
+            assert await _observed_outcome(owner, session_id) == "COMPLETED"
+            terminal = _terminal_events(after["events"])
+            assert _event_types(terminal) == ["SESSION_FINISHED"], terminal
+            assert after["events"][-1]["event_type"] == "SESSION_FINISHED"
+            _assert_event(
+                terminal[0],
+                "SESSION_FINISHED",
+                16000,
+                {"observed_outcome": "COMPLETED"},
+                "natural finish",
+            )
+            assert "SESSION_CANCELLED" not in _event_types(after["events"])
+
+    asyncio.run(scenario())
+
+
+# --------------------------------------------------------------------------------------
+# Busy pool: all ten application connections held; every command is bounded
+# --------------------------------------------------------------------------------------
+
+
+def _waiting_for_pool_connection(pool: ApplicationPool) -> int:
+    """How many callers are queued for a pooled connection right now."""
+
+    queue = getattr(pool.engine.pool._pool, "_queue", None)
+    return len(getattr(queue, "_getters", ()))
+
+
+def test_busy_pool_every_command_times_out_without_loss_or_change(
+    control_urls: DatabaseUrls,
+) -> None:
+    """Hold all ten application connections; every one of the 30 cells must time out.
+
+    The commands cannot take a connection, so each waits for the 5 s command limit and
+    raises TimeoutError (the API maps it to 503 DATABASE_UNAVAILABLE).  Afterwards every
+    row and every task is unchanged, the ten connections come back, and the retried
+    commands perform the exact A-table transition.
+    """
+
+    async def scenario() -> None:
+        app_pool, tech_pool = _pools(control_urls)
+        clock = ManualClock()
+        held = contextlib.AsyncExitStack()
+        held_open = False
+        supervisor: RunnerSupervisor | None = None
+        try:
+            async with connected(control_urls.owner_dsn) as owner:
+                scenario_id = await _scenario_id(owner)
+                supervisor, cells = await _build_state_matrix(
+                    app_pool, tech_pool, owner, scenario_id, clock, MATRIX_LIMITS
+                )
+                epoch = supervisor.epoch
+                before = {
+                    session_id: await _full_state(owner, session_id)
+                    for session_id in cells.values()
+                }
+                expected_running = {
+                    session_id for (state, _), session_id in cells.items() if state == "RUNNING"
+                }
+                await _assert_tasks(supervisor, expected_running, "before holding the pool")
+                await _wait_until(
+                    lambda: app_pool.engine.pool.checkedout() == 0,
+                    what="no checked-out application connection before the hold",
+                )
+
+                for _ in range(10):
+                    await held.enter_async_context(app_pool.begin())
+                held_open = True
+                assert app_pool.engine.pool.checkedout() == 10
+
+                order = [(state, command) for state in STATES for command in COMMANDS]
+
+                async def call(state: str, command: str) -> Outcome:
+                    return await _invoke_command(
+                        supervisor,
+                        cells[(state, command)],
+                        command,
+                        new_speed=OTHER_SPEED[state] if command == "speed" else None,
+                    )
+
+                started = time.monotonic()
+                results = await asyncio.gather(
+                    *(call(state, command) for state, command in order),
+                    return_exceptions=True,
+                )
+                elapsed = time.monotonic() - started
+
+                # Every command was bounded by the 5 s command limit, well inside 10 s,
+                # and none of them could reach the database while the pool was held.
+                assert elapsed < 10.0, (
+                    f"a command waited {elapsed:.2f}s with the pool fully checked out"
+                )
+                assert elapsed >= 4.5, (
+                    f"commands gave up after {elapsed:.2f}s instead of waiting for the limit"
+                )
+                not_timeouts = [
+                    (order[index], result)
+                    for index, result in enumerate(results)
+                    if not isinstance(result, TimeoutError)
+                ]
+                assert not not_timeouts, (
+                    f"commands answered before the pool came back: {not_timeouts[:5]}"
+                )
+
+                # No row and no task changed while the connections were held.
+                for state, command in order:
+                    session_id = cells[(state, command)]
+                    assert await _full_state(owner, session_id) == before[session_id], (
+                        f"busy pool changed {state} x {command}"
+                    )
+                await _assert_tasks(supervisor, expected_running, "while the pool was held")
+                assert app_pool.engine.pool.checkedout() == 10, "a held connection was lost"
+
+                # Release all ten; no connection and no task may be lost.
+                await held.aclose()
+                held_open = False
+                await _wait_until(
+                    lambda: (
+                        app_pool.engine.pool.checkedout() == 0
+                        and _waiting_for_pool_connection(app_pool) == 0
+                    ),
+                    timeout=15.0,
+                    what="all ten application connections returned to the pool",
+                )
+                assert app_pool.engine.pool.size() == 10, (
+                    f"pool size after the hold: {app_pool.engine.pool.size()}"
+                )
+                await _assert_tasks(supervisor, expected_running, "after releasing the pool")
+
+                # Retry the same 30 commands: each now performs its A-table transition.
+                for state, command in order:
+                    session_id = cells[(state, command)]
+                    next_state = await _check_cell(
+                        supervisor,
+                        owner,
+                        session_id,
+                        state,
+                        command,
+                        before[session_id],
+                        epoch=epoch,
+                    )
+                    assert next_state == _cell(state, command).next_state
+                    if next_state == "RUNNING":
+                        expected_running.add(session_id)
+                    else:
+                        expected_running.discard(session_id)
+                    await _assert_tasks(
+                        supervisor,
+                        expected_running,
+                        f"after retry {state} x {command}",
+                    )
+
+                for session_id in list(expected_running):
+                    await supervisor.cancel_session(session_id)
+                expected_running.clear()
+                await _assert_tasks(supervisor, set(), "after cleaning the retried table")
+                await _wait_until(
+                    lambda: app_pool.engine.pool.checkedout() == 0,
+                    what="no connection left after the retried table",
+                )
+                assert app_pool.engine.pool.size() == 10
+                assert supervisor._tasks == {}
+        finally:
+            if held_open:
+                await held.aclose()
+            if supervisor is not None:
+                await supervisor.stop()
+            await app_pool.dispose()
+            await tech_pool.dispose()
+
+    asyncio.run(scenario())
