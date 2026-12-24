@@ -73,7 +73,7 @@ npm run lint && npm run format:check && npm run typecheck && npm test && npm run
 npx playwright install chromium && npm run playwright
 ```
 
-To run simulations locally: prepare PostgreSQL as described in [docs/database.md](docs/database.md), start **one** Uvicorn worker, create a session with `POST /api/v1/sessions` and start it with `POST /api/v1/sessions/{id}/start`. What to do after a crash: [docs/runner-recovery.md](docs/runner-recovery.md).
+To run simulations locally: prepare PostgreSQL as described in [docs/database.md](docs/database.md), start **one** Uvicorn worker, create a session with `POST /api/v1/sessions` and start it with `POST /api/v1/sessions/{id}/start`. A session can be paused, resumed and cancelled, and its speed can be changed while it runs; `/docs` on the running backend lists the commands. What to do after a crash: [docs/runner-recovery.md](docs/runner-recovery.md).
 
 ## Limitations
 
@@ -81,6 +81,7 @@ To run simulations locally: prepare PostgreSQL as described in [docs/database.md
 - Not available yet: live stream, further pages, hardware.
 - After a gap in the reports the engine can summarize an update as normal before it has enough new evidence. The page says "No abnormality confirmed" instead.
 - The model has no step in which a vehicle still says "downloading" while it processes data that has already arrived. Such a phase would be reported as a stall.
+- The technician view is not suitable yet for blind evaluations.
 - Everything is synthetic, and the thresholds are design choices. Nothing here measures real vehicles, networks or technicians. Automated page tests use Chromium only.
 
 ## Related work
