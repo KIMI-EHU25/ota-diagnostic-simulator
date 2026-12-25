@@ -376,6 +376,17 @@ function conclusionCell(entry: VehicleEntry, t0: number): ReactNode {
   );
 }
 
+function notKnownReason(entry: VehicleEntry): string {
+  const active = [...entry.assessment.openFindings, ...entry.assessment.suspendedFindings];
+  if (active.length > 0) {
+    return [...new Set(active.map((finding) => finding.uncertainty))].join(' ');
+  }
+  if (entry.assessment.assessment === 'UNKNOWN') {
+    return entry.assessment.conclusion.text;
+  }
+  return '';
+}
+
 function checksCell(entry: VehicleEntry): ReactNode {
   const { checks } = entry.assessment;
   const result = entry.vehicle.result;
@@ -516,8 +527,14 @@ export function MatrixTable({
     {
       key: 'checks',
       title: 'What is not known?',
-      note: 'Every engine check and its result',
-      render: (entry) => checksCell(entry),
+      note: 'The uncertainty or reason, then every engine check and its result',
+      render: (entry) => (
+        <>
+          {notKnownReason(entry) ? <p>{notKnownReason(entry)}</p> : null}
+          <h3 className="checks-heading">Which checks were made?</h3>
+          {checksCell(entry)}
+        </>
+      ),
     },
     {
       key: 'next',

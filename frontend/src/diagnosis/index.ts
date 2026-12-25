@@ -243,7 +243,16 @@ function findingOwnerWording(finding: FindingView): string | null {
   switch (finding.code) {
     case 'DOWNLOAD_STALLED': {
       const displayed = numeric(values.displayed_progress_pct);
-      return `The download has stopped. ${displayed === null ? 'The displayed progress is' : `The ${formatPercent(displayed)} you see is`} correct.`;
+      const unchanged = numeric(values.unchanged_elapsed_ms);
+      const observed =
+        unchanged === null
+          ? 'No new data has been reported.'
+          : `No new data has been reported for ${formatSecondsValue(unchanged)}.`;
+      const shown =
+        displayed === null
+          ? 'The displayed progress matches the last report.'
+          : `The ${formatPercent(displayed)} you see matches the last report.`;
+      return `${observed} We cannot see whether the download stopped or the car is busy with something else. ${shown}`;
     }
     case 'PROGRESS_REPORTING_MISMATCH': {
       const displayed = numeric(values.displayed_progress_pct);
@@ -396,9 +405,12 @@ function conclusionFromAssessment(
       kind: 'none',
       title:
         items.length > 0
-          ? `No abnormality confirmed. Still checking: ${items.join('; ')}`
+          ? `No abnormality confirmed. Still checking: ${items.join(' ')}`
           : 'No abnormality confirmed. Still checking.',
-      text: result?.summary_detail || 'The engine is still observing; no finding is open.',
+      text:
+        items.length > 0
+          ? 'The present checks have not yet confirmed or cleared an abnormality.'
+          : 'The engine is still observing; no finding is open.',
       detail: '',
       key: null,
       tell: null,

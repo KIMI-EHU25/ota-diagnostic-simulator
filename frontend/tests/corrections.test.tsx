@@ -259,3 +259,43 @@ describe('a positive assessment does not promise normal operation', () => {
     expect(rulesText).not.toContain('Normal operation');
   });
 });
+
+describe('the page says only what the reports show', () => {
+  it('does not claim that a stalled download has stopped; shows uncertainty and the checks under their own name', () => {
+    const projection = projectRecording(part1, undefined, 600_000);
+    const stallVehicle = projection.vehicles.find(
+      (vehicle) => vehicle.findings[0]?.code === 'DOWNLOAD_STALLED',
+    )!;
+    const assessment = assessVehicle(stallVehicle, T0 + 600_000, T0);
+    expect(assessment.assessment).toBe('ABNORMAL');
+    const tell = assessment.conclusion.tell ?? '';
+    expect(tell).toContain('No new data has been reported for 200 s.');
+    expect(tell).toContain(
+      'We cannot see whether the download stopped or the car is busy with something else.',
+    );
+    expect(tell).toContain('The 50 % you see matches the last report.');
+    expect(tell).not.toContain('The download has stopped');
+    expect(tell).not.toContain('is correct');
+
+    const text = plain(
+      renderToStaticMarkup(<ComparisonPage source={sourceFor([stallVehicle], 600_000, T0)} />),
+    );
+    expect(text).toContain(stallVehicle.findings[0].uncertainty);
+    expect(text).toContain('Which checks were made?');
+    expect(text).not.toContain('The download has stopped');
+  });
+
+  it('does not show the old summary sentence under an observing or unknown assessment', () => {
+    const projection = projectRecording(part1, undefined, 0);
+    const text = plain(
+      renderToStaticMarkup(<ComparisonPage source={sourceFor(projection.vehicles, 0, T0)} />),
+    );
+    expect(text).toContain('No abnormality confirmed. Still checking:');
+    expect(text).not.toContain(
+      'Fresh evidence is sufficient and no supported abnormal observation is active.',
+    );
+    expect(text).not.toContain('bytes.;');
+    expect(text).not.toContain('One more report after the gap');
+    expect(text).toContain('One more report is needed to compare the bytes.');
+  });
+});

@@ -1925,7 +1925,7 @@ class DiagnosticEngine:
                     "No new bytes have been reported since the start of this window."
                 ),
                 ("NOT_COMPLETED", "FIRST_REPORT_AFTER_GAP"): (
-                    "One more report after the gap is needed to compare the bytes."
+                    "One more report is needed to compare the bytes."
                 ),
                 ("NOT_COMPLETED", "BYTES_FELL"): (
                     "The received bytes fell. The window starts again."
