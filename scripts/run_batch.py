@@ -31,10 +31,11 @@ from pathlib import Path
 import ota_sim
 from ota_sim.composition.headless import HeadlessRunner
 from ota_sim.diagnostics.engine import evaluate
-from ota_sim.diagnostics.policy import load_policy_v1
+from ota_sim.diagnostics.policy import load_default_policy
 from ota_sim.observation.contracts import MAX_SEQUENCE, OtaStage
 from ota_sim.simulation.scenarios import CORE_CASES, core_config
 
+DEFAULT_POLICY = load_default_policy()
 CHECKPOINT_S = 600
 UNKNOWN = "UNKNOWN"
 # SimulationConfig.seed uses the same 0..MAX_SEQUENCE bound as a source sequence.
@@ -53,10 +54,12 @@ EXPECTED: dict[str, dict[str, object]] = {
         "current_connected": True,
         "current_throughput_mbps": "10",
         "checkpoint_summary": "NORMAL_OPERATION",
+        "checkpoint_assessment": "NORMAL_SUPPORTED",
         "checkpoint_findings": "",
         "observed_outcome": "COMPLETED",
         "last_report_s": 1055,
         "final_summary": "NORMAL_OPERATION",
+        "final_assessment": "NORMAL_SUPPORTED",
         "all_events": "",
     },
     "actual_stall": {
@@ -67,10 +70,12 @@ EXPECTED: dict[str, dict[str, object]] = {
         "current_connected": True,
         "current_throughput_mbps": "0",
         "checkpoint_summary": "ABNORMAL_OBSERVATION",
+        "checkpoint_assessment": "ABNORMAL",
         "checkpoint_findings": "DOWNLOAD_STALLED OPEN@520",
         "observed_outcome": "FAILED",
         "last_report_s": 700,
         "final_summary": "CONFIRMED_FAILURE",
+        "final_assessment": "ABNORMAL",
         "all_events": "DOWNLOAD_STALLED OPENED@520; DOWNLOAD_STALLED ENDED_UNRESOLVED@700",
     },
     "stale_display": {
@@ -81,10 +86,12 @@ EXPECTED: dict[str, dict[str, object]] = {
         "current_connected": True,
         "current_throughput_mbps": "10",
         "checkpoint_summary": "ABNORMAL_OBSERVATION",
+        "checkpoint_assessment": "ABNORMAL",
         "checkpoint_findings": "PROGRESS_REPORTING_MISMATCH OPEN@515",
         "observed_outcome": "COMPLETED",
         "last_report_s": 1055,
         "final_summary": "NORMAL_OPERATION",
+        "final_assessment": "NORMAL_SUPPORTED",
         "all_events": (
             "PROGRESS_REPORTING_MISMATCH OPENED@515; PROGRESS_REPORTING_MISMATCH RECOVERED@695"
         ),
@@ -97,10 +104,12 @@ EXPECTED: dict[str, dict[str, object]] = {
         "current_connected": UNKNOWN,
         "current_throughput_mbps": UNKNOWN,
         "checkpoint_summary": "INSUFFICIENT_EVIDENCE",
+        "checkpoint_assessment": "UNKNOWN",
         "checkpoint_findings": "TELEMETRY_STALE OPEN@415",
         "observed_outcome": "UNCONFIRMED",
         "last_report_s": 400,
         "final_summary": "INSUFFICIENT_EVIDENCE",
+        "final_assessment": "UNKNOWN",
         "all_events": "TELEMETRY_STALE OPENED@415",
     },
 }
@@ -134,7 +143,7 @@ def observe(case: str, vehicle_id: str, seed: int) -> dict[str, object]:
     """
 
     config = core_config(case).model_copy(update={"vehicle_id": vehicle_id, "seed": seed})
-    run = HeadlessRunner(config).run()
+    run = HeadlessRunner(config, policy=DEFAULT_POLICY).run()
     reports = run.observations
     if not reports:
         raise RuntimeError("the session delivered no reports")
@@ -180,6 +189,7 @@ def observe(case: str, vehicle_id: str, seed: int) -> dict[str, object]:
         "current_connected": UNKNOWN if stale else last.connected,
         "current_throughput_mbps": UNKNOWN if stale else _plain(last.throughput_mbps),
         "checkpoint_summary": at_checkpoint.summary.value,
+        "checkpoint_assessment": at_checkpoint.assessment.value,
         "checkpoint_findings": "; ".join(
             f"{finding.code} {finding.status.value}@{_seconds(finding.detected_sim_ms, start)}"
             for finding in at_checkpoint.findings
@@ -187,6 +197,7 @@ def observe(case: str, vehicle_id: str, seed: int) -> dict[str, object]:
         "observed_outcome": run.observed_outcome,
         "last_report_s": _seconds(reports[-1].source_sim_ms, start),
         "final_summary": run.diagnostics.summary.value,
+        "final_assessment": run.diagnostics.assessment.value,
         "all_events": "; ".join(
             f"{event.code} {event.event_type.value.removeprefix('FINDING_')}"
             f"@{_seconds(event.sim_ms, start)}"
@@ -271,7 +282,7 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = _arguments(argv)
-    policy_hash = load_policy_v1().policy_hash
+    policy_hash = load_default_policy().policy_hash
     began, clock = datetime.now(UTC), time.perf_counter()
     rows = [
         run_session(index, args.seed, CORE_CASES[(index + args.case_offset) % len(CORE_CASES)])
@@ -293,7 +304,7 @@ def main(argv: list[str] | None = None) -> int:
     batch_errors = []
     if len({row["vehicle_id"] for row in rows}) != args.sessions:
         batch_errors.append("vehicle IDs are not unique")
-    policy_after = load_policy_v1().policy_hash
+    policy_after = load_default_policy().policy_hash
     if policy_after != policy_hash:
         batch_errors.append(
             f"the policy hash changed during the batch: {policy_hash} -> {policy_after}"

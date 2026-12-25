@@ -2344,8 +2344,8 @@
                 "stage": "DOWNLOADING"
               },
               "threshold": "retained bytes unchanged for >= 120000 ms while fresh, connected and DOWNLOADING",
-              "suggested_next_check": "Confirm fresh telemetry, check the vehicle Wi-Fi signal and local internet link, then observe whether retained bytes advance on the next two reports.",
-              "uncertainty": "This finding describes stalled transfer progress. It does not identify a network, server, vehicle, or regional cause.",
+              "suggested_next_check": "Check whether the vehicle reports another stage or any other activity. Confirm fresh telemetry, check the vehicle Wi-Fi signal and local internet link, then observe whether retained bytes advance on the next two reports.",
+              "uncertainty": "No new bytes were reported for the stated time. The reports do not show whether the transfer stopped or the vehicle is busy with work that it does not report. No network, server, vehicle or regional cause is identified.",
               "evidence_history": [
                 {
                   "phase": "FINDING_OPENED",
@@ -2461,6 +2461,57 @@
                 }
               ]
             }
+          ],
+          "assessment": "UNKNOWN",
+          "checks": [
+            {
+              "code": "TELEMETRY_STALE",
+              "result": "FAILED",
+              "reason_code": "FINDING_OPEN",
+              "reason": "No current reports: the report age is at or above the telemetry stale limit.",
+              "window_start_sim_ms": null,
+              "required_ms": null,
+              "occurrence_id": "occ_4ebe17a60f9524fcda00"
+            },
+            {
+              "code": "EXCESSIVE_RETRIES",
+              "result": "UNAVAILABLE",
+              "reason_code": "REPORTS_STALE",
+              "reason": "There are no current reports.",
+              "window_start_sim_ms": null,
+              "required_ms": null,
+              "occurrence_id": null
+            },
+            {
+              "code": "DOWNLOAD_STALLED",
+              "result": "UNAVAILABLE",
+              "reason_code": "REPORTS_STALE",
+              "reason": "There are no current reports.",
+              "window_start_sim_ms": null,
+              "required_ms": null,
+              "occurrence_id": null
+            },
+            {
+              "code": "NETWORK_THROUGHPUT_LOW",
+              "result": "UNAVAILABLE",
+              "reason_code": "REPORTS_STALE",
+              "reason": "There are no current reports.",
+              "window_start_sim_ms": null,
+              "required_ms": null,
+              "occurrence_id": null
+            },
+            {
+              "code": "PROGRESS_REPORTING_MISMATCH",
+              "result": "UNAVAILABLE",
+              "reason_code": "REPORTS_STALE",
+              "reason": "There are no current reports.",
+              "window_start_sim_ms": null,
+              "required_ms": null,
+              "occurrence_id": null
+            }
+          ],
+          "suspended": [
+            "occ_70dc965c13e6f2208bee"
           ]
         },
         "findings": [
@@ -2506,8 +2557,8 @@
               "stage": "DOWNLOADING"
             },
             "threshold": "retained bytes unchanged for >= 120000 ms while fresh, connected and DOWNLOADING",
-            "suggested_next_check": "Confirm fresh telemetry, check the vehicle Wi-Fi signal and local internet link, then observe whether retained bytes advance on the next two reports.",
-            "uncertainty": "This finding describes stalled transfer progress. It does not identify a network, server, vehicle, or regional cause.",
+            "suggested_next_check": "Check whether the vehicle reports another stage or any other activity. Confirm fresh telemetry, check the vehicle Wi-Fi signal and local internet link, then observe whether retained bytes advance on the next two reports.",
+            "uncertainty": "No new bytes were reported for the stated time. The reports do not show whether the transfer stopped or the vehicle is busy with work that it does not report. No network, server, vehicle or regional cause is identified.",
             "evidence_history": [
               {
                 "phase": "FINDING_OPENED",
@@ -5084,6 +5135,57 @@
                 }
               ]
             }
+          ],
+          "assessment": "UNKNOWN",
+          "checks": [
+            {
+              "code": "TELEMETRY_STALE",
+              "result": "FAILED",
+              "reason_code": "FINDING_OPEN",
+              "reason": "No current reports: the report age is at or above the telemetry stale limit.",
+              "window_start_sim_ms": null,
+              "required_ms": null,
+              "occurrence_id": "occ_4ebe17a60f9524fcda00"
+            },
+            {
+              "code": "EXCESSIVE_RETRIES",
+              "result": "UNAVAILABLE",
+              "reason_code": "REPORTS_STALE",
+              "reason": "There are no current reports.",
+              "window_start_sim_ms": null,
+              "required_ms": null,
+              "occurrence_id": null
+            },
+            {
+              "code": "DOWNLOAD_STALLED",
+              "result": "UNAVAILABLE",
+              "reason_code": "REPORTS_STALE",
+              "reason": "There are no current reports.",
+              "window_start_sim_ms": null,
+              "required_ms": null,
+              "occurrence_id": null
+            },
+            {
+              "code": "NETWORK_THROUGHPUT_LOW",
+              "result": "UNAVAILABLE",
+              "reason_code": "REPORTS_STALE",
+              "reason": "There are no current reports.",
+              "window_start_sim_ms": null,
+              "required_ms": null,
+              "occurrence_id": null
+            },
+            {
+              "code": "PROGRESS_REPORTING_MISMATCH",
+              "result": "UNAVAILABLE",
+              "reason_code": "REPORTS_STALE",
+              "reason": "There are no current reports.",
+              "window_start_sim_ms": null,
+              "required_ms": null,
+              "occurrence_id": null
+            }
+          ],
+          "suspended": [
+            "occ_f1000961b390e306de91"
           ]
         },
         "findings": [
@@ -7107,7 +7209,65 @@
           "summary_detail": "Fresh evidence is sufficient and no supported abnormal observation is active.",
           "summary_evidence_grade": "STRONG",
           "fresh_valid_samples": 100,
-          "findings": []
+          "findings": [],
+          "assessment": "UNKNOWN",
+          "checks": [
+            {
+              "code": "TELEMETRY_STALE",
+              "result": "PASSED",
+              "reason_code": "CONDITION_FALSE",
+              "reason": "Reports arrive in time.",
+              "window_start_sim_ms": null,
+              "required_ms": null,
+              "occurrence_id": null
+            },
+            {
+              "code": "EXCESSIVE_RETRIES",
+              "result": "PASSED",
+              "reason_code": "CONDITION_FALSE",
+              "reason": "At most 5 retries were counted in the last 600 s.",
+              "window_start_sim_ms": null,
+              "required_ms": null,
+              "occurrence_id": null
+            },
+            {
+              "code": "DOWNLOAD_STALLED",
+              "result": "NOT_APPLICABLE",
+              "reason_code": "OTHER_STAGE",
+              "reason": "This check belongs to the download, not to this stage (TRANSFER_PAUSED).",
+              "window_start_sim_ms": null,
+              "required_ms": null,
+              "occurrence_id": null
+            },
+            {
+              "code": "NETWORK_THROUGHPUT_LOW",
+              "result": "NOT_APPLICABLE",
+              "reason_code": "OTHER_STAGE",
+              "reason": "This check belongs to the download, not to this stage (TRANSFER_PAUSED).",
+              "window_start_sim_ms": null,
+              "required_ms": null,
+              "occurrence_id": null
+            },
+            {
+              "code": "PROGRESS_REPORTING_MISMATCH",
+              "result": "NOT_APPLICABLE",
+              "reason_code": "OTHER_STAGE",
+              "reason": "This check belongs to the download, not to this stage (TRANSFER_PAUSED).",
+              "window_start_sim_ms": null,
+              "required_ms": null,
+              "occurrence_id": null
+            },
+            {
+              "code": "COVERAGE",
+              "result": "NO_MONITOR",
+              "reason_code": "STAGE_WITHOUT_RULE",
+              "reason": "No rule watches the stage TRANSFER_PAUSED.",
+              "window_start_sim_ms": null,
+              "required_ms": null,
+              "occurrence_id": null
+            }
+          ],
+          "suspended": []
         },
         "findings": [],
         "observed_outcome": null
@@ -10653,7 +10813,65 @@
           "summary_detail": "Fresh evidence is sufficient and no supported abnormal observation is active.",
           "summary_evidence_grade": "STRONG",
           "fresh_valid_samples": 184,
-          "findings": []
+          "findings": [],
+          "assessment": "UNKNOWN",
+          "checks": [
+            {
+              "code": "TELEMETRY_STALE",
+              "result": "PASSED",
+              "reason_code": "CONDITION_FALSE",
+              "reason": "Reports arrive in time.",
+              "window_start_sim_ms": null,
+              "required_ms": null,
+              "occurrence_id": null
+            },
+            {
+              "code": "EXCESSIVE_RETRIES",
+              "result": "PASSED",
+              "reason_code": "CONDITION_FALSE",
+              "reason": "At most 5 retries were counted in the last 600 s.",
+              "window_start_sim_ms": null,
+              "required_ms": null,
+              "occurrence_id": null
+            },
+            {
+              "code": "DOWNLOAD_STALLED",
+              "result": "NOT_APPLICABLE",
+              "reason_code": "OTHER_STAGE",
+              "reason": "This check belongs to the download, not to this stage (INSTALLING).",
+              "window_start_sim_ms": null,
+              "required_ms": null,
+              "occurrence_id": null
+            },
+            {
+              "code": "NETWORK_THROUGHPUT_LOW",
+              "result": "NOT_APPLICABLE",
+              "reason_code": "OTHER_STAGE",
+              "reason": "This check belongs to the download, not to this stage (INSTALLING).",
+              "window_start_sim_ms": null,
+              "required_ms": null,
+              "occurrence_id": null
+            },
+            {
+              "code": "PROGRESS_REPORTING_MISMATCH",
+              "result": "NOT_APPLICABLE",
+              "reason_code": "OTHER_STAGE",
+              "reason": "This check belongs to the download, not to this stage (INSTALLING).",
+              "window_start_sim_ms": null,
+              "required_ms": null,
+              "occurrence_id": null
+            },
+            {
+              "code": "COVERAGE",
+              "result": "NO_MONITOR",
+              "reason_code": "STAGE_WITHOUT_RULE",
+              "reason": "No rule watches the stage INSTALLING.",
+              "window_start_sim_ms": null,
+              "required_ms": null,
+              "occurrence_id": null
+            }
+          ],
+          "suspended": []
         },
         "findings": [],
         "observed_outcome": null
@@ -14939,7 +15157,65 @@
           "summary_detail": "Fresh evidence is sufficient and no supported abnormal observation is active.",
           "summary_evidence_grade": "STRONG",
           "fresh_valid_samples": 221,
-          "findings": []
+          "findings": [],
+          "assessment": "NORMAL_SUPPORTED",
+          "checks": [
+            {
+              "code": "TELEMETRY_STALE",
+              "result": "NOT_APPLICABLE",
+              "reason_code": "RUN_ENDED",
+              "reason": "The vehicle sent its final report.",
+              "window_start_sim_ms": null,
+              "required_ms": null,
+              "occurrence_id": null
+            },
+            {
+              "code": "EXCESSIVE_RETRIES",
+              "result": "NOT_APPLICABLE",
+              "reason_code": "RUN_ENDED",
+              "reason": "The vehicle sent its final report.",
+              "window_start_sim_ms": null,
+              "required_ms": null,
+              "occurrence_id": null
+            },
+            {
+              "code": "DOWNLOAD_STALLED",
+              "result": "NOT_APPLICABLE",
+              "reason_code": "RUN_ENDED",
+              "reason": "The vehicle sent its final report.",
+              "window_start_sim_ms": null,
+              "required_ms": null,
+              "occurrence_id": null
+            },
+            {
+              "code": "NETWORK_THROUGHPUT_LOW",
+              "result": "NOT_APPLICABLE",
+              "reason_code": "RUN_ENDED",
+              "reason": "The vehicle sent its final report.",
+              "window_start_sim_ms": null,
+              "required_ms": null,
+              "occurrence_id": null
+            },
+            {
+              "code": "PROGRESS_REPORTING_MISMATCH",
+              "result": "NOT_APPLICABLE",
+              "reason_code": "RUN_ENDED",
+              "reason": "The vehicle sent its final report.",
+              "window_start_sim_ms": null,
+              "required_ms": null,
+              "occurrence_id": null
+            },
+            {
+              "code": "FINAL_REPORT",
+              "result": "PASSED",
+              "reason_code": "REPORTED_COMPLETED",
+              "reason": "The final report says COMPLETED.",
+              "window_start_sim_ms": null,
+              "required_ms": null,
+              "occurrence_id": null
+            }
+          ],
+          "suspended": []
         },
         "findings": [],
         "observed_outcome": "COMPLETED"
@@ -19304,7 +19580,65 @@
                 }
               ]
             }
-          ]
+          ],
+          "assessment": "ABNORMAL",
+          "checks": [
+            {
+              "code": "TELEMETRY_STALE",
+              "result": "NOT_APPLICABLE",
+              "reason_code": "RUN_ENDED",
+              "reason": "The vehicle sent its final report.",
+              "window_start_sim_ms": null,
+              "required_ms": null,
+              "occurrence_id": null
+            },
+            {
+              "code": "EXCESSIVE_RETRIES",
+              "result": "NOT_APPLICABLE",
+              "reason_code": "RUN_ENDED",
+              "reason": "The vehicle sent its final report.",
+              "window_start_sim_ms": null,
+              "required_ms": null,
+              "occurrence_id": null
+            },
+            {
+              "code": "DOWNLOAD_STALLED",
+              "result": "NOT_APPLICABLE",
+              "reason_code": "RUN_ENDED",
+              "reason": "The vehicle sent its final report.",
+              "window_start_sim_ms": null,
+              "required_ms": null,
+              "occurrence_id": null
+            },
+            {
+              "code": "NETWORK_THROUGHPUT_LOW",
+              "result": "NOT_APPLICABLE",
+              "reason_code": "RUN_ENDED",
+              "reason": "The vehicle sent its final report.",
+              "window_start_sim_ms": null,
+              "required_ms": null,
+              "occurrence_id": null
+            },
+            {
+              "code": "PROGRESS_REPORTING_MISMATCH",
+              "result": "FAILED",
+              "reason_code": "FINDING_OPEN",
+              "reason": "The display has been more than 10 points behind the received bytes for the full 30 s.",
+              "window_start_sim_ms": null,
+              "required_ms": null,
+              "occurrence_id": "occ_f1000961b390e306de91"
+            },
+            {
+              "code": "FINAL_REPORT",
+              "result": "PASSED",
+              "reason_code": "REPORTED_COMPLETED",
+              "reason": "The final report says COMPLETED.",
+              "window_start_sim_ms": null,
+              "required_ms": null,
+              "occurrence_id": null
+            }
+          ],
+          "suspended": []
         },
         "findings": [
           {

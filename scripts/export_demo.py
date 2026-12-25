@@ -53,13 +53,14 @@ from ota_sim.diagnostics.contracts import (
     SummaryCode,
 )
 from ota_sim.diagnostics.engine import DiagnosticEngine
+from ota_sim.diagnostics.policy import load_default_policy
 from ota_sim.observation.contracts import ObservedSnapshot, OtaStage, ReportableFailureCode
 from ota_sim.simulation.config import SimulationConfig
 from ota_sim.simulation.scenarios import core_config
 
 ROOT = Path(__file__).resolve().parents[1]
 RECORDING_DIR = ROOT / "frontend" / "public" / "recording"
-FORMAT = "ota-recording/1"
+FORMAT = "ota-recording/2"
 STEP_MS = 5000
 STEP_SECONDS = STEP_MS // 1000
 SPLIT_T = 600
@@ -100,6 +101,49 @@ _TERMINAL_OUTCOMES = {
     OtaStage.FAILED: "FAILED",
     OtaStage.CANCELLED: "CANCELLED",
 }
+
+_CHECK_CODES = (
+    "TELEMETRY_STALE",
+    "EXCESSIVE_RETRIES",
+    "DOWNLOAD_STALLED",
+    "NETWORK_THROUGHPUT_LOW",
+    "PROGRESS_REPORTING_MISMATCH",
+)
+_ASSESSMENT_CODES = ("ABNORMAL", "NORMAL_SUPPORTED", "OBSERVING", "UNKNOWN")
+_CHECK_RESULTS = (
+    "PASSED",
+    "PENDING",
+    "FAILED",
+    "NOT_COMPLETED",
+    "UNAVAILABLE",
+    "NOT_APPLICABLE",
+    "NO_MONITOR",
+)
+_CHECK_REASONS = (
+    "CONDITION_FALSE",
+    "CONDITION_HOLDS",
+    "FINDING_OPEN",
+    "WINDOW_FILLING",
+    "FIRST_REPORT_AFTER_GAP",
+    "BYTES_FELL",
+    "NO_TRANSFER",
+    "INTERVAL_WITHOUT_BYTES",
+    "RETRIES_PARTLY_UNSEEN",
+    "NO_REPORT_YET",
+    "REPORTS_STALE",
+    "NOT_CONNECTED",
+    "OTHER_STAGE",
+    "PACKAGE_COMPLETE",
+    "RUN_ENDED",
+    "STAGE_WITHOUT_RULE",
+    "CONNECTION_LOST_WITHOUT_RULE",
+    "PACKAGE_COMPLETE_WITHOUT_RULE",
+    "DISPLAY_AHEAD_WITHOUT_RULE",
+    "PATTERN_WITHOUT_RULE",
+    "REPORTED_COMPLETED",
+    "REPORTED_FAILED",
+    "REPORTED_CANCELLED",
+)
 
 
 # --------------------------------------------------------------------------- strict models
@@ -151,6 +195,70 @@ class FindingValues(_StrictModel):
     compared_values: dict[str, str | StrictInt | StrictBool | None]
 
 
+AssessmentCode = Literal["ABNORMAL", "NORMAL_SUPPORTED", "OBSERVING", "UNKNOWN"]
+CheckCode = Literal[
+    "TELEMETRY_STALE",
+    "EXCESSIVE_RETRIES",
+    "DOWNLOAD_STALLED",
+    "NETWORK_THROUGHPUT_LOW",
+    "PROGRESS_REPORTING_MISMATCH",
+    "FINAL_REPORT",
+    "COVERAGE",
+]
+CheckResult = Literal[
+    "PASSED",
+    "PENDING",
+    "FAILED",
+    "NOT_COMPLETED",
+    "UNAVAILABLE",
+    "NOT_APPLICABLE",
+    "NO_MONITOR",
+]
+CheckReasonCode = Literal[
+    "CONDITION_FALSE",
+    "CONDITION_HOLDS",
+    "FINDING_OPEN",
+    "WINDOW_FILLING",
+    "FIRST_REPORT_AFTER_GAP",
+    "BYTES_FELL",
+    "NO_TRANSFER",
+    "INTERVAL_WITHOUT_BYTES",
+    "RETRIES_PARTLY_UNSEEN",
+    "NO_REPORT_YET",
+    "REPORTS_STALE",
+    "NOT_CONNECTED",
+    "OTHER_STAGE",
+    "PACKAGE_COMPLETE",
+    "RUN_ENDED",
+    "STAGE_WITHOUT_RULE",
+    "CONNECTION_LOST_WITHOUT_RULE",
+    "PACKAGE_COMPLETE_WITHOUT_RULE",
+    "DISPLAY_AHEAD_WITHOUT_RULE",
+    "PATTERN_WITHOUT_RULE",
+    "REPORTED_COMPLETED",
+    "REPORTED_FAILED",
+    "REPORTED_CANCELLED",
+]
+
+
+class CheckRecord(_StrictModel):
+    """One engine check; ``reason`` is an index into the shared text table."""
+
+    code: CheckCode
+    result: CheckResult
+    reason_code: CheckReasonCode
+    reason: StrictInt = Field(ge=0)
+    window_start_sim_ms: StrictInt | None = Field(default=None, ge=0)
+    required_ms: StrictInt | None = Field(default=None, ge=0)
+    occurrence_id: str | None = None
+
+    @model_validator(mode="after")
+    def validate_window(self) -> Self:
+        if (self.window_start_sim_ms is None) != (self.required_ms is None):
+            raise ValueError("a window has both a start and a required time")
+        return self
+
+
 class StepResult(_StrictModel):
     """The engine's diagnostic result for one vehicle at one step."""
 
@@ -159,6 +267,9 @@ class StepResult(_StrictModel):
     summary_evidence_grade: EvidenceGrade
     fresh_valid_samples: StrictInt = Field(ge=0)
     findings: list[FindingValues]
+    assessment: AssessmentCode
+    checks: list[CheckRecord] = Field(min_length=5, max_length=6)
+    suspended: list[str]
 
 
 class StepRecord(_StrictModel):
@@ -218,7 +329,7 @@ class ObservedEnd(_StrictModel):
 class RecordingPart(_StrictModel):
     """One lazily loaded part of the recording; unknown keys are refused."""
 
-    format: Literal["ota-recording/1"]
+    format: Literal["ota-recording/2"]
     part: Literal[1, 2]
     from_t: StrictInt = Field(ge=0)
     to_t: StrictInt = Field(ge=0)
@@ -257,6 +368,16 @@ class RecordingPart(_StrictModel):
         for event in self.events:
             if event.sim_ms > self.t0_sim_ms + self.to_t * 1000:
                 raise ValueError("a part cannot contain an event after its last step")
+        for step in self.steps:
+            for result in step.results:
+                codes = tuple(check.code for check in result.checks)
+                if codes[:5] != _CHECK_CODES:
+                    raise ValueError("the five rules must come first, in the fixed order")
+                if len(codes) == 6 and codes[5] not in ("FINAL_REPORT", "COVERAGE"):
+                    raise ValueError("the sixth check can only be FINAL_REPORT or COVERAGE")
+                for check in result.checks:
+                    if (check.window_start_sim_ms is None) != (check.required_ms is None):
+                        raise ValueError("a check window has both a start and a required time")
         if self.part == 1 and self.end is not None:
             raise ValueError("only the last part may carry the observed end")
         if self.part == 2:
@@ -356,7 +477,7 @@ def _capture(configs: Sequence[SimulationConfig]) -> tuple[list[_Run], int, int,
         raise ValueError(f"the recording needs exactly {VEHICLE_COUNT} configurations")
     captured: list[tuple[SimulationConfig, HeadlessResult, tuple[ObservedSnapshot, ...], int]] = []
     for config in configs:
-        outcome = HeadlessRunner(config).run()
+        outcome = HeadlessRunner(config, policy=load_default_policy()).run()
         observations = outcome.observations
         captured.append((config, outcome, observations, _first_downloading_sim_ms(observations)))
 
@@ -490,6 +611,7 @@ def _step_result(
     table: _TextTable,
     finding_index: dict[tuple[str, str], int],
 ) -> dict[str, object]:
+    payload = result.model_dump(mode="json")
     return {
         "summary": result.summary.value,
         "summary_detail": table.add(result.summary_detail),
@@ -499,6 +621,20 @@ def _step_result(
             _finding_values(finding, synthetic_code, table, finding_index)
             for finding in result.findings
         ],
+        "assessment": payload["assessment"],
+        "checks": [
+            {
+                "code": check["code"],
+                "result": check["result"],
+                "reason_code": check["reason_code"],
+                "reason": table.add(check["reason"]),
+                "window_start_sim_ms": check["window_start_sim_ms"],
+                "required_ms": check["required_ms"],
+                "occurrence_id": check["occurrence_id"],
+            }
+            for check in payload["checks"]
+        ],
+        "suspended": list(payload["suspended"]),
     }
 
 

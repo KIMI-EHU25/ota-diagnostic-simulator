@@ -96,7 +96,6 @@ FORBIDDEN_TOKENS = (
     "created_at",
     "recorded_at",
     "event_id",
-    "state",
     "database",
     "localhost",
 )
@@ -192,6 +191,7 @@ def _text_references(part: dict) -> list[int]:
     for step in part["steps"]:
         for result in step["results"]:
             references.append(result["summary_detail"])
+            references.extend(check["reason"] for check in result["checks"])
             for finding in result["findings"]:
                 if finding["status_reason"] is not None:
                     references.append(finding["status_reason"])
@@ -224,7 +224,7 @@ def test_recording_directory_holds_exactly_the_two_neutral_parts_under_one_megab
     assert sum(sizes.values()) < 1_000_000
     for name, data in committed.items():
         parsed = json.loads(data)
-        assert parsed["format"] == "ota-recording/1"
+        assert parsed["format"] == "ota-recording/2"
         assert parsed["part"] == (1 if name == "part-1.json" else 2)
 
 
@@ -236,6 +236,7 @@ def test_both_parts_validate_against_the_strict_allowlist_models(
         exporter.VehicleRecord,
         exporter.FindingDefinition,
         exporter.FindingValues,
+        exporter.CheckRecord,
         exporter.StepResult,
         exporter.StepRecord,
         exporter.DeliveredReport,
@@ -291,6 +292,7 @@ def test_allowlist_models_refuse_an_unlisted_field_at_every_level(
         ("part", part1, ()),
         ("vehicle", part1, ("vehicles", 0)),
         ("finding definition", part1, ("findings", 0)),
+        ("check", part1, ("steps", 0, "results", 0, "checks", 0)),
         ("report", part1, ("reports", 0)),
         ("step", part1, ("steps", 0)),
         ("step result", part1, ("steps", 0, "results", 0)),
@@ -534,8 +536,6 @@ def test_part_one_contains_no_data_or_hint_of_what_follows_600_seconds(
 
     raw = committed["part-1.json"].decode("utf-8")
     for token in (
-        "COMPLETED",
-        "FAILED",
         "UNCONFIRMED",
         "TRANSFER_TIMEOUT",
         "ENDED_UNRESOLVED",
@@ -547,6 +547,8 @@ def test_part_one_contains_no_data_or_hint_of_what_follows_600_seconds(
         "observed_outcome",
     ):
         assert token not in raw, token
+    # Check results legitimately contain these words; look for an outcome value only.
+    assert '"COMPLETED"' not in raw
     for text in part2["texts"]:
         assert text not in raw
     assert "terminal report" not in raw.lower()
@@ -614,9 +616,9 @@ def test_prose_texts_are_stored_once_and_every_prose_reference_resolves(
 ) -> None:
     part1, part2 = recording["part-1.json"], recording["part-2.json"]
     texts = part1["texts"] + part2["texts"]
-    assert len(texts) == len(set(texts)) == 14
-    assert len(part1["texts"]) == 13
-    assert len(part2["texts"]) == 1
+    assert len(texts) == len(set(texts)) == 40
+    assert len(part1["texts"]) == 28
+    assert len(part2["texts"]) == 12
     assert set(part1["texts"]).isdisjoint(part2["texts"])
     raw = b"".join(committed.values()).decode("utf-8")
     for text in texts:
@@ -629,7 +631,7 @@ def test_prose_texts_are_stored_once_and_every_prose_reference_resolves(
 
     # A part 2 index at or above the part 1 table length must point at part 2's own new text.
     part2_new = {index for index in _text_references(part2) if index >= len(part1["texts"])}
-    assert part2_new == {len(part1["texts"])}
+    assert part2_new == set(range(len(part1["texts"]), len(texts)))
     assert texts[len(part1["texts"])] == "A fresh terminal report reports FAILED."
 
     # Prose lives only in the table; the step/finding/event records hold integer indices.

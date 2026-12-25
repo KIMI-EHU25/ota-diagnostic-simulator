@@ -111,6 +111,9 @@ function joinResult(
     summary_evidence_grade: result.summary_evidence_grade,
     fresh_valid_samples: result.fresh_valid_samples,
     findings,
+    assessment: result.assessment,
+    checks: result.checks.map((check) => ({ ...check, reason: textAt(texts, check.reason) })),
+    suspended: result.suspended,
   };
 }
 

@@ -13,7 +13,7 @@ from typing import Any
 
 from ota_sim.composition.headless import HeadlessRunner
 from ota_sim.diagnostics.engine import DiagnosticEngine
-from ota_sim.diagnostics.policy import load_policy_v1
+from ota_sim.diagnostics.policy import load_default_policy
 from ota_sim.simulation.config import (
     DisplayFreeze,
     Faults,
@@ -126,7 +126,7 @@ def _vehicle(config: SimulationConfig, faults: Faults, t: int, at_end: bool) -> 
     )
     sim_ms = t0 + t * 1000
     observations = [o for o in run.observations if o.delivered_sim_ms <= sim_ms]
-    diagnostics = DiagnosticEngine(load_policy_v1()).evaluate(observations, sim_ms)
+    diagnostics = DiagnosticEngine(load_default_policy()).evaluate(observations, sim_ms)
     reports = [_report(o) for o in observations if o.source_sim_ms >= t0]
     latest = reports[-1] if reports else None
     events = [event for event in diagnostics.events if event.sim_ms <= sim_ms]
@@ -167,6 +167,20 @@ def _vehicle(config: SimulationConfig, faults: Faults, t: int, at_end: bool) -> 
         "summary_evidence_grade": diagnostics.summary_evidence_grade.value,
         "fresh_valid_samples": diagnostics.fresh_valid_samples,
         "findings": findings,
+        "assessment": diagnostics.assessment.value,
+        "checks": [
+            {
+                "code": check.code,
+                "result": check.result,
+                "reason_code": check.reason_code,
+                "reason": check.reason,
+                "window_start_sim_ms": check.window_start_sim_ms,
+                "required_ms": check.required_ms,
+                "occurrence_id": check.occurrence_id,
+            }
+            for check in diagnostics.checks
+        ],
+        "suspended": list(diagnostics.suspended),
     }
     outcome = run.observed_outcome if at_end else None
     return {

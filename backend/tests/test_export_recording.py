@@ -16,7 +16,7 @@ import pytest
 
 from ota_sim.composition.headless import HeadlessRunner
 from ota_sim.diagnostics.engine import DiagnosticEngine, evaluate
-from ota_sim.diagnostics.policy import load_policy_v1
+from ota_sim.diagnostics.policy import load_default_policy
 from ota_sim.simulation.scenarios import core_config
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -37,7 +37,10 @@ def recording() -> dict[str, dict]:
 
 @pytest.fixture(scope="module")
 def engine_runs() -> dict[str, object]:
-    return {case: HeadlessRunner(core_config(case)).run() for case in CASES}
+    return {
+        case: HeadlessRunner(core_config(case), policy=load_default_policy()).run()
+        for case in CASES
+    }
 
 
 # ----------------------------------------------------------------------------- decoder
@@ -149,6 +152,11 @@ def _decode_result(recording: dict[str, dict], t: int, vehicle_index: int) -> di
         "fresh_valid_samples": result["fresh_valid_samples"],
         "findings": findings,
         "events": events,
+        "assessment": result["assessment"],
+        "checks": [
+            {**check, "reason": texts[check["reason"]]} for check in result["checks"]
+        ],
+        "suspended": list(result["suspended"]),
     }
 
 
@@ -175,7 +183,7 @@ def _last_report(recording: dict[str, dict], vehicle_index: int, t: int) -> dict
 def _match_case_vehicle(recording: dict[str, dict], cases: dict[str, object], t: int) -> dict:
     """Find each case's vehicle by its independent engine result, never by a field or name."""
 
-    policy = load_policy_v1()
+    policy = load_default_policy()
     per_vehicle = [_decode_result(recording, t, index) for index in range(3)]
     mapping: dict[str, int] = {}
     for case in CASES:
@@ -192,7 +200,7 @@ def _match_case_vehicle(recording: dict[str, dict], cases: dict[str, object], t:
 def test_values_at_400_600_and_end_equal_an_independent_engine_evaluation(
     recording: dict[str, dict], engine_runs: dict[str, object]
 ) -> None:
-    policy = load_policy_v1()
+    policy = load_default_policy()
     for t in (400, 600, END_T):
         per_vehicle = [_decode_result(recording, t, index) for index in range(3)]
         for case in CASES:
@@ -212,7 +220,7 @@ def test_values_at_400_600_and_end_equal_an_independent_engine_evaluation(
 def test_every_five_second_step_equals_a_fresh_engine_replay(
     recording: dict[str, dict], engine_runs: dict[str, object]
 ) -> None:
-    policy = load_policy_v1()
+    policy = load_default_policy()
     for case in CASES:
         engine = DiagnosticEngine(policy)
         for t in range(0, END_T + 1, 5):
@@ -539,6 +547,6 @@ def test_vehicle_order_and_codes_follow_content_not_the_case_list(
     for case in CASES:
         index = mapping[case]
         expected_end = evaluate(
-            engine_runs[case].observations, load_policy_v1(), T0 + END_T * 1000
+            engine_runs[case].observations, load_default_policy(), T0 + END_T * 1000
         ).model_dump(mode="json")
         assert _decode_result(recording, END_T, index) == expected_end

@@ -112,12 +112,29 @@ describe('findings and outcomes follow the engine, not the old assumptions', () 
       const stale = entry.vehicle.findings.find((finding) => finding.code === 'TELEMETRY_STALE')!;
       expect(stale.status).toBe('OPEN');
       expect(entry.vehicle.findings.some((finding) => finding.status === 'SUSPENDED')).toBe(true);
+      const assessment = assessVehicle(
+        entry.vehicle,
+        entry.positionMs + entry.timeOriginSimMs,
+        entry.timeOriginSimMs,
+      );
+      expect(assessment.assessment).toBe('UNKNOWN');
+      expect(assessment.conclusion.title).toBe('Present state unknown');
+      expect(assessment.conclusion.text).toContain('No current reports');
+      expect(assessment.openFindings.map((finding) => finding.code)).toEqual(['TELEMETRY_STALE']);
+      expect(assessment.suspendedFindings).toHaveLength(1);
+      expect(assessment.conclusion.title).not.toContain('Download stalled');
+      expect(assessment.conclusion.text).not.toContain('Download stalled');
       const text = renderCase(name);
+      expect(text).toContain('Present state unknown');
       expect(text).toContain('No current reports');
       expect(text).toContain(stale.suggested_next_check);
       expect(text).toContain('We cannot see the car’s current state');
-      expect(text).not.toContain('Download stalled');
-      expect(text).not.toContain('Display behind the download');
+      const suspended = assessment.suspendedFindings[0];
+      expect(text).toContain(
+        `${suspended.code === 'DOWNLOAD_STALLED' ? 'Download stalled' : 'Display behind the download'}, confirmed at ${
+          suspended.code === 'DOWNLOAD_STALLED' ? 't = 520 s' : 't = 515 s'
+        }. Not confirmed at present.`,
+      );
       expect(text).not.toContain('The download has stopped');
       expect(text).not.toContain('still downloading');
     }
@@ -136,17 +153,23 @@ describe('findings and outcomes follow the engine, not the old assumptions', () 
   });
 
   it('mentions recovery only when a finding has the RECOVERED resolution', () => {
-    for (const name of ['c_completed_without_any_finding', 'c_completed_with_open_finding']) {
-      const entry = caseByName(name);
-      expect(entry.vehicle.observed_outcome).toBe('COMPLETED');
-      const text = renderCase(name);
-      expect(text).toContain('Completed, confirmed');
-      expect(text).toContain('Nothing for this update.');
-      expect(text).not.toContain('recovered before the end');
-    }
+    const withoutFinding = caseByName('c_completed_without_any_finding');
+    expect(withoutFinding.vehicle.observed_outcome).toBe('COMPLETED');
+    const plainText = renderCase('c_completed_without_any_finding');
+    expect(plainText).toContain('Completed, confirmed');
+    expect(plainText).toContain('Nothing for this update.');
+    expect(plainText).not.toContain('recovered before the end');
+
     const withOpen = caseByName('c_completed_with_open_finding');
     expect(withOpen.vehicle.findings[0].status).toBe('OPEN');
     expect(withOpen.vehicle.findings[0].resolution).toBeNull();
+    expect(withOpen.vehicle.observed_outcome).toBe('COMPLETED');
+    const openText = renderCase('c_completed_with_open_finding');
+    expect(openText).toContain('Display behind the download');
+    expect(openText).toContain('The update is complete.');
+    expect(openText).toContain('Medium severity, since t = 485 s, confirmed at t = 515 s');
+    expect(openText).not.toContain('Nothing for this update.');
+    expect(openText).not.toContain('recovered before the end');
 
     const end = projectRecording(part1, part2, 1_055_000);
     const recovered = end.vehicles.find((vehicle) =>
@@ -170,7 +193,11 @@ describe('the age and evaluation time come from the engine result shown', () => 
     expect(stale.result?.sim_ms).toBe(T0 + 455_000);
     const assessment = assessVehicle(stale, T0 + positionMs, T0);
     expect(assessment.ageMs).toBe(55_000);
-    expect(assessment.conclusion.text).toBe('Last report 55 s old. Present state unknown.');
+    expect(assessment.assessment).toBe('UNKNOWN');
+    expect(assessment.conclusion.title).toBe('Present state unknown');
+    expect(assessment.conclusion.text).toBe(
+      'No current reports: the report age is at or above the telemetry stale limit.',
+    );
 
     const entries = projection.vehicles.map((vehicle) => ({
       vehicle,
@@ -201,13 +228,14 @@ describe('the age and evaluation time come from the engine result shown', () => 
   });
 });
 
-describe('a normal summary does not promise normal operation', () => {
-  it('uses No abnormality confirmed and never Normal operation', () => {
+describe('a positive assessment does not promise normal operation', () => {
+  it('uses Progress confirmed by current evidence and never Normal operation', () => {
     const projection = projectRecording(part1, undefined, 400_000);
     const text = plain(
       renderToStaticMarkup(<ComparisonPage source={sourceFor(projection.vehicles, 400_000)} />),
     );
-    expect(text).toContain('No abnormality confirmed');
+    expect(text).toContain('Progress confirmed by current evidence');
+    expect(text).not.toContain('No abnormality confirmed');
     expect(text).not.toContain('Normal operation');
     expect(text).not.toContain('No abnormal observation');
     const entries = projection.vehicles.map((vehicle) => ({

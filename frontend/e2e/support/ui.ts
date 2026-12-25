@@ -11,13 +11,13 @@ export const part2 = JSON.parse(
 export const CODE_BY_TITLE: Record<string, string> = {
   'Display behind the download': 'PROGRESS_REPORTING_MISMATCH',
   'Download stalled': 'DOWNLOAD_STALLED',
-  'No current reports': 'TELEMETRY_STALE',
+  'Present state unknown': 'TELEMETRY_STALE',
 };
 
 export const TITLE_BY_CODE: Record<string, string> = {
   DOWNLOAD_STALLED: 'Download stalled',
   PROGRESS_REPORTING_MISMATCH: 'Display behind the download',
-  TELEMETRY_STALE: 'No current reports',
+  TELEMETRY_STALE: 'Present state unknown',
 };
 
 export function codesAtBarrier(): Record<string, string> {
@@ -39,7 +39,7 @@ export function endOutcomes(): Record<string, string> {
 export function endTitle(outcome: string): string {
   if (outcome === 'FAILED') return 'Failed, confirmed';
   if (outcome === 'COMPLETED') return 'Completed, confirmed';
-  if (outcome === 'UNCONFIRMED') return 'Unconfirmed';
+  if (outcome === 'UNCONFIRMED') return 'The simulation ended. No final report was received.';
   return outcome;
 }
 
@@ -92,13 +92,14 @@ export async function headerCodes(page: Page): Promise<string[]> {
 
 export async function columnSnapshot(page: Page, code: string): Promise<Record<string, string>> {
   const rows = [
-    'conclusion',
     'owner',
     'received',
     'moving',
     'age',
     'last',
     'trace',
+    'conclusion',
+    'checks',
     'next',
     'tell',
   ];

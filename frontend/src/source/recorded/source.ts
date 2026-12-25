@@ -38,7 +38,7 @@ function isRecordingPart(value: unknown, expectedPart: 1 | 2): value is Recordin
   if (typeof value !== 'object' || value === null) return false;
   const candidate = value as Record<string, unknown>;
   return (
-    candidate.format === 'ota-recording/1' &&
+    candidate.format === 'ota-recording/2' &&
     candidate.part === expectedPart &&
     typeof candidate.from_t === 'number' &&
     typeof candidate.to_t === 'number' &&

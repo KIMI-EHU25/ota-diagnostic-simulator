@@ -14,6 +14,62 @@ export type ObservedOutcome = 'COMPLETED' | 'FAILED' | 'CANCELLED' | 'UNCONFIRME
 export type SummaryCode =
   'CONFIRMED_FAILURE' | 'INSUFFICIENT_EVIDENCE' | 'ABNORMAL_OBSERVATION' | 'NORMAL_OPERATION';
 
+export type AssessmentCode = 'ABNORMAL' | 'NORMAL_SUPPORTED' | 'OBSERVING' | 'UNKNOWN';
+
+export type CheckCode =
+  | 'TELEMETRY_STALE'
+  | 'EXCESSIVE_RETRIES'
+  | 'DOWNLOAD_STALLED'
+  | 'NETWORK_THROUGHPUT_LOW'
+  | 'PROGRESS_REPORTING_MISMATCH'
+  | 'FINAL_REPORT'
+  | 'COVERAGE';
+
+export type CheckResult =
+  | 'PASSED'
+  | 'PENDING'
+  | 'FAILED'
+  | 'NOT_COMPLETED'
+  | 'UNAVAILABLE'
+  | 'NOT_APPLICABLE'
+  | 'NO_MONITOR';
+
+export type CheckReasonCode =
+  | 'CONDITION_FALSE'
+  | 'CONDITION_HOLDS'
+  | 'FINDING_OPEN'
+  | 'WINDOW_FILLING'
+  | 'FIRST_REPORT_AFTER_GAP'
+  | 'BYTES_FELL'
+  | 'NO_TRANSFER'
+  | 'INTERVAL_WITHOUT_BYTES'
+  | 'RETRIES_PARTLY_UNSEEN'
+  | 'NO_REPORT_YET'
+  | 'REPORTS_STALE'
+  | 'NOT_CONNECTED'
+  | 'OTHER_STAGE'
+  | 'PACKAGE_COMPLETE'
+  | 'RUN_ENDED'
+  | 'STAGE_WITHOUT_RULE'
+  | 'CONNECTION_LOST_WITHOUT_RULE'
+  | 'PACKAGE_COMPLETE_WITHOUT_RULE'
+  | 'DISPLAY_AHEAD_WITHOUT_RULE'
+  | 'PATTERN_WITHOUT_RULE'
+  | 'REPORTED_COMPLETED'
+  | 'REPORTED_FAILED'
+  | 'REPORTED_CANCELLED';
+
+/** One built-in check of the assessment, as the engine published it. Text is already prose. */
+export interface CheckView {
+  code: CheckCode;
+  result: CheckResult;
+  reason_code: CheckReasonCode;
+  reason: string;
+  window_start_sim_ms: number | null;
+  required_ms: number | null;
+  occurrence_id: string | null;
+}
+
 export type EvidenceGrade = 'STRONG' | 'MODERATE' | 'LIMITED' | 'INSUFFICIENT';
 export type FindingClassification =
   'OBSERVED_SYMPTOM' | 'POSSIBLE_CONTRIBUTOR' | 'OBSERVABILITY_GAP';
@@ -117,6 +173,9 @@ export interface DiagnosticResultView {
   summary_evidence_grade: EvidenceGrade;
   fresh_valid_samples: number;
   findings: readonly FindingView[];
+  assessment: AssessmentCode;
+  checks: readonly CheckView[];
+  suspended: readonly string[];
 }
 
 /** A technician.session_events projection (diagnostic events only in the recording). */
@@ -149,7 +208,7 @@ export interface DiagnosticPolicyView {
 
 /** Recording envelope fields shared by both parts. */
 export interface RecordingEnvelope {
-  format: 'ota-recording/1';
+  format: 'ota-recording/2';
   part: number;
   from_t: number;
   to_t: number;
@@ -192,6 +251,20 @@ export interface RecordingResult {
   summary_evidence_grade: EvidenceGrade;
   fresh_valid_samples: number;
   findings: readonly RecordingStepFinding[];
+  assessment: AssessmentCode;
+  checks: readonly RecordingCheck[];
+  suspended: readonly string[];
+}
+
+/** One engine check in the recording; ``reason`` indexes the shared text table. */
+export interface RecordingCheck {
+  code: CheckCode;
+  result: CheckResult;
+  reason_code: CheckReasonCode;
+  reason: number;
+  window_start_sim_ms: number | null;
+  required_ms: number | null;
+  occurrence_id: string | null;
 }
 
 export interface RecordingStep {

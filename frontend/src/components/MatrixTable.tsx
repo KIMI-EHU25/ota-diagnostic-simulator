@@ -3,10 +3,15 @@ import type { FindingView, VehicleAtPosition } from '@/contracts';
 import type { Assessment, ConclusionKind, KeyRow } from '@/diagnosis';
 import {
   NO_CAUSE_NOTE,
+  checkObservedText,
+  checkResultWord,
+  checkTitle,
   evidenceGradeWords,
+  keyRowForFinding,
   movingNote,
   nextCheckText,
   summaryLabel,
+  titleForFinding,
 } from '@/diagnosis';
 import {
   comparedEntries,
@@ -39,6 +44,7 @@ interface MatrixTableProps {
 
 type RowKey =
   | 'conclusion'
+  | 'checks'
   | KeyRow
   | 'trace'
   | 'next'
@@ -68,8 +74,18 @@ function tint(kind: ConclusionKind): string {
   return 'none';
 }
 
+function keyRowsFor(assessment: Assessment): ReadonlySet<KeyRow> {
+  const rows = new Set<KeyRow>();
+  for (const finding of assessment.openFindings) {
+    const row = keyRowForFinding(finding);
+    if (row !== null) rows.add(row);
+  }
+  if (rows.size === 0 && assessment.conclusion.key !== null) rows.add(assessment.conclusion.key);
+  return rows;
+}
+
 function keyClass(assessment: Assessment, row: RowKey): string {
-  if (assessment.conclusion.key !== row) return '';
+  if (!keyRowsFor(assessment).has(row as KeyRow)) return '';
   return ` key key-${tint(assessment.conclusion.kind)}`;
 }
 
@@ -78,7 +94,9 @@ function unknownClass(assessment: Assessment, row: RowKey): string {
 }
 
 function keyMark(assessment: Assessment, row: RowKey): ReactNode {
-  return assessment.conclusion.key === row ? <span className="ke">Key evidence</span> : null;
+  return keyRowsFor(assessment).has(row as KeyRow) ? (
+    <span className="ke">Key evidence</span>
+  ) : null;
 }
 
 function NoReport() {
@@ -178,7 +196,7 @@ function renderMoving(entry: VehicleEntry, t0: number): ReactNode {
     return <span className="val">Update ended</span>;
   }
   const latest = entry.vehicle.latest_report;
-  const note = movingNote(assessment, latest?.reported_stage ?? null);
+  const note = movingNote(latest?.reported_stage ?? null);
   return (
     <>
       <div className="two">
@@ -245,10 +263,6 @@ function renderLast(entry: VehicleEntry, t0: number): ReactNode {
   );
 }
 
-function findingForDetails(entry: VehicleEntry): FindingView | null {
-  return entry.assessment.finding;
-}
-
 function evidenceList(finding: FindingView, t0: number): ReactNode {
   const entries = comparedEntries(finding.compared_values, t0);
   if (entries.length === 0) return <span className="muted">No compared values reported.</span>;
@@ -282,24 +296,40 @@ function historyList(finding: FindingView, t0: number): ReactNode {
 }
 
 function ruleCell(entry: VehicleEntry, t0: number): ReactNode {
-  const finding = findingForDetails(entry);
-  if (!finding) return <span className="muted">No rule was met at this position.</span>;
+  const findings = entry.assessment.findings;
+  if (findings.length === 0) {
+    return <span className="muted">No rule was met at this position.</span>;
+  }
   return (
     <>
-      <p>{finding.threshold}</p>
-      <small>
-        {finding.code} · {humanizeIdentifier(finding.classification)} ·{' '}
-        {evidenceGradeWords(finding.evidence_grade)} · detected at{' '}
-        {formatAt(finding.detected_sim_ms, t0)}
-      </small>
+      {findings.map((finding) => (
+        <div className="detail-finding" key={finding.occurrence_id} data-finding={finding.code}>
+          <p>{finding.threshold}</p>
+          <small>
+            {finding.code} · {humanizeIdentifier(finding.classification)} ·{' '}
+            {evidenceGradeWords(finding.evidence_grade)} · detected at{' '}
+            {formatAt(finding.detected_sim_ms, t0)}
+          </small>
+        </div>
+      ))}
     </>
   );
 }
 
 function uncertaintyCell(entry: VehicleEntry): ReactNode {
-  const finding = findingForDetails(entry);
-  if (!finding) return <span className="muted">No finding is open at this position.</span>;
-  return <>{finding.uncertainty}</>;
+  const findings = entry.assessment.findings;
+  if (findings.length === 0) {
+    return <span className="muted">No finding is open at this position.</span>;
+  }
+  return (
+    <>
+      {findings.map((finding) => (
+        <div className="detail-finding" key={finding.occurrence_id} data-finding={finding.code}>
+          {finding.uncertainty}
+        </div>
+      ))}
+    </>
+  );
 }
 
 function summaryCell(entry: VehicleEntry, t0: number): ReactNode {
@@ -314,6 +344,66 @@ function summaryCell(entry: VehicleEntry, t0: number): ReactNode {
         {formatAt(result.sim_ms, t0)}
       </small>
     </>
+  );
+}
+
+function conclusionCell(entry: VehicleEntry, t0: number): ReactNode {
+  const { assessment } = entry;
+  const { conclusion } = assessment;
+  return (
+    <div className={`conclusion conclusion-${conclusion.kind}`}>
+      <div className="conclusion-title">
+        <StatusIcon kind={conclusion.kind} />
+        <span>{conclusion.title}</span>
+      </div>
+      <p>{conclusion.text}</p>
+      {conclusion.detail && conclusion.detail !== conclusion.text && (
+        <small>{conclusion.detail}</small>
+      )}
+      {assessment.suspendedFindings.map((finding) => (
+        <p
+          className="earlier-finding"
+          key={finding.occurrence_id}
+          data-suspended={finding.occurrence_id}
+        >
+          {`${titleForFinding(finding)}, confirmed at ${formatAt(
+            finding.detected_sim_ms,
+            t0,
+          )}. Not confirmed at present.`}
+        </p>
+      ))}
+    </div>
+  );
+}
+
+function checksCell(entry: VehicleEntry): ReactNode {
+  const { checks } = entry.assessment;
+  const result = entry.vehicle.result;
+  if (checks.length === 0) {
+    return <span className="muted">No check result at this position.</span>;
+  }
+  return (
+    <ul className="checks" aria-label="Engine checks">
+      {checks.map((check) => {
+        const observed = result ? checkObservedText(check, result.sim_ms) : null;
+        return (
+          <li
+            key={check.code}
+            className={`check check-${check.result.toLowerCase()}`}
+            data-check={check.code}
+            data-check-result={check.result}
+          >
+            <span className="check-name">{checkTitle(check)}</span>{' '}
+            <span className="check-result">{checkResultWord(check.result)}</span>
+            <span className="check-reason">
+              {' — '}
+              {check.reason}
+              {observed ? ` ${observed}.` : ''}
+            </span>
+          </li>
+        );
+      })}
+    </ul>
   );
 }
 
@@ -343,7 +433,12 @@ export function MatrixTable({
       role="cell"
       data-row={key}
       data-vehicle={entry.vehicle.vehicle.synthetic_code}
-      data-key-evidence={entry.assessment.conclusion.key === key ? 'true' : undefined}
+      data-assessment={
+        key === 'conclusion' && entry.assessment.assessment !== null
+          ? entry.assessment.assessment
+          : undefined
+      }
+      data-key-evidence={keyRowsFor(entry.assessment).has(key as KeyRow) ? 'true' : undefined}
       className={`data-cell cell-${key}${unknownClass(entry.assessment, key)}${keyClass(
         entry.assessment,
         key,
@@ -361,24 +456,6 @@ export function MatrixTable({
     expanded?: boolean;
     render: (entry: VehicleEntry) => ReactNode;
   }> = [
-    {
-      key: 'conclusion',
-      title: 'What can we conclude?',
-      note: 'From delivered reports only',
-      render: (entry) => (
-        <div className={`conclusion conclusion-${entry.assessment.conclusion.kind}`}>
-          <div className="conclusion-title">
-            <StatusIcon kind={entry.assessment.conclusion.kind} />
-            <span>{entry.assessment.conclusion.title}</span>
-          </div>
-          <p>{entry.assessment.conclusion.text}</p>
-          {entry.assessment.conclusion.detail &&
-            entry.assessment.conclusion.detail !== entry.assessment.conclusion.text && (
-              <small>{entry.assessment.conclusion.detail}</small>
-            )}
-        </div>
-      ),
-    },
     {
       key: 'owner',
       title: 'What does the owner see?',
@@ -431,6 +508,18 @@ export function MatrixTable({
       ),
     },
     {
+      key: 'conclusion',
+      title: 'What can we conclude?',
+      note: 'From the engine assessment and delivered reports',
+      render: (entry) => conclusionCell(entry, t0SimMs),
+    },
+    {
+      key: 'checks',
+      title: 'What is not known?',
+      note: 'Every engine check and its result',
+      render: (entry) => checksCell(entry),
+    },
+    {
       key: 'next',
       title: 'What to check next?',
       note: 'From the diagnostic policy',
@@ -463,28 +552,44 @@ export function MatrixTable({
         title: 'What evidence is this based on?',
         note: 'Compared values in this result',
         expanded: true,
-        render: (entry) => {
-          const finding = findingForDetails(entry);
-          return finding ? (
-            evidenceList(finding, t0SimMs)
+        render: (entry) =>
+          entry.assessment.findings.length > 0 ? (
+            <>
+              {entry.assessment.findings.map((finding) => (
+                <div
+                  className="detail-finding"
+                  key={finding.occurrence_id}
+                  data-finding={finding.code}
+                >
+                  {evidenceList(finding, t0SimMs)}
+                </div>
+              ))}
+            </>
           ) : (
             <span className="muted">No finding evidence at this position.</span>
-          );
-        },
+          ),
       },
       {
         key: 'history',
         title: 'What happened to the finding?',
         note: 'Engine diagnostic events so far',
         expanded: true,
-        render: (entry) => {
-          const finding = findingForDetails(entry);
-          return finding ? (
-            historyList(finding, t0SimMs)
+        render: (entry) =>
+          entry.assessment.findings.length > 0 ? (
+            <>
+              {entry.assessment.findings.map((finding) => (
+                <div
+                  className="detail-finding"
+                  key={finding.occurrence_id}
+                  data-finding={finding.code}
+                >
+                  {historyList(finding, t0SimMs)}
+                </div>
+              ))}
+            </>
           ) : (
             <span className="muted">No finding event yet.</span>
-          );
-        },
+          ),
       },
       {
         key: 'uncertainty',

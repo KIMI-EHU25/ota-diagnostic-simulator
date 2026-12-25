@@ -46,14 +46,16 @@ test('opens at the 600 s barrier paused with three conclusions and the required 
   expect(await conclusions(page)).toEqual({
     [stall]: 'Download stalled',
     [mismatch]: 'Display behind the download',
-    [stale]: 'No current reports',
+    [stale]: 'Present state unknown',
   });
 
   // The stalled vehicle: fresh reports, zero throughput, no retained-byte progress.
   await expect(cell(page, stall, 'conclusion')).toContainText(
     'No new bytes for 200 s, while reports keep arriving.',
   );
-  await expect(cell(page, stall, 'conclusion')).toContainText('High severity, since t = 400 s');
+  await expect(cell(page, stall, 'conclusion')).toContainText(
+    'High severity, since t = 400 s, confirmed at t = 520 s',
+  );
   await expect(cell(page, stall, 'owner')).toContainText('50 %');
   await expect(cell(page, stall, 'received')).toContainText('50 %');
   await expect(cell(page, stall, 'received')).toContainText('500 of 1,000 MB');
@@ -72,19 +74,21 @@ test('opens at the 600 s barrier paused with three conclusions and the required 
   await expect(cell(page, mismatch, 'conclusion')).toContainText(
     'Medium severity, since t = 485 s',
   );
+  await expect(cell(page, mismatch, 'conclusion')).toContainText('confirmed at t = 515 s');
   await expect(cell(page, mismatch, 'owner')).toContainText('50 %');
   await expect(cell(page, mismatch, 'received')).toContainText('75 %');
   await expect(cell(page, mismatch, 'received')).toContainText('750 of 1,000 MB');
   await expect(cell(page, mismatch, 'moving')).toContainText('10 Mbps');
-  await expect(cell(page, mismatch, 'moving')).toContainText('About 200 s of download left');
+  await expect(cell(page, mismatch, 'moving')).toContainText('No time estimate');
   await expect(cell(page, mismatch, 'received')).toHaveAttribute('data-key-evidence', 'true');
   await expect(cell(page, mismatch, 'received')).toContainText('Key evidence');
 
   // The missing-telemetry vehicle: nothing current may look like zero or like a measurement.
+  await expect(cell(page, stale, 'conclusion')).toContainText('Present state unknown');
+  await expect(cell(page, stale, 'conclusion')).toContainText('No current reports');
   await expect(cell(page, stale, 'conclusion')).toContainText(
-    'Last report 200 s old. Present state unknown.',
+    'Medium severity, since t = 415 s, confirmed at t = 415 s',
   );
-  await expect(cell(page, stale, 'conclusion')).toContainText('Medium severity, since t = 415 s');
   await expect(cell(page, stale, 'owner')).toContainText('Unknown now');
   await expect(cell(page, stale, 'owner')).toContainText('was 50 % at t = 400 s');
   await expect(cell(page, stale, 'received')).toContainText('Unknown now');
@@ -104,6 +108,40 @@ test('opens at the 600 s barrier paused with three conclusions and the required 
 
   // Exactly one key-evidence cell per vehicle column, on the row the code chooses.
   await expect(page.locator('[data-key-evidence="true"]')).toHaveCount(3);
+  const bodyText = await page.locator('body').innerText();
+  expect(bodyText).not.toMatch(/download left|seconds until/i);
+
+  // Every check has a word, and a missing or inapplicable check is not styled as passed.
+  await expect(page.locator('[data-row="checks"] [data-check]')).toHaveCount(15);
+  await expect(
+    cell(page, stall, 'checks').locator('[data-check="DOWNLOAD_STALLED"]'),
+  ).toHaveAttribute('data-check-result', 'FAILED');
+  await expect(
+    cell(page, stall, 'checks').locator('[data-check="DOWNLOAD_STALLED"]'),
+  ).toContainText('Failed');
+  await expect(
+    cell(page, stall, 'checks').locator('[data-check="NETWORK_THROUGHPUT_LOW"]'),
+  ).toHaveAttribute('data-check-result', 'NOT_COMPLETED');
+  await expect(
+    cell(page, stall, 'checks').locator('[data-check="NETWORK_THROUGHPUT_LOW"]'),
+  ).toContainText('Not completed');
+  await expect(cell(page, stale, 'checks').locator('[data-check="TELEMETRY_STALE"]')).toContainText(
+    'Failed',
+  );
+  await expect(
+    cell(page, stale, 'checks').locator('[data-check="DOWNLOAD_STALLED"]'),
+  ).toHaveAttribute('data-check-result', 'UNAVAILABLE');
+  await expect(
+    cell(page, stale, 'checks').locator('[data-check="DOWNLOAD_STALLED"]'),
+  ).toContainText('Unavailable');
+  await expect(cell(page, stale, 'checks').locator('[data-check="DOWNLOAD_STALLED"]')).toHaveClass(
+    /check-unavailable/,
+  );
+  await expect(
+    cell(page, stale, 'checks').locator('[data-check="DOWNLOAD_STALLED"]'),
+  ).not.toHaveClass(/check-passed/);
+  await expect(cell(page, stall, 'conclusion')).toHaveAttribute('data-assessment', 'ABNORMAL');
+  await expect(cell(page, stale, 'conclusion')).toHaveAttribute('data-assessment', 'UNKNOWN');
 
   const captions = await page.locator('figure.trace figcaption').allTextContents();
   expect(captions).toHaveLength(3);
@@ -123,7 +161,7 @@ test('at 400 s all three report the same values and no finding is open', async (
   const codes = await headerCodes(page);
   expect(codes).toHaveLength(3);
   expect(await conclusions(page)).toEqual(
-    Object.fromEntries(codes.map((code) => [code, 'No abnormality confirmed'])),
+    Object.fromEntries(codes.map((code) => [code, 'Progress confirmed by current evidence'])),
   );
   for (const code of codes) {
     await expect(cell(page, code, 'owner')).toContainText('50 %');
@@ -133,15 +171,65 @@ test('at 400 s all three report the same values and no finding is open', async (
     await expect(cell(page, code, 'age')).toContainText('0 s');
     await expect(cell(page, code, 'last')).toContainText('Downloading');
     await expect(cell(page, code, 'conclusion')).toContainText(
-      'Fresh reports, and no rule is met.',
+      'Fresh evidence is sufficient and no supported abnormal observation is active.',
     );
+    await expect(cell(page, code, 'conclusion')).toHaveAttribute(
+      'data-assessment',
+      'NORMAL_SUPPORTED',
+    );
+    await expect(cell(page, code, 'checks').locator('[data-check-result="PASSED"]')).toHaveCount(5);
+    await expect(cell(page, code, 'checks').locator('.check-passed')).toHaveCount(5);
   }
   await expect(page.locator('[data-key-evidence="true"]')).toHaveCount(0);
   const tableText = await page.locator('table.matrix').innerText();
-  for (const title of ['Download stalled', 'Display behind the download', 'No current reports']) {
+  for (const title of ['Display behind the download', 'No current reports']) {
     expect(tableText).not.toContain(title);
   }
   await expect(page.locator('thead th.vehicle-head')).toHaveCount(3);
+});
+
+test('the assessed page keeps the four levels in order and shows the observed window', async ({
+  page,
+}) => {
+  await gotoReady(page);
+  const firstCode = (await headerCodes(page))[0];
+  const rowOrder = await page
+    .locator(`td[data-vehicle="${firstCode}"]`)
+    .evaluateAll((cells) => cells.map((element) => element.getAttribute('data-row')));
+  expect(rowOrder).toEqual([
+    'owner',
+    'received',
+    'moving',
+    'age',
+    'last',
+    'trace',
+    'conclusion',
+    'checks',
+    'next',
+    'tell',
+  ]);
+
+  await page.getByRole('button', { name: '0 s', exact: true }).click();
+  await expect(page.locator('h1')).toHaveText(
+    'All three owners report 0 %, and no finding is open.',
+  );
+  await expect(page.locator('td[data-row="conclusion"][data-assessment="OBSERVING"]')).toHaveCount(
+    3,
+  );
+  for (const code of await headerCodes(page)) {
+    await expect(cell(page, code, 'conclusion')).toContainText(
+      'No abnormality confirmed. Still checking:',
+    );
+    const throughput = cell(page, code, 'checks').locator('[data-check="NETWORK_THROUGHPUT_LOW"]');
+    await expect(throughput).toHaveAttribute('data-check-result', 'NOT_COMPLETED');
+    await expect(throughput).toContainText('Not completed');
+    await expect(throughput).toContainText('0 of 30 s observed');
+  }
+
+  await page.getByRole('button', { name: '400 s', exact: true }).click();
+  await expect(
+    page.locator('td[data-row="conclusion"][data-assessment="NORMAL_SUPPORTED"]'),
+  ).toHaveCount(3);
 });
 
 test('nothing after 600 s is shown or requested; end and going back hide it again', async ({
@@ -177,6 +265,25 @@ test('nothing after 600 s is shown or requested; end and going back hide it agai
   const failed = outcomeCode('FAILED');
   const completed = outcomeCode('COMPLETED');
   const unconfirmed = outcomeCode('UNCONFIRMED');
+  const completedChecks = cell(page, completed, 'checks');
+  await expect(completedChecks.locator('[data-check="FINAL_REPORT"]')).toHaveAttribute(
+    'data-check-result',
+    'PASSED',
+  );
+  await expect(completedChecks.locator('[data-check="FINAL_REPORT"]')).toContainText('Passed');
+  await expect(completedChecks.locator('[data-check="TELEMETRY_STALE"]')).toHaveAttribute(
+    'data-check-result',
+    'NOT_APPLICABLE',
+  );
+  await expect(completedChecks.locator('[data-check="TELEMETRY_STALE"]')).toContainText(
+    'Not applicable',
+  );
+  await expect(completedChecks.locator('[data-check="TELEMETRY_STALE"]')).not.toHaveClass(
+    /check-passed/,
+  );
+  await expect(cell(page, failed, 'checks').locator('[data-check="FINAL_REPORT"]')).toContainText(
+    'Failed',
+  );
   await expect(cell(page, failed, 'conclusion')).toContainText('TRANSFER_TIMEOUT');
   await expect(cell(page, failed, 'conclusion')).toContainText('at t = 700 s');
   await expect(cell(page, failed, 'last')).toContainText('Failed');
@@ -241,7 +348,7 @@ test('all six vehicle orders keep each vehicle intact and label the right column
   const titles = await conclusions(page);
   expect(titles[codesAtBarrier().DOWNLOAD_STALLED]).toBe('Download stalled');
   expect(titles[codesAtBarrier().PROGRESS_REPORTING_MISMATCH]).toBe('Display behind the download');
-  expect(titles[codesAtBarrier().TELEMETRY_STALE]).toBe('No current reports');
+  expect(titles[codesAtBarrier().TELEMETRY_STALE]).toBe('Present state unknown');
 });
 
 test('every visible control works: play/pause, speed, checkpoints, rules and replay', async ({
@@ -621,22 +728,20 @@ test.describe('responsive geometry', () => {
       hasTouch: true,
     });
 
-    test('all three vehicles show conclusion, owner display and received progress before the dock', async ({
-      page,
-    }) => {
+    test('all three vehicles show the observed rows before the dock', async ({ page }) => {
       await gotoReady(page);
       const top = await dockTop(page);
       const codes = await headerCodes(page);
       expect(codes).toHaveLength(3);
       const lefts: number[] = [];
       for (const code of codes) {
-        for (const row of ['conclusion', 'owner', 'received']) {
+        for (const row of ['owner', 'received', 'moving', 'age', 'last']) {
           const box = await cell(page, code, row).boundingBox();
           expect(box, `${code} ${row}`).not.toBeNull();
           expect(box!.y).toBeGreaterThanOrEqual(0);
           expect(box!.y + box!.height).toBeLessThanOrEqual(top + 0.5);
           expect(box!.x + box!.width).toBeLessThanOrEqual(390.5);
-          if (row === 'conclusion') lefts.push(box!.x);
+          if (row === 'owner') lefts.push(box!.x);
         }
       }
       expect([...lefts].sort((a, b) => a - b)).toEqual(lefts);

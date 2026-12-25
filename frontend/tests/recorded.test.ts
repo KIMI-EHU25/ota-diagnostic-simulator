@@ -1,8 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import rawPart1 from '../public/recording/part-1.json';
 import rawPart2 from '../public/recording/part-2.json';
 import type { RecordingPart } from '@/contracts';
-import { projectRecording } from '@/source/recorded';
+import { createRecordedSource, projectRecording } from '@/source/recorded';
 
 const part1 = rawPart1 as unknown as RecordingPart;
 const part2 = rawPart2 as unknown as RecordingPart;
@@ -80,5 +80,76 @@ describe('recorded release projection', () => {
       expect(vehicle.findings).toEqual([]);
     }
     expect(projection.vehicles).toHaveLength(3);
+  });
+
+  it('every result carries the engine assessment, checks in fixed order and suspended ids', () => {
+    const ruleOrder = [
+      'TELEMETRY_STALE',
+      'EXCESSIVE_RETRIES',
+      'DOWNLOAD_STALLED',
+      'NETWORK_THROUGHPUT_LOW',
+      'PROGRESS_REPORTING_MISMATCH',
+    ];
+    for (const part of [part1, part2]) {
+      expect(part.format).toBe('ota-recording/2');
+      for (const step of part.steps) {
+        for (const result of step.results) {
+          expect(['ABNORMAL', 'NORMAL_SUPPORTED', 'OBSERVING', 'UNKNOWN']).toContain(
+            result.assessment,
+          );
+          expect(result.checks.map((check) => check.code).slice(0, 5)).toEqual(ruleOrder);
+          expect(result.checks.length === 5 || result.checks.length === 6).toBe(true);
+          expect(Array.isArray(result.suspended)).toBe(true);
+        }
+      }
+    }
+    const barrier = projectRecording(part1, undefined, 600_000);
+    const checks = barrier.vehicles[0].result!.checks;
+    expect(
+      checks.every((check) => typeof check.reason === 'string' && check.reason.length > 0),
+    ).toBe(true);
+    expect(barrier.vehicles[0].result!.suspended).toEqual([]);
+  });
+
+  it('refuses an older or unknown recording format for either part', async () => {
+    const fakeResponse = (body: unknown): Response =>
+      new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+
+    async function loadWith(badPart: 1 | 2, badFormat: string): Promise<void> {
+      const fetchImpl = (async (input: RequestInfo | URL) => {
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        const part = url.endsWith('part-2.json') ? 2 : 1;
+        if (part === badPart)
+          return fakeResponse({ ...(part === 1 ? part1 : part2), format: badFormat });
+        return fakeResponse(part === 1 ? part1 : part2);
+      }) as typeof fetch;
+      const source = createRecordedSource({
+        baseUrl: 'https://recording.invalid/recording/',
+        fetchImpl,
+      });
+      if (badPart === 1) {
+        // The first part is validated when it loads; the page refuses it at once.
+        await vi.waitFor(() => expect(source.getState().status).toBe('error'));
+      } else {
+        await vi.waitFor(() => expect(source.getState().status).toBe('ready'));
+        source.seekToEnd();
+        await vi.waitFor(() => expect(source.getState().status).toBe('error'));
+      }
+      expect(source.getState().error).toBe(
+        badPart === 1
+          ? 'The recorded comparison could not be loaded.'
+          : 'The rest of the recording could not be loaded.',
+      );
+      source.dispose();
+    }
+
+    await loadWith(1, 'ota-recording/1');
+    await loadWith(1, 'ota-recording/9');
+    await loadWith(2, 'ota-recording/1');
+    await loadWith(2, 'ota-recording/9');
   });
 });

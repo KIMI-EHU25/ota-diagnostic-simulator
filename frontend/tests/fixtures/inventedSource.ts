@@ -6,7 +6,14 @@
  * implements the same ComparisonSource interface; no component is changed.
  */
 
-import type { FindingView, RecordedReport, VehicleAtPosition, VehicleView } from '@/contracts';
+import type {
+  AssessmentCode,
+  CheckView,
+  FindingView,
+  RecordedReport,
+  VehicleAtPosition,
+  VehicleView,
+} from '@/contracts';
 import type { ComparisonSource, SourceState } from '@/source';
 
 const CODES = ['INV-A1', 'INV-B2', 'INV-C3'] as const;
@@ -84,6 +91,58 @@ function inventedFinding(simMs: number): FindingView {
   };
 }
 
+function inventedChecks(active: boolean): CheckView[] {
+  return [
+    {
+      code: 'TELEMETRY_STALE',
+      result: 'PASSED',
+      reason_code: 'CONDITION_FALSE',
+      reason: 'The invented source delivers reports.',
+      window_start_sim_ms: null,
+      required_ms: null,
+      occurrence_id: null,
+    },
+    {
+      code: 'EXCESSIVE_RETRIES',
+      result: active ? 'FAILED' : 'PASSED',
+      reason_code: active ? 'FINDING_OPEN' : 'CONDITION_FALSE',
+      reason: active
+        ? 'The invented check found a made-up rule.'
+        : 'The invented retry count is low.',
+      window_start_sim_ms: null,
+      required_ms: null,
+      occurrence_id: active ? 'invented-occurrence' : null,
+    },
+    {
+      code: 'DOWNLOAD_STALLED',
+      result: 'PASSED',
+      reason_code: 'CONDITION_FALSE',
+      reason: 'The invented download moves.',
+      window_start_sim_ms: null,
+      required_ms: null,
+      occurrence_id: null,
+    },
+    {
+      code: 'NETWORK_THROUGHPUT_LOW',
+      result: 'PASSED',
+      reason_code: 'CONDITION_FALSE',
+      reason: 'The invented rate is fast enough.',
+      window_start_sim_ms: null,
+      required_ms: null,
+      occurrence_id: null,
+    },
+    {
+      code: 'PROGRESS_REPORTING_MISMATCH',
+      result: 'PASSED',
+      reason_code: 'CONDITION_FALSE',
+      reason: 'The invented display matches the invented bytes.',
+      window_start_sim_ms: null,
+      required_ms: null,
+      occurrence_id: null,
+    },
+  ];
+}
+
 interface Frame {
   vehicle: number;
   retained: number;
@@ -123,6 +182,7 @@ export function createInventedSource(): InventedSource {
       const latest = vehicleReports.length > 0 ? vehicleReports[vehicleReports.length - 1] : null;
       const activeFinding = index === 0 && findingSince !== null;
       const findings = activeFinding ? [inventedFinding(findingSince ?? 0)] : [];
+      const assessment: AssessmentCode = activeFinding ? 'ABNORMAL' : 'NORMAL_SUPPORTED';
       const result = latest
         ? {
             sim_ms: positionMs,
@@ -135,6 +195,9 @@ export function createInventedSource(): InventedSource {
             summary_evidence_grade: 'LIMITED' as const,
             fresh_valid_samples: vehicleReports.length,
             findings,
+            assessment,
+            checks: inventedChecks(activeFinding),
+            suspended: [] as string[],
           }
         : null;
       return {

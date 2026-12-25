@@ -464,6 +464,99 @@ main {
   margin-top: 4px;
 }
 
+.earlier-finding {
+  margin-top: 6px;
+  padding-left: 7px;
+  border-left: 2px solid var(--edge);
+  color: var(--ink2);
+  font-size: 12.5px;
+  line-height: 1.35;
+}
+
+.detail-finding + .detail-finding {
+  margin-top: 9px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.checks {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--ink2);
+}
+
+.check {
+  padding-left: 6px;
+  border-left: 2px solid var(--edge);
+}
+
+.check-name {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.check-result {
+  display: inline-block;
+  padding: 0 3px;
+  border: 1px solid currentColor;
+  border-radius: 2px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.035em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.check-passed {
+  border-left-color: var(--ok);
+}
+
+.check-passed .check-result {
+  color: var(--ok);
+  border-style: solid;
+}
+
+.check-pending,
+.check-not_completed {
+  border-left-color: var(--med);
+}
+
+.check-pending .check-result,
+.check-not_completed .check-result {
+  color: var(--med);
+  border-style: dashed;
+}
+
+.check-failed {
+  border-left-color: var(--high);
+}
+
+.check-failed .check-result {
+  color: var(--high);
+  border-style: solid;
+}
+
+/* Missing and inapplicable checks are words and an outline, never the passed green. */
+.check-unavailable,
+.check-not_applicable,
+.check-no_monitor {
+  border-left-style: dotted;
+  border-left-color: var(--edge);
+}
+
+.check-unavailable .check-result,
+.check-not_applicable .check-result,
+.check-no_monitor .check-result {
+  color: var(--ink2);
+  border-style: dotted;
+}
+
 .two {
   display: flex;
   flex-wrap: wrap;

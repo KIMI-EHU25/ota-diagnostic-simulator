@@ -1,13 +1,20 @@
 /**
  * Finding code -> title, tint, key evidence and wording, plus the conclusion that
- * follows from the engine's result and delivered reports at this position.
+ * follows from the engine's assessment, checks and delivered reports at this
+ * position.
  *
  * This module never sees a source, a clock, a vehicle code, a scenario, a seed or
  * the recording. A known code has authored wording; an unseen code falls back to
- * the engine's own threshold text and generic words instead of a guess.
+ * the engine's own threshold text and generic words instead of a guess. The page
+ * never turns a threshold or a window into a result of its own: it only reads
+ * what the engine calculated.
  */
 
 import type {
+  AssessmentCode,
+  CheckResult,
+  CheckView,
+  DiagnosticResultView,
   EvidenceGrade,
   FindingSeverity,
   FindingStatus,
@@ -21,7 +28,6 @@ import type {
 } from '@/contracts';
 import {
   formatAt,
-  formatEta,
   formatPercent,
   formatSecondsValue,
   humanizeIdentifier,
@@ -45,17 +51,21 @@ export interface Conclusion {
 
 export interface Assessment {
   hasReport: boolean;
+  /** True when current reports are missing; the current readings are then unknown. */
   unknown: boolean;
   conclusion: Conclusion;
   /** Active finding first, otherwise the last finding the engine reported. */
   finding: FindingView | null;
   findings: readonly FindingView[];
+  openFindings: readonly FindingView[];
+  suspendedFindings: readonly FindingView[];
+  checks: readonly CheckView[];
+  assessment: AssessmentCode | null;
   ownerDisplay: Reading<number>;
   receivedProgress: Reading<ReceivedProgressValue>;
   throughput: Reading<number>;
   lastStage: Reading<StageReadingValue>;
   ageMs: number | null;
-  etaMs: number | null;
   terminal: boolean;
 }
 
@@ -71,25 +81,33 @@ const AFTER_DOWNLOAD = new Set([
 ]);
 
 /** A note for the throughput row; "Download finished" only after the download stage. */
-export function movingNote(assessment: Assessment, stage: string | null): string {
-  if (assessment.etaMs !== null) return formatEta(assessment.etaMs);
+export function movingNote(stage: string | null): string {
   if (stage !== null && AFTER_DOWNLOAD.has(stage)) return 'Download finished';
   return 'No time estimate';
 }
 
-/** Recovery may be mentioned only for a finding whose resolution is RECOVERED. */
+/** Every open finding names its next check; a suspended earlier finding keeps its own. */
 export function nextCheckText(assessment: Assessment): string {
-  const finding = assessment.conclusion.finding;
-  if (assessment.conclusion.kind === 'ok') {
-    return finding?.resolution === 'RECOVERED'
+  if (assessment.openFindings.length > 0) {
+    return joinUnique(assessment.openFindings.map((finding) => finding.suggested_next_check));
+  }
+  if (assessment.suspendedFindings.length > 0) {
+    return joinUnique(assessment.suspendedFindings.map((finding) => finding.suggested_next_check));
+  }
+  const finding = assessment.finding;
+  if (finding?.resolution === 'RECOVERED') {
+    return assessment.conclusion.kind === 'ok'
       ? 'Nothing for this update. The finding recovered before the end.'
-      : 'Nothing for this update.';
+      : 'The finding recovered. No further check is suggested for it.';
   }
-  if (assessment.conclusion.kind === 'none' && finding?.resolution === 'RECOVERED') {
-    return 'The finding recovered. No further check is suggested for it.';
-  }
-  if (finding) return finding.suggested_next_check;
+  if (assessment.assessment === 'ABNORMAL' && finding) return finding.suggested_next_check;
+  if (assessment.conclusion.kind === 'ok') return 'Nothing for this update.';
+  if (assessment.conclusion.kind === 'none' && finding) return finding.suggested_next_check;
   return 'No check suggested.';
+}
+
+function joinUnique(values: readonly string[]): string {
+  return [...new Set(values.filter((value) => value.length > 0))].join(' ');
 }
 
 /** Rules-row label: the page never uses the phrase "Normal operation". */
@@ -104,6 +122,7 @@ const TITLES: Record<string, string> = {
   TELEMETRY_STALE: 'No current reports',
   NETWORK_THROUGHPUT_LOW: 'Slow download',
   EXCESSIVE_RETRIES: 'Too many retries',
+  VERIFICATION_FAILED: 'Verification failed',
 };
 
 const KEY_BY_CODE: Record<string, KeyRow> = {
@@ -112,6 +131,7 @@ const KEY_BY_CODE: Record<string, KeyRow> = {
   TELEMETRY_STALE: 'age',
   NETWORK_THROUGHPUT_LOW: 'moving',
   EXCESSIVE_RETRIES: 'last',
+  VERIFICATION_FAILED: 'last',
 };
 
 const KIND_BY_CODE: Record<string, ConclusionKind> = {
@@ -120,6 +140,7 @@ const KIND_BY_CODE: Record<string, ConclusionKind> = {
   TELEMETRY_STALE: 'unk',
   NETWORK_THROUGHPUT_LOW: 'med',
   EXCESSIVE_RETRIES: 'med',
+  VERIFICATION_FAILED: 'high',
 };
 
 const STATUS_WORDS: Record<FindingStatus, string> = {
@@ -129,9 +150,15 @@ const STATUS_WORDS: Record<FindingStatus, string> = {
   ENDED_UNRESOLVED: 'ended without recovery',
 };
 
-function isActive(finding: FindingView): boolean {
-  return finding.status === 'OPEN' || finding.status === 'SUSPENDED';
-}
+const CHECK_RESULT_WORDS: Record<CheckResult, string> = {
+  PASSED: 'Passed',
+  PENDING: 'Pending',
+  FAILED: 'Failed',
+  NOT_COMPLETED: 'Not completed',
+  UNAVAILABLE: 'Unavailable',
+  NOT_APPLICABLE: 'Not applicable',
+  NO_MONITOR: 'No monitor',
+};
 
 function capitalize(value: string): string {
   return value.length === 0 ? value : value[0].toUpperCase() + value.slice(1);
@@ -158,17 +185,20 @@ function kindForFinding(finding: FindingView): ConclusionKind {
   return 'none';
 }
 
-function severityLine(finding: FindingView, t0SimMs: number): string {
-  const severity = capitalize(finding.severity.toLowerCase());
-  return `${severity} severity, since ${formatAt(finding.first_seen_sim_ms, t0SimMs)}`;
+/** The two times a finding carries, in the engine's virtual time. */
+export function findingTimes(finding: FindingView, t0SimMs: number): string {
+  return `since ${formatAt(finding.first_seen_sim_ms, t0SimMs)}, confirmed at ${formatAt(
+    finding.detected_sim_ms,
+    t0SimMs,
+  )}`;
+}
+
+function findingDetailLine(finding: FindingView, t0SimMs: number): string {
+  return `${capitalize(finding.severity.toLowerCase())} severity, ${findingTimes(finding, t0SimMs)}`;
 }
 
 function findingStatusLine(finding: FindingView): string {
   return `${titleForFinding(finding)}: ${STATUS_WORDS[finding.status]}`;
-}
-
-function timeOrNow(value: number | null, fallback: number): number {
-  return value ?? fallback;
 }
 
 function findingStatement(finding: FindingView): string {
@@ -199,6 +229,8 @@ function findingStatement(finding: FindingView): string {
         ? 'The last report is old. Present state unknown.'
         : `Last report ${formatSecondsValue(age)} old. Present state unknown.`;
     }
+    case 'VERIFICATION_FAILED':
+      return 'The vehicle reported that the package check failed.';
     default:
       return finding.threshold
         ? `Rule met: ${finding.threshold}.`
@@ -219,20 +251,38 @@ function findingOwnerWording(finding: FindingView): string | null {
     }
     case 'TELEMETRY_STALE':
       return 'We cannot see the car’s current state. The update may be running, stopped or finished.';
+    case 'VERIFICATION_FAILED':
+      return 'The update did not finish. The vehicle reported that the package check failed. Please keep this report.';
     default:
       return null;
   }
 }
 
-function activeConclusion(finding: FindingView, t0SimMs: number): Conclusion {
+function tellForFindings(findings: readonly FindingView[]): string | null {
+  const tells = findings.map(findingOwnerWording).filter((tell): tell is string => tell !== null);
+  return tells.length > 0 ? tells.join(' ') : null;
+}
+
+/** A card for one or more open findings: every finding is named and keeps both times. */
+function findingsConclusion(findings: readonly FindingView[], t0SimMs: number): Conclusion {
+  const primary = findings[0];
+  const title = findings.map(titleForFinding).join(' and ');
+  const text = findings.map(findingStatement).join(' ');
+  const detail = findings
+    .map((finding) =>
+      findings.length === 1
+        ? findingDetailLine(finding, t0SimMs)
+        : `${titleForFinding(finding)}: ${findingDetailLine(finding, t0SimMs)}.`,
+    )
+    .join(' ');
   return {
-    kind: kindForFinding(finding),
-    title: titleForFinding(finding),
-    text: findingStatement(finding),
-    detail: severityLine(finding, t0SimMs),
-    key: keyRowForFinding(finding),
-    tell: findingOwnerWording(finding),
-    finding,
+    kind: kindForFinding(primary),
+    title,
+    text,
+    detail,
+    key: keyRowForFinding(primary),
+    tell: tellForFindings(findings),
+    finding: primary,
   };
 }
 
@@ -241,48 +291,160 @@ function terminalReading<T>(value: T, atSimMs: number, unknownNow: boolean): Rea
   return { state: 'current', value, at_sim_ms: atSimMs };
 }
 
+/** The observed time only, from the engine's window and the evaluation time of the result. */
+export function checkObservedText(check: CheckView, resultSimMs: number): string | null {
+  if (check.window_start_sim_ms === null || check.required_ms === null) return null;
+  const observed = Math.max(0, resultSimMs - check.window_start_sim_ms);
+  return `${trimDecimal(observed / 1000, 1)} of ${formatSecondsValue(check.required_ms)} observed`;
+}
+
+export function checkResultWord(result: CheckResult): string {
+  return CHECK_RESULT_WORDS[result];
+}
+
+export function checkTitle(check: CheckView): string {
+  return humanizeIdentifier(check.code);
+}
+
+/** The reason the engine gave for an UNKNOWN assessment; the page invents no rule. */
+function unknownReason(
+  checks: readonly CheckView[],
+  result: DiagnosticResultView | null,
+  suspendedFindings: readonly FindingView[],
+): string {
+  if (!result) return 'No report has been received yet.';
+  const telemetry = checks.find((check) => check.code === 'TELEMETRY_STALE');
+  if (telemetry && (telemetry.result === 'FAILED' || telemetry.result === 'UNAVAILABLE')) {
+    return telemetry.reason;
+  }
+  const unavailable = checks.find((check) => check.result === 'UNAVAILABLE');
+  if (unavailable) return unavailable.reason;
+  const coverage = checks.find(
+    (check) => check.code === 'COVERAGE' && check.result === 'NO_MONITOR',
+  );
+  if (coverage) return coverage.reason;
+  if (suspendedFindings.length > 0) {
+    return 'A final report was received while an earlier finding was not confirmed.';
+  }
+  return result.summary_detail || 'Current reports do not cover this state.';
+}
+
+/** "Still checking: ..." names pending checks with their observed window; no forecast. */
+function stillCheckingItems(
+  checks: readonly CheckView[],
+  resultSimMs: number,
+  suspendedFindings: readonly FindingView[],
+): string[] {
+  const awaiting = checks.filter(
+    (check) => check.result === 'PENDING' || check.result === 'NOT_COMPLETED',
+  );
+  if (awaiting.length > 0) {
+    return awaiting.map((check) => {
+      const observed = checkObservedText(check, resultSimMs);
+      return observed === null
+        ? `${checkTitle(check)}: ${check.reason}`
+        : `${checkTitle(check)}: ${observed}`;
+    });
+  }
+  return suspendedFindings.map(
+    (finding) => `${titleForFinding(finding)}: not confirmed at present`,
+  );
+}
+
+function conclusionFromAssessment(
+  vehicle: VehicleAtPosition,
+  t0SimMs: number,
+  assessment: AssessmentCode | null,
+  openFindings: readonly FindingView[],
+  suspendedFindings: readonly FindingView[],
+  checks: readonly CheckView[],
+  result: DiagnosticResultView | null,
+): Conclusion {
+  const lastFinding =
+    vehicle.findings.length > 0 ? vehicle.findings[vehicle.findings.length - 1] : null;
+  const finding = openFindings[0] ?? lastFinding;
+  const resultSimMs = result?.sim_ms ?? 0;
+
+  if (assessment === 'ABNORMAL') {
+    if (openFindings.length > 0) return findingsConclusion(openFindings, t0SimMs);
+    return {
+      kind: 'med',
+      title: 'Abnormal observation',
+      text: result?.summary_detail || 'The engine reports an abnormal observation.',
+      detail: '',
+      key: null,
+      tell: tellForFindings(openFindings),
+      finding,
+    };
+  }
+
+  if (assessment === 'NORMAL_SUPPORTED') {
+    return {
+      kind: 'ok',
+      title: 'Progress confirmed by current evidence',
+      text: result?.summary_detail || 'Fresh reports, and every applicable check has passed.',
+      detail: '',
+      key: null,
+      tell: null,
+      finding: lastFinding,
+    };
+  }
+
+  if (assessment === 'OBSERVING') {
+    const items = stillCheckingItems(checks, resultSimMs, suspendedFindings);
+    return {
+      kind: 'none',
+      title:
+        items.length > 0
+          ? `No abnormality confirmed. Still checking: ${items.join('; ')}`
+          : 'No abnormality confirmed. Still checking.',
+      text: result?.summary_detail || 'The engine is still observing; no finding is open.',
+      detail: '',
+      key: null,
+      tell: null,
+      finding,
+    };
+  }
+
+  return {
+    kind: 'unk',
+    title: 'Present state unknown',
+    text: unknownReason(checks, result, suspendedFindings),
+    detail: openFindings.map((openFinding) => findingDetailLine(openFinding, t0SimMs)).join(' '),
+    key: openFindings[0] ? keyRowForFinding(openFindings[0]) : null,
+    tell: tellForFindings(openFindings),
+    finding,
+  };
+}
+
 function conclusionFromOutcome(
   outcome: ObservedOutcome,
   vehicle: VehicleAtPosition,
   t0SimMs: number,
-  finding: FindingView | null,
+  assessment: AssessmentCode | null,
+  openFindings: readonly FindingView[],
+  suspendedFindings: readonly FindingView[],
+  checks: readonly CheckView[],
 ): Conclusion | null {
   const report = vehicle.latest_report;
   if (!report) return null;
   const reportedAt = formatAt(report.source_sim_ms, t0SimMs);
-  if (outcome === 'FAILED') {
-    return {
-      kind: 'failed',
-      title: 'Failed, confirmed',
-      text: `Vehicle reported ${report.failure_code ?? 'FAILED'} at ${reportedAt}.`,
-      detail: finding ? findingStatusLine(finding) : 'The update did not finish.',
-      key: 'last',
-      tell: `The update did not finish. Your car still reports version ${report.reported_version}.`,
-      finding,
-    };
-  }
-  if (outcome === 'COMPLETED') {
-    return {
-      kind: 'ok',
-      title: 'Completed, confirmed',
-      text: `Vehicle reported version ${report.reported_version} at ${reportedAt}.`,
-      detail: finding ? findingStatusLine(finding) : 'The update finished.',
-      key: 'last',
-      tell: `The update is complete. Your car reports version ${report.reported_version}.`,
-      finding,
-    };
-  }
+  const lastFinding =
+    vehicle.findings.length > 0 ? vehicle.findings[vehicle.findings.length - 1] : null;
+  const finding = openFindings[0] ?? lastFinding;
+
   if (outcome === 'UNCONFIRMED') {
     return {
       kind: 'unk',
-      title: 'Unconfirmed',
+      title: 'The simulation ended. No final report was received.',
       text: 'The run ended without a confirming report. This is neither success nor failure.',
-      detail: finding ? severityLine(finding, t0SimMs) : 'No confirming report was received.',
+      detail: finding ? findingStatusLine(finding) : 'No confirming report was received.',
       key: 'age',
       tell: 'We have no confirmation that the update finished. Please check the version on the car’s screen.',
       finding,
     };
   }
+
   if (outcome === 'CANCELLED') {
     return {
       kind: 'none',
@@ -294,78 +456,62 @@ function conclusionFromOutcome(
       finding,
     };
   }
-  return null;
-}
 
-function conclusionWithoutOutcome(
-  vehicle: VehicleAtPosition,
-  t0SimMs: number,
-  active: FindingView | null,
-  lastFinding: FindingView | null,
-): Conclusion {
-  if (active) return activeConclusion(active, t0SimMs);
-  if (!vehicle.latest_report) {
+  if (outcome === 'FAILED') {
+    if (openFindings.length > 0) {
+      const card = findingsConclusion(openFindings, t0SimMs);
+      return {
+        ...card,
+        text: `Vehicle reported ${report.failure_code ?? 'FAILED'} at ${reportedAt}. ${card.text}`,
+        tell:
+          card.tell ??
+          `The update did not finish. Your car still reports version ${report.reported_version}.`,
+      };
+    }
     return {
-      kind: 'none',
-      title: 'No report yet',
-      text: 'No report has been received yet.',
-      detail: '',
-      key: null,
-      tell: null,
-      finding: null,
+      kind: 'failed',
+      title: 'Failed, confirmed',
+      text: `Vehicle reported ${report.failure_code ?? 'FAILED'} at ${reportedAt}.`,
+      detail: finding ? findingStatusLine(finding) : 'The update did not finish.',
+      key: 'last',
+      tell: `The update did not finish. Your car still reports version ${report.reported_version}.`,
+      finding,
     };
   }
-  const summary = vehicle.result?.summary ?? null;
-  if (summary === 'NORMAL_OPERATION') {
-    const closed = lastFinding;
-    const recoveredText =
-      closed && closed.resolution === 'RECOVERED'
-        ? `${titleForFinding(closed)}: recovered at ${formatAt(
-            timeOrNow(closed.resolved_sim_ms, closed.last_seen_sim_ms),
-            t0SimMs,
-          )}.`
-        : 'Fresh reports, and no rule is met.';
+
+  if (outcome === 'COMPLETED') {
+    // A final report that arrives while a finding is SUSPENDED leaves the assessment
+    // UNKNOWN; the earlier finding stays visible beside that uncertain present.
+    if (assessment === 'UNKNOWN') {
+      return {
+        kind: 'unk',
+        title: 'Present state unknown',
+        text: unknownReason(checks, vehicle.result, suspendedFindings),
+        detail: `Completed, confirmed: vehicle reported version ${report.reported_version} at ${reportedAt}.`,
+        key: null,
+        tell: null,
+        finding,
+      };
+    }
+    if (openFindings.length > 0) {
+      const card = findingsConclusion(openFindings, t0SimMs);
+      return {
+        ...card,
+        text: `The update is complete. Vehicle reported version ${report.reported_version} at ${reportedAt}. ${card.text}`,
+      };
+    }
     return {
-      kind: 'none',
-      title: 'No abnormality confirmed',
-      text: recoveredText,
-      detail: closed ? '' : 'Fresh reports, and no rule is met.',
-      key: null,
-      tell: null,
-      finding: closed,
+      kind: 'ok',
+      title: 'Completed, confirmed',
+      text: `Vehicle reported version ${report.reported_version} at ${reportedAt}.`,
+      detail: finding ? findingStatusLine(finding) : 'The update finished.',
+      key: 'last',
+      tell: `The update is complete. Your car reports version ${report.reported_version}.`,
+      finding,
     };
   }
-  if (summary === 'INSUFFICIENT_EVIDENCE') {
-    return {
-      kind: 'unk',
-      title: 'Not enough evidence yet',
-      text: vehicle.result?.summary_detail || 'Two fresh reports are needed before a statement.',
-      detail: '',
-      key: null,
-      tell: null,
-      finding: lastFinding,
-    };
-  }
-  if (summary === 'ABNORMAL_OBSERVATION') {
-    return {
-      kind: 'med',
-      title: 'Abnormal observation',
-      text: vehicle.result?.summary_detail || 'The engine reports an abnormal observation.',
-      detail: '',
-      key: null,
-      tell: null,
-      finding: lastFinding,
-    };
-  }
-  return {
-    kind: 'unk',
-    title: 'Not enough evidence yet',
-    text: 'Two fresh reports are needed before a statement.',
-    detail: '',
-    key: null,
-    tell: null,
-    finding: lastFinding,
-  };
+
+  return null;
 }
 
 /** The single place a position's conclusion is derived from the engine's result. */
@@ -376,16 +522,19 @@ export function assessVehicle(
 ): Assessment {
   const report = vehicle.latest_report;
   const findings = vehicle.findings;
+  const result = vehicle.result;
+  const checks = result?.checks ?? [];
+  const assessment = result?.assessment ?? null;
   const openFindings = findings.filter((finding) => finding.status === 'OPEN');
-  // An OPEN finding is present-tense evidence. A SUSPENDED finding may be shown as
-  // an earlier finding but never supplies the current conclusion. When telemetry
-  // is stale the engine's OPEN TELEMETRY_STALE is the conclusion to use.
-  const active =
-    openFindings.find((finding) => finding.code === 'TELEMETRY_STALE') ?? openFindings[0] ?? null;
+  const suspendedIds = new Set(result?.suspended ?? []);
+  const suspendedFindings = findings.filter((finding) => suspendedIds.has(finding.occurrence_id));
   const lastFinding = findings.length > 0 ? findings[findings.length - 1] : null;
-  const allActive = findings.filter(isActive);
-  const stale = allActive.some((finding) => finding.code === 'TELEMETRY_STALE');
-  const unknown = Boolean(report) && (stale || vehicle.result?.summary === 'INSUFFICIENT_EVIDENCE');
+  const telemetryCheck = checks.find((check) => check.code === 'TELEMETRY_STALE');
+  const staleByCheck = telemetryCheck
+    ? telemetryCheck.result === 'FAILED' || telemetryCheck.result === 'UNAVAILABLE'
+    : findings.some((finding) => finding.code === 'TELEMETRY_STALE' && finding.status === 'OPEN') ||
+      result?.summary === 'INSUFFICIENT_EVIDENCE';
+  const unknown = Boolean(report) && Boolean(staleByCheck);
   const terminal = report?.terminal_report ?? false;
 
   const ownerDisplay: Reading<number> = report
@@ -427,39 +576,48 @@ export function assessVehicle(
       ? terminalReading(stageValue, report.source_sim_ms, unknown)
       : { state: 'unknown', last: null };
 
-  const ageSimMs = vehicle.result?.sim_ms ?? positionSimMs;
+  const ageSimMs = report ? (result?.sim_ms ?? positionSimMs) : positionSimMs;
   const ageMs = report === null ? null : Math.max(0, ageSimMs - report.source_sim_ms);
-  const etaMs =
-    report &&
-    !unknown &&
-    !terminal &&
-    report.reported_stage === 'DOWNLOADING' &&
-    throughputValue !== null &&
-    throughputValue > 0
-      ? (((report.package_size_bytes - report.retained_bytes) * 8) /
-          (throughputValue * 1_000_000)) *
-        1000
-      : null;
 
   const outcome = vehicle.observed_outcome;
   const outcomeConclusion = outcome
-    ? conclusionFromOutcome(outcome, vehicle, t0SimMs, active ?? lastFinding)
+    ? conclusionFromOutcome(
+        outcome,
+        vehicle,
+        t0SimMs,
+        assessment,
+        openFindings,
+        suspendedFindings,
+        checks,
+      )
     : null;
   const conclusion =
-    outcomeConclusion ?? conclusionWithoutOutcome(vehicle, t0SimMs, active, lastFinding);
+    outcomeConclusion ??
+    conclusionFromAssessment(
+      vehicle,
+      t0SimMs,
+      assessment,
+      openFindings,
+      suspendedFindings,
+      checks,
+      result,
+    );
 
   return {
     hasReport: report !== null,
     unknown,
     conclusion,
-    finding: active ?? lastFinding,
+    finding: openFindings[0] ?? lastFinding,
     findings,
+    openFindings,
+    suspendedFindings,
+    checks,
+    assessment,
     ownerDisplay,
     receivedProgress,
     throughput,
     lastStage,
     ageMs,
-    etaMs,
     terminal,
   };
 }
