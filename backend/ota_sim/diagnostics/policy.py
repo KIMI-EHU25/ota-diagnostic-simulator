@@ -239,9 +239,7 @@ def seed_policies() -> tuple[DiagnosticPolicy, ...]:
     return (load_policy_v1(), load_policy_v1_1())
 
 
-def policy_from_stored(
-    policy_hash: str, version: str, canonical_json: str
-) -> DiagnosticPolicy:
+def policy_from_stored(policy_hash: str, version: str, canonical_json: str) -> DiagnosticPolicy:
     """Parse a stored policy only when its text hashes to the stored hash.
 
     A damaged, unknown or replaced policy is refused; it is never substituted

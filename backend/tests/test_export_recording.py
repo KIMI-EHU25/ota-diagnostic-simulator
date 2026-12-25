@@ -153,9 +153,7 @@ def _decode_result(recording: dict[str, dict], t: int, vehicle_index: int) -> di
         "findings": findings,
         "events": events,
         "assessment": result["assessment"],
-        "checks": [
-            {**check, "reason": texts[check["reason"]]} for check in result["checks"]
-        ],
+        "checks": [{**check, "reason": texts[check["reason"]]} for check in result["checks"]],
         "suspended": list(result["suspended"]),
     }
 

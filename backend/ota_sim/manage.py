@@ -373,8 +373,7 @@ async def _seed() -> str:
     finally:
         await engine.dispose()
     return (
-        "seed: policy 1.0.0 and 1.1.0, five version-1 scenario presets and "
-        "SYN-VEH-001 are present"
+        "seed: policy 1.0.0 and 1.1.0, five version-1 scenario presets and SYN-VEH-001 are present"
     )
 
 

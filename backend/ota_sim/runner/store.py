@@ -64,9 +64,7 @@ class StateUnreadable(RuntimeError):
     """The stored checkpoint, policy or cursor cannot be resumed safely."""
 
 
-async def _load_session_policy(
-    conn: AsyncConnection, policy_hash: str
-) -> DiagnosticPolicy:
+async def _load_session_policy(conn: AsyncConnection, policy_hash: str) -> DiagnosticPolicy:
     """Load the session's own stored policy by hash.
 
     The canonical text must still hash to the stored hash and name the stored
@@ -90,9 +88,7 @@ async def _load_session_policy(
     if row is None:
         raise StateUnreadable("session policy is missing")
     try:
-        return policy_from_stored(
-            str(row["hash"]), str(row["version"]), str(row["canonical_json"])
-        )
+        return policy_from_stored(str(row["hash"]), str(row["version"]), str(row["canonical_json"]))
     except Exception as error:
         raise StateUnreadable("stored policy text does not match its hash") from error
 
