@@ -239,7 +239,7 @@ def test_session_creation_persists_six_rows_and_event_one(
     api_client: httpx.Client, db_urls: DatabaseUrls
 ) -> None:
     from ota_sim import ENGINE_VERSION
-    from ota_sim.diagnostics.policy import load_policy_v1
+    from ota_sim.diagnostics.policy import load_default_policy
     from ota_sim.simulation.config import SimulationConfig
     from ota_sim.simulation.scenarios import core_config
 
@@ -277,7 +277,7 @@ def test_session_creation_persists_six_rows_and_event_one(
     assert session["vehicle_id"] == vehicle["id"]
     assert session["starting_version"] == "SYN-1.4.0"
     assert session["target_version"] == "SYN-1.5.0"
-    assert session["policy_hash"] == load_policy_v1().policy_hash
+    assert session["policy_hash"] == load_default_policy().policy_hash
     assert session["engine_version"] == ENGINE_VERSION
 
     session_id = uuid.UUID(session["id"])
@@ -356,7 +356,7 @@ def test_session_creation_persists_six_rows_and_event_one(
     assert state["session"]["vehicle_id"] == uuid.UUID(vehicle["id"])
     assert state["session"]["starting_version"] == "SYN-1.4.0"
     assert state["session"]["target_version"] == "SYN-1.5.0"
-    assert state["session"]["policy_hash"] == load_policy_v1().policy_hash
+    assert state["session"]["policy_hash"] == load_default_policy().policy_hash
     assert state["session"]["engine_version"] == ENGINE_VERSION
 
     assert state["state"] == {

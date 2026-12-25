@@ -17,6 +17,8 @@ permissions:
 # their own `runner-process` job and are excluded here with the marker filter.
 env:
   BACKEND_UNIT_FILES: >-
+    backend/tests/test_assessment_rules.py
+    backend/tests/test_assessment_table.py
     backend/tests/test_batch_runner.py
     backend/tests/test_boundaries.py
     backend/tests/test_core_cases.py
@@ -30,7 +32,9 @@ env:
     backend/tests/test_export_recording.py
     backend/tests/test_heartbeat_loss_and_retry_regressions.py
     backend/tests/test_heartbeat_profile_regressions.py
+    backend/tests/test_policy_comparison.py
     backend/tests/test_policy_immutability.py
+    backend/tests/test_policy_versions.py
     backend/tests/test_recovery_and_retry_corrections.py
     backend/tests/test_result_immutability.py
     backend/tests/test_retry_boundary_and_terminal_quiet_regressions.py
@@ -38,6 +42,7 @@ env:
     backend/tests/test_review_rows_regressions.py
     backend/tests/test_runner_clock.py
     backend/tests/test_runner_state.py
+    backend/tests/test_session_policy.py
     backend/tests/test_simulation.py
     backend/tests/test_thresholds_cadence.py
     backend/tests/test_tick_order_and_retry_window_regressions.py

@@ -167,7 +167,7 @@ def test_fresh_database_migrates_twice_seeds_twice_and_preserves_history(
         _assert_clean_success(support.run_manage("seed", urls), urls, "seed")
         assert support.snapshot_database(urls, include_alembic=True) == after_first_seed
         assert _run(_counts(urls)) == {
-            "policies": 1,
+            "policies": 2,
             "presets": 5,
             "vehicles": 1,
             "sessions": 0,
@@ -182,7 +182,7 @@ def test_fresh_database_migrates_twice_seeds_twice_and_preserves_history(
         _assert_clean_success(support.run_manage("seed", urls), urls, "seed")
         assert support.snapshot_database(urls, include_alembic=True) == before_reseed
         assert _run(_counts(urls)) == {
-            "policies": 1,
+            "policies": 2,
             "presets": 5,
             "vehicles": 2,
             "sessions": 1,
@@ -265,7 +265,7 @@ def test_history_survives_server_restart_reseed_and_migration(
             second.stop()
 
         assert _run(_counts(urls)) == {
-            "policies": 1,
+            "policies": 2,
             "presets": 5,
             "vehicles": 2,
             "sessions": 1,

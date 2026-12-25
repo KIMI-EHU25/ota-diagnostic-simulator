@@ -832,14 +832,14 @@ def test_views_expose_exactly_their_explicit_columns_in_order(db_urls: DatabaseU
 def test_seeded_policy_presets_and_vehicle_match_the_core_configuration(
     db_urls: DatabaseUrls,
 ) -> None:
-    from ota_sim.diagnostics.policy import load_policy_v1
+    from ota_sim.diagnostics.policy import seed_policies
     from ota_sim.simulation.scenarios import (
         ALL_CORE_CASE_VARIANTS,
         core_case_label,
         core_config,
     )
 
-    policy = load_policy_v1()
+    policies = seed_policies()
 
     async def scenario() -> dict[str, object]:
         async with connected(db_urls.owner_dsn) as connection:
@@ -872,6 +872,7 @@ def test_seeded_policy_presets_and_vehicle_match_the_core_configuration(
             "version": policy.version,
             "canonical_json": policy.canonical_json(),
         }
+        for policy in policies
     ], state["policies"]
 
     presets = {row["slug"]: row for row in state["presets"]}

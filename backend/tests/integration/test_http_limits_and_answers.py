@@ -2075,7 +2075,7 @@ def test_commands_frozen_after_commit_with_a_tick_in_flight_answer_within_nine_s
 
 
 # --------------------------------------------------------------------------------------
-# Step 0: a command whose announced body never completes must not run
+# Incomplete announced bodies: a command whose body never completes must not run
 # --------------------------------------------------------------------------------------
 
 
@@ -2182,18 +2182,10 @@ def _four_command_sessions(
     return ids
 
 
-def _command_events_seen(
-    owner: Any, ids: dict[str, uuid.UUID]
-) -> tuple[dict[str, list[str]], dict[str, dict[str, Any]]]:
-    rows = asyncio.run(_runner_rows(owner, list(ids.values())))
-    types = asyncio.run(_event_types(owner, list(ids.values())))
-    return types, rows
-
-
 def test_a_command_with_an_announced_but_incomplete_body_never_runs(
     api_server: support.ApiServer, api_client: httpx.Client, db_urls: DatabaseUrls
 ) -> None:
-    """Every row of the Step 0 table for the four body-less commands, read back from DB."""
+    """Every row of the incomplete-announced-body table, read back from DB."""
 
     vehicle = support.create_vehicle(api_client)
     scenario = support.scenario_id_by_slug(api_client, "healthy")
