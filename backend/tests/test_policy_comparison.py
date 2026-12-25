@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import get_context
+
 from ota_sim.composition.headless import HeadlessRunner
 from ota_sim.diagnostics.engine import evaluate
 from ota_sim.diagnostics.policy import load_policy_v1, load_policy_v1_1
@@ -119,19 +122,25 @@ def test_assessment_four_core_cases_agree_between_policies():
         _assert_same_result(old_run.diagnostics, new_run.diagnostics)
 
 
+def _compare_batch_case(index: int) -> int:
+    case = CORE_CASES[index % len(CORE_CASES)]
+    config = core_config(case).model_copy(
+        update={"vehicle_id": f"SYN-VEH-{index + 1:03d}", "seed": 1000 + index}
+    )
+    old_run = HeadlessRunner(config, policy=OLD).run()
+    new_run_obs = old_run.observations
+    new_result = evaluate(new_run_obs, NEW, old_run.diagnostics.evaluation_sim_ms)
+    assert new_run_obs  # the simulation itself is policy-independent
+    _assert_same_result(old_run.diagnostics, new_result)
+    return index
+
+
 def test_assessment_200_batch_sessions_agree_between_policies():
     """The same 200 sessions as run_batch: same facts under both packaged policies."""
 
-    for index in range(200):
-        case = CORE_CASES[index % len(CORE_CASES)]
-        config = core_config(case).model_copy(
-            update={"vehicle_id": f"SYN-VEH-{index + 1:03d}", "seed": 1000 + index}
-        )
-        old_run = HeadlessRunner(config, policy=OLD).run()
-        new_run_obs = old_run.observations
-        new_result = evaluate(new_run_obs, NEW, old_run.diagnostics.evaluation_sim_ms)
-        assert new_run_obs  # the simulation itself is policy-independent
-        _assert_same_result(old_run.diagnostics, new_result)
+    with ProcessPoolExecutor(max_workers=6, mp_context=get_context("fork")) as pool:
+        results = list(pool.map(_compare_batch_case, range(200)))
+    assert results == list(range(200))
 
 
 def test_assessment_policy_comparison_covers_every_finding_type_present_in_batch():
