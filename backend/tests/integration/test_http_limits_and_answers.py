@@ -1910,9 +1910,11 @@ def test_commands_frozen_after_commit_with_a_tick_in_flight_answer_within_nine_s
                         return_after_freeze.set()
                         try:
                             response = await commit_task
-                            # The tick is still waiting in the frozen database when
-                            # the answer arrives: its cleanup must be in the
-                            # background task, not something the answer awaited.
+                            # For pause and cancel the old tick is already gone when
+                            # the answer arrives; the cleanup record belongs to the
+                            # read that is still stuck.  Without _retire_task the
+                            # command reaches its 5 s limit first, no read begins,
+                            # and there is no record.
                             assert session_id in runner._cleanup_tasks, (
                                 f"{name}: the tick was awaited instead of retired in background"
                             )
