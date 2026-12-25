@@ -14,8 +14,6 @@ import contextlib
 import gzip
 import http.client
 import json
-import os
-import pathlib
 import re
 import signal
 import socket
@@ -1117,8 +1115,14 @@ def _incomplete_body_request(
             connection.sendall(b"1\r\nx\r\n")
 
         chunks: list[bytes] = []
+        reset = False
         while True:
-            chunk = connection.recv(65536)
+            try:
+                chunk = connection.recv(65536)
+            except ConnectionResetError:
+                # A byte sent after the server closed: the answer came before it.
+                reset = True
+                break
             if not chunk:
                 break
             chunks.append(chunk)
@@ -1134,7 +1138,7 @@ def _incomplete_body_request(
                 headers[name.strip().lower()] = value.strip()
         # The server must close this connection after the 408, not wait for a body.
         connection.settimeout(1.0)
-        closed = connection.recv(1) == b""
+        closed = reset or connection.recv(1) == b""
         return {
             "status": status,
             "headers": headers,
@@ -1327,46 +1331,61 @@ def test_a_complete_body_in_five_parts_over_four_seconds_is_accepted(
 
 
 class _DatabaseFreezer:
-    """SIGSTOP every backend of this disposable cluster, and SIGCONT it again."""
+    """Stop all traffic between the backend and PostgreSQL, and let it go on again.
+
+    A loopback proxy, not signals: the server may run in a container or as another
+    user, and the process ids it reports are then not processes of this machine.
+    """
 
     def __init__(self, urls: DatabaseUrls) -> None:
-        self.urls = urls
-        self.data_dir = ""
-        self.pids: list[int] = []
-        self.frozen = False
+        self._target = (urls.host, urls.port)
+        self._open = threading.Event()
+        self._open.set()
+        self._listener = socket.create_server(("127.0.0.1", 0))
+        port = self._listener.getsockname()[1]
+        self.app = urls.app.set(host="127.0.0.1", port=port)
+        self.technician = urls.technician.set(host="127.0.0.1", port=port)
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self) -> None:
+        while True:
+            try:
+                client, _ = self._listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._pair, args=(client,), daemon=True).start()
+
+    def _pair(self, client: socket.socket) -> None:
+        self._open.wait()
+        try:
+            server = socket.create_connection(self._target)
+        except OSError:
+            client.close()
+            return
+        threading.Thread(target=self._pump, args=(client, server), daemon=True).start()
+        self._pump(server, client)
+
+    def _pump(self, source: socket.socket, target: socket.socket) -> None:
+        with contextlib.suppress(OSError):
+            while data := source.recv(65536):
+                self._open.wait()
+                target.sendall(data)
+        for end in (source, target):
+            with contextlib.suppress(OSError):
+                end.shutdown(socket.SHUT_RDWR)
 
     async def prepare(self) -> None:
-        connection = await asyncpg.connect(self.urls.admin_dsn)
-        try:
-            data_dir = await connection.fetchval("SHOW data_directory")
-            backends = await connection.fetch(
-                "SELECT pid FROM pg_stat_activity WHERE pid <> pg_backend_pid()"
-            )
-        finally:
-            await connection.close()
-        self.data_dir = str(data_dir)
-        pids = {int(row["pid"]) for row in backends}
-        postmaster = pathlib.Path(self.data_dir) / "postmaster.pid"
-        if postmaster.is_file():
-            pids.add(int(postmaster.read_text().splitlines()[0]))
-        self.pids = sorted(pids)
-        assert self.pids, self.data_dir
+        return None
 
     def freeze(self) -> None:
-        for pid in self.pids:
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(pid, signal.SIGSTOP)
-        time.sleep(0.05)
-        self.frozen = True
+        self._open.clear()
 
     def thaw(self) -> None:
-        if not self.frozen:
-            return
-        for pid in reversed(self.pids):
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(pid, signal.SIGCONT)
-        time.sleep(0.05)
-        self.frozen = False
+        self._open.set()
+
+    def close(self) -> None:
+        self.thaw()
+        self._listener.close()
 
 
 async def _wait_for_lock_waiter(urls: DatabaseUrls, *, timeout: float = 6.0) -> None:
@@ -1409,16 +1428,16 @@ def test_every_command_answers_within_ten_seconds_when_the_database_freezes(
         from ota_sim.api.app import create_app
         from ota_sim.runner import service as runner_service
 
-        app_pool = ApplicationPool(urls.app.render_as_string(hide_password=False))
-        tech_pool = TechnicianPool(urls.technician.render_as_string(hide_password=False))
-        runner = None
         freezer = _DatabaseFreezer(urls)
+        app_pool = ApplicationPool(freezer.app.render_as_string(hide_password=False))
+        tech_pool = TechnicianPool(freezer.technician.render_as_string(hide_password=False))
+        runner = None
         original_pause_transaction = runner_service.pause_session_transaction
         try:
             base = load_settings()
             settings = Settings(
-                app_database_url=urls.app.render_as_string(hide_password=False),
-                technician_database_url=urls.technician.render_as_string(hide_password=False),
+                app_database_url=freezer.app.render_as_string(hide_password=False),
+                technician_database_url=freezer.technician.render_as_string(hide_password=False),
                 limits=base.limits,
             )
             app = create_app(app_pool, tech_pool, settings)
@@ -1681,6 +1700,7 @@ def test_every_command_answers_within_ten_seconds_when_the_database_freezes(
                 await runner.stop()
             await app_pool.dispose()
             await tech_pool.dispose()
+            freezer.close()
 
     asyncio.run(scenario())
 
@@ -1738,10 +1758,10 @@ def test_commands_frozen_after_commit_with_a_tick_in_flight_answer_within_nine_s
         from ota_sim.api.app import create_app
         from ota_sim.runner import service as runner_service
 
-        app_pool = ApplicationPool(urls.app.render_as_string(hide_password=False))
-        tech_pool = TechnicianPool(urls.technician.render_as_string(hide_password=False))
-        runner = None
         freezer = _DatabaseFreezer(urls)
+        app_pool = ApplicationPool(freezer.app.render_as_string(hide_password=False))
+        tech_pool = TechnicianPool(freezer.technician.render_as_string(hide_password=False))
+        runner = None
         original_commit = runner_service.commit_next_tick
         transaction_names = {
             "pause": "pause_session_transaction",
@@ -1756,8 +1776,8 @@ def test_commands_frozen_after_commit_with_a_tick_in_flight_answer_within_nine_s
         try:
             base = load_settings()
             settings = Settings(
-                app_database_url=urls.app.render_as_string(hide_password=False),
-                technician_database_url=urls.technician.render_as_string(hide_password=False),
+                app_database_url=freezer.app.render_as_string(hide_password=False),
+                technician_database_url=freezer.technician.render_as_string(hide_password=False),
                 limits=base.limits,
             )
             app = create_app(app_pool, tech_pool, settings)
@@ -2070,6 +2090,7 @@ def test_commands_frozen_after_commit_with_a_tick_in_flight_answer_within_nine_s
                 await runner.stop()
             await app_pool.dispose()
             await tech_pool.dispose()
+            freezer.close()
 
     asyncio.run(scenario())
 
