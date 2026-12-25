@@ -12,6 +12,7 @@ from ota_sim.diagnostics.contracts import (
     AssessmentBody,
     Check,
     DiagnosticResult,
+    SummaryCode,
     aggregate,
 )
 from ota_sim.diagnostics.engine import DiagnosticEngine, evaluate
@@ -421,3 +422,68 @@ def test_assessment_low_pattern_start_clears_and_restarts_with_the_pattern():
     assert engine._low_pattern_start_sim_ms == expected
     assert at_end.assessment is Assessment.UNKNOWN
     assert [c.code for c in at_end.checks][:5] == list(RULES)
+
+
+def _verification_failure_history(failure_code: str) -> list:
+    observations = []
+    for index, t in enumerate(range(0, 60_001, 5_000)):
+        observations.append(
+            snap(
+                index + 1,
+                t,
+                stage=OtaStage.DOWNLOADING,
+                retained=min(t * 1_000, 60_000_000),
+                package=100_000_000,
+                displayed="1",
+                throughput="10",
+            )
+        )
+    observations.append(
+        snap(
+            len(observations) + 1,
+            65_000,
+            stage=OtaStage.FAILED,
+            failure_code=failure_code,
+            terminal=True,
+            retained=60_000_000,
+            package=100_000_000,
+            displayed="60",
+            throughput="10",
+        )
+    )
+    return observations
+
+
+def test_assessment_verification_failed_is_opened_only_by_a_delivered_failed_final_report():
+    """The new critical rule exists only in 1.1.0 and only for that failed report."""
+
+    observations = _verification_failure_history("VERIFICATION_FAILED")
+    new = evaluate(observations, P11, 66_000)
+    finding = new.finding("VERIFICATION_FAILED")
+    assert finding is not None
+    assert finding.severity.value == "CRITICAL"
+    assert finding.classification.value == "OBSERVED_SYMPTOM"
+    assert finding.evidence_grade.value == "STRONG"
+    assert finding.status.value == "OPEN"
+    assert finding.policy_version == "1.1.0"
+    assert finding.detected_sim_ms == finding.first_seen_sim_ms == 65_000
+    assert [h.phase.value for h in finding.evidence_history] == ["FINDING_OPENED"]
+    final = new.checks[-1]
+    assert (final.code, final.result, final.reason_code) == (
+        "FINAL_REPORT",
+        "FAILED",
+        "REPORTED_FAILED",
+    )
+    assert final.occurrence_id == finding.occurrence_id
+    assert new.assessment is Assessment.ABNORMAL
+    assert new.summary is SummaryCode.CONFIRMED_FAILURE
+
+    old = evaluate(observations, P10, 66_000)
+    assert old.finding("VERIFICATION_FAILED") is None
+    assert old.checks[-1].occurrence_id is None
+    assert old.assessment is Assessment.ABNORMAL
+
+    other = evaluate(_verification_failure_history("TRANSFER_TIMEOUT"), P11, 66_000)
+    assert other.finding("VERIFICATION_FAILED") is None
+    assert other.checks[-1].occurrence_id is None
+    assert other.assessment is Assessment.ABNORMAL

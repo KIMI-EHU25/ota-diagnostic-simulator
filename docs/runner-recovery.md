@@ -303,3 +303,15 @@ PostgreSQL 16 programs (`/usr/lib/postgresql/16/bin`) on `PATH`, and runs
 cluster. That job also runs the controls recovery tests marked `runner_process`. The
 job was exercised as a normal user in an Ubuntu 24.04 container with PostgreSQL 16.16;
 the hosted machine itself has not been run from here.
+
+
+## Stored policy and the assessment checkpoint
+
+A stored session uses the policy row named by its `policy_hash`, not the default used for
+new sessions: `seed` writes both 1.0.0 and 1.1.0, the canonical text is checked against the
+hash, and an unknown or damaged row is refused (STATE_UNREADABLE) and never replaced.
+Resuming a session created before the policy update keeps 1.0.0 and its old stall texts;
+new sessions use 1.1.0. Diagnostic checkpoint memory version 2 remembers the low-rate
+pattern start; a version 1 checkpoint is converted once from the stored delivered reports,
+so a restart in the middle of the pattern gives the same checks and assessment. The
+assessment is derived only from the checks of the present second.

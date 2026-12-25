@@ -501,3 +501,17 @@ or telemetry row. A speed change normally writes one `SPEED_CHANGED` event and i
 the next tick; at the event-row budget it ends the session as described above instead.
 The same speed is a no-op 200. After cancel there is no further tick and the installed
 version stays. There is no SSE endpoint yet.
+
+
+## Diagnostic policy rows and the present assessment
+
+`seed` writes both packaged policy rows: 1.0.0 and the default 1.1.0. A new session gets
+the default policy hash and engine version 0.2.0; begin, resume and load of a stored
+session read that session's own `observed.diagnostic_policies` row, verify its canonical
+text against the stored hash and use that policy, never the newest one. An old session
+with 1.0.0 therefore keeps its old text and hash. The engine computes the present
+assessment, fixed-order checks and suspended finding ids from the rules of that second;
+they are part of the engine result and the recording, not a new database column or table
+in this step. The low-rate pattern start is part of the diagnostic checkpoint memory
+(version 2); a version 1 checkpoint has no such field and is converted once by rebuilding
+the start from its stored reports.

@@ -183,3 +183,20 @@ branch, together with `THIRD_PARTY_LICENSES.txt`, because the build removes lice
 from the bundled libraries. The page needs no backend and contacts no other host. A new
 version is built from an accepted commit in a clean checkout and replaces the files on that
 branch; nothing is deployed automatically.
+
+
+## Present assessment on the recorded page
+
+The page shows the engine's present assessment and fixed-order checks; it calculates no
+rule, window or forecast of its own and never says "seconds until". The card is one of the
+finding(s), "Progress confirmed by current evidence", "No abnormality confirmed. Still
+checking: …" or "Present state unknown" with the reason. A finding shows both times
+("since t = … s, confirmed at t = … s"); an earlier finding stays visible beside an
+uncertain present ("… confirmed at t = … s. Not confirmed at present."); the checks are a
+short list with a word for each result (not a colour alone); NOT_APPLICABLE and UNAVAILABLE
+do not look PASSED; two open findings are both named; an ended run without a final report
+says "The simulation ended. No final report was received." Rows run in four levels: what
+was observed, the finding, what is not known, what to check next. Recording format is
+`ota-recording/2` with assessment, checks, check reasons and suspended ids; the page
+refuses every other format. The recording, both screenshots and the engine-case fixtures
+are regenerated from exported data.

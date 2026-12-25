@@ -1,11 +1,17 @@
 # Diagnostic policy v1
 
-The default profile is `backend/ota_sim/diagnostics/policy_v1.json`. It is loaded once as
-an immutable Pydantic model by `load_policy_v1()`. The policy version is `1.0.0` and its
-canonical SHA-256 hash is
-`a3f4b7dd72a2d75b883e5e927aa718a581679bce4f6040053d6646df774db472`.
-Every finding records that version and hash. Changing an injected scenario duration does not
-change this file, the loaded policy, or its hash.
+Two packaged profiles are immutable Pydantic models. `policy_v1.json` is version `1.0.0`
+(hash `a3f4b7dd72a2d75b883e5e927aa718a581679bce4f6040053d6646df774db472`); the
+default for new sessions, `policy_v1_1.json`, is version `1.1.0` (hash
+`1f81c4333df26fd1ed7f2272521a67bb1628ed5e629deabe543a4d88bd534747`).
+Every finding records its own policy version and hash. A stored session keeps the policy
+row whose text hashes to its stored hash; a missing or damaged row is refused and never
+replaced by the newest profile. Seed writes both rows. The versions differ only in the
+DOWNLOAD_STALLED uncertainty and next-check texts and in the new VERIFICATION_FAILED rule:
+CRITICAL, opened in the tick of a delivered final report that says FAILED with that
+`failure_code`, and never closed. Numbers, thresholds, times, severities and grades of the
+five original rules are equal in both. Changing an injected scenario duration does not
+change a file, a loaded policy or a hash.
 
 All numbers below are proposed synthetic defaults for an educational simulator. They are
 not Tesla thresholds, network-service limits, or claims about real vehicles.
@@ -308,3 +314,23 @@ failure and supported abnormal summaries carry the strongest applicable evidence
   cannot by themselves distinguish Wi-Fi, cellular, server, display-client or measurement
   causes.
 - No human performance, minutes-saved or financial claim is part of this policy.
+
+
+## Present assessment
+
+`DiagnosticResult.assessment` is the first matching row: a delivered FAILED final report →
+ABNORMAL; no report yet or an open TELEMETRY_STALE → UNKNOWN; another open finding →
+ABNORMAL; an UNAVAILABLE check, COVERAGE NO_MONITOR, or a final report while a finding was
+suspended → UNKNOWN; a PENDING or NOT_COMPLETED check, or a suspended finding →
+OBSERVING; a PASSED FINAL_REPORT or all three download checks PASSED → NORMAL_SUPPORTED;
+everything else → UNKNOWN. It is derived only from the checks of the present tick, never
+from the history again. `DiagnosticResult.checks` holds the five rules in fixed order
+(TELEMETRY_STALE, EXCESSIVE_RETRIES, DOWNLOAD_STALLED, NETWORK_THROUGHPUT_LOW,
+PROGRESS_REPORTING_MISMATCH) and then FINAL_REPORT or COVERAGE when they apply, each
+with a result, a closed reason code and text, optional window start/required time, and the
+occurrence id of a failed check. `DiagnosticResult.suspended` names suspended findings.
+The summary and its grade are unchanged: the assessment is an answer beside them, not a
+replacement. Every result also needs the time in which it could be observed: rate and
+remaining time need a complete 30 s window since the download or the last silence, stall
+needs two reports, and a finding never precedes its rule window. The published model
+refuses a result that contradicts its evidence, a finding or its own assessment.

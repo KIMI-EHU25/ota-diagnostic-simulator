@@ -367,7 +367,7 @@ Six numbers describe different things and do not have to be equal.
 |---|---|---|
 | Release of the repository | `v0.2.0-beta.1` | a state is published |
 | Python distribution, frontend package | `0.2.0b1`, `0.2.0-beta.1` | with each release |
-| Diagnostic engine (`ENGINE_VERSION`) | `0.1.0` | equal reports could lead to another conclusion |
+| Diagnostic engine (`ENGINE_VERSION`) | `0.2.0` | equal reports could lead to another conclusion |
 | Diagnostic policy | `1.0.0` | a rule or a threshold changes |
 | Recording format | `ota-recording/1` | the structure of the recorded files changes |
 | Database schema | `0003_runner_recovery` | a migration is added |
@@ -375,3 +375,16 @@ Six numbers describe different things and do not have to be equal.
 Sessions and recordings store the engine version to say which rules judged them. Storing and
 restoring the state for recovery changed no conclusion: the batch run and the recording are
 byte for byte the same as before. So the engine keeps its number and the recording stays valid.
+
+
+## Present assessment and policy versions
+
+The diagnostic engine returns the present `assessment` (ABNORMAL, NORMAL_SUPPORTED,
+OBSERVING, UNKNOWN) beside the unchanged summary, with the fixed-order `checks` (the five
+rules, then FINAL_REPORT or COVERAGE) and `suspended` finding ids. It uses what the rules
+calculated in this second; the remembered window starts (including the low-rate pattern
+start) are rule state, restored from the diagnostic checkpoint and kept independent of the
+age of a session. `assessment` is calculated and used on the recorded page; it is not
+stored in a database yet. New sessions use policy 1.1.0, with the new stall wording and
+the VERIFICATION_FAILED finding for a delivered FAILED report; a stored session keeps its
+own policy row by hash. The summary, findings, thresholds and rule events are unchanged.
