@@ -1801,15 +1801,6 @@ def test_commands_frozen_after_commit_with_a_tick_in_flight_answer_within_nine_s
                         )
                     return await client.post(f"/api/v1/sessions/{session_id}/{name}")
 
-                async def tick_query_active() -> bool:
-                    return bool(
-                        await admin.fetchval(
-                            "SELECT count(*) FROM pg_stat_activity "
-                            "WHERE pid <> pg_backend_pid() AND state = 'active' "
-                            "AND query LIKE '%pg_sleep%'"
-                        )
-                    )
-
                 def live_task_count(session_id: uuid.UUID) -> int:
                     return sum(
                         1
@@ -1821,7 +1812,12 @@ def test_commands_frozen_after_commit_with_a_tick_in_flight_answer_within_nine_s
                     events = (await _event_types(owner, [session_id]))[session_id]
                     assert events.count(event_type) == 1, (session_id, event_type, events)
 
-                # Tick in flight for pause, cancel and speed.
+                # Tick in flight for pause, cancel and speed.  The session is
+                # parked on ManualClock; its tick hook waits for the command's
+                # commit, then starts a real transaction, locks the same session
+                # row and waits in PostgreSQL on pg_sleep.  The command has
+                # committed, the tick is in flight holding the row and waiting
+                # for the database; the test asserts that before freezing.
                 for name in ("pause", "cancel", "speed"):
                     session_id = await new_session()
                     started = await client.post(f"/api/v1/sessions/{session_id}/start")
@@ -1831,8 +1827,13 @@ def test_commands_frozen_after_commit_with_a_tick_in_flight_answer_within_nine_s
                         timeout=5.0,
                         what=f"the {name} session parked before its tick",
                     )
+                    tick_started = asyncio.Event()
                     tick_waiting = asyncio.Event()
                     blocked_once = {"value": False}
+                    commit_done = asyncio.Event()
+                    return_after_freeze = asyncio.Event()
+                    transaction_name = transaction_names[name]
+                    original_transaction = originals[transaction_name]
 
                     async def tick_wait(
                         pool: Any,
@@ -1840,30 +1841,34 @@ def test_commands_frozen_after_commit_with_a_tick_in_flight_answer_within_nine_s
                         *,
                         limits: Any = None,
                         _sid: uuid.UUID = session_id,
-                        _waiting: asyncio.Event = tick_waiting,
                         _once: dict[str, bool] = blocked_once,
+                        _started: asyncio.Event = tick_started,
+                        _waiting: asyncio.Event = tick_waiting,
+                        _done: asyncio.Event = commit_done,
                     ) -> Any:
                         if runtime.session_id == _sid and not _once["value"]:
                             _once["value"] = True
-                            _waiting.set()
-                            async with pool.connect() as connection:
-                                # The tick waits in PostgreSQL, like a slow database
-                                # call; the command can still take the session row.
+                            _started.set()
+                            await _done.wait()
+                            async with pool.begin() as connection:
+                                await connection.execute(
+                                    text(
+                                        "SELECT 1 FROM runner.runner_states "
+                                        "WHERE session_id = :session_id FOR UPDATE"
+                                    ),
+                                    {"session_id": _sid},
+                                )
+                                _waiting.set()
+                                # In flight, holding the session row, waiting for DB.
                                 await connection.execute(text("SELECT pg_sleep(60)"))
                             return None
                         return await original_commit(pool, runtime, limits=limits)
 
-                    runner_service.commit_next_tick = tick_wait
-                    transaction_name = transaction_names[name]
-                    original_transaction = originals[transaction_name]
-                    commit_done = asyncio.Event()
-                    continue_after_commit = asyncio.Event()
-
-                    async def commit_then_hook(
+                    async def commit_then_hold(
                         *args: Any,
                         _orig: Any = original_transaction,
                         _done: asyncio.Event = commit_done,
-                        _go: asyncio.Event = continue_after_commit,
+                        _go: asyncio.Event = return_after_freeze,
                         **kwargs: Any,
                     ) -> Any:
                         outcome = await _orig(*args, **kwargs)
@@ -1871,27 +1876,44 @@ def test_commands_frozen_after_commit_with_a_tick_in_flight_answer_within_nine_s
                         await _go.wait()
                         return outcome
 
-                    setattr(runner_service, transaction_name, commit_then_hook)
+                    runner_service.commit_next_tick = tick_wait
+                    setattr(runner_service, transaction_name, commit_then_hold)
                     try:
                         await freezer.prepare()
                         clock.advance(1.0 / 120.0)
-                        await asyncio.wait_for(tick_waiting.wait(), timeout=5.0)
-                        await _wait_until_async(
-                            tick_query_active,
-                            timeout=5.0,
-                            what="the tick to wait in PostgreSQL before the command",
-                        )
+                        await asyncio.wait_for(tick_started.wait(), timeout=5.0)
                         command_started = time.monotonic()
                         commit_task = asyncio.create_task(command(session_id, name))
                         await asyncio.wait_for(commit_done.wait(), timeout=5.0)
-                        # Still waiting in the database immediately before the freeze.
-                        assert await tick_query_active(), (
+                        await asyncio.wait_for(tick_waiting.wait(), timeout=5.0)
+
+                        async def tick_in_database() -> bool:
+                            return bool(
+                                await admin.fetchval(
+                                    "SELECT count(*) FROM pg_stat_activity "
+                                    "WHERE pid <> pg_backend_pid() AND state = 'active' "
+                                    "AND query LIKE '%pg_sleep%'"
+                                )
+                            )
+
+                        await _wait_until_async(
+                            tick_in_database,
+                            timeout=5.0,
+                            what=f"the {name} tick waiting in PostgreSQL before the freeze",
+                        )
+                        assert await tick_in_database(), (
                             f"{name}: the tick left its database wait before the freeze"
                         )
                         freezer.freeze()
-                        continue_after_commit.set()
+                        return_after_freeze.set()
                         try:
                             response = await commit_task
+                            # The tick is still waiting in the frozen database when
+                            # the answer arrives: its cleanup must be in the
+                            # background task, not something the answer awaited.
+                            assert session_id in runner._cleanup_tasks, (
+                                f"{name}: the tick was awaited instead of retired in background"
+                            )
                         finally:
                             freezer.thaw()
                         elapsed = time.monotonic() - command_started
