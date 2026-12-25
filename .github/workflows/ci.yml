@@ -48,6 +48,7 @@ env:
     backend/tests/test_tick_order_and_retry_window_regressions.py
   BACKEND_INTEGRATION_1_FILES: >-
     backend/tests/integration/test_api.py
+    backend/tests/integration/test_checkpoint_resume.py
     backend/tests/integration/test_environment_guard.py
     backend/tests/integration/test_event_visibility_defaults.py
     backend/tests/integration/test_function_default_privileges.py

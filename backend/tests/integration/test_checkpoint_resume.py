@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Iterator
 from uuid import uuid4
 
 import asyncpg
@@ -152,11 +153,33 @@ async def _resume_case(
     assert await semantic_state(owner, target_id) == await semantic_state(owner, reference_id)
 
 
-def test_version_1_checkpoints_resume_through_the_database(db_urls: DatabaseUrls) -> None:
+@pytest.fixture
+def checkpoint_urls(db_urls: DatabaseUrls, database_ready: DatabaseUrls) -> Iterator[DatabaseUrls]:
+    """A database of its own so no other module's API server can tick these sessions."""
+
+    database = support.derived_database_name(db_urls, "checkpoint_resume")
+    urls = db_urls.with_database(database)
+    support.drop_database(db_urls, database)
+    try:
+        support.bootstrap_session_database(urls)
+        yield urls
+    finally:
+        support.drop_database(db_urls, database)
+
+
+@pytest.fixture(autouse=True)
+def checkpoint_database(checkpoint_urls: DatabaseUrls) -> Iterator[DatabaseUrls]:
+    support.reset_database(checkpoint_urls)
+    yield checkpoint_urls
+
+
+def test_version_1_checkpoints_resume_through_the_database(
+    checkpoint_urls: DatabaseUrls,
+) -> None:
     async def scenario() -> None:
         async with (
-            _application_pool(db_urls) as pool,
-            support.connected(db_urls.owner_dsn) as owner,
+            _application_pool(checkpoint_urls) as pool,
+            support.connected(checkpoint_urls.owner_dsn) as owner,
         ):
             await _resume_case(
                 pool,
