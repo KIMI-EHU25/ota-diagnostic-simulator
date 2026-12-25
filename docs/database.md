@@ -386,6 +386,13 @@ extend the deadline. After it the request answers 408 `REQUEST_TIMEOUT` in the u
 envelope with `Connection: close`; the route never runs, so a command has not begun and
 nothing is stored. A body that completes within 10 s is processed normally. SIGTERM ends the server within 15 s even with such a request open.
 
+If a request announces a body (`Transfer-Encoding`, or `Content-Length` above 0) and the
+connection ends before its last part, the route never runs: a body-less command is not
+carried out and nothing is stored, whether the client closes, resets, closes only the
+write side, ends a chunked body early, or sends a broken chunk (the server's own 400
+stays). A request that announces no body is complete with its headers; a complete body is
+still ignored by the commands, including one that is not JSON.
+
 ### A committed create whose response cannot be read
 
 `POST /api/v1/sessions` writes its six rows through the application pool and then reads

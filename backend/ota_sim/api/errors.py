@@ -351,6 +351,20 @@ def _declared_content_length(headers: object) -> int | None:
     return int(raw)
 
 
+def _announces_body(headers: object) -> bool:
+    """True when the request headers promise body bytes (chunked or Content-Length > 0)."""
+
+    for name, value in headers or ():
+        key = name.lower()
+        if key == b"transfer-encoding":
+            return True
+        if key == b"content-length":
+            raw = value.strip()
+            if raw.isdigit() and int(raw) > 0:
+                return True
+    return False
+
+
 class RequestBodyLimitMiddleware:
     """Refuse a request body over ``MAX_REQUEST_BODY_BYTES`` on every HTTP route.
 
@@ -396,12 +410,15 @@ class RequestBodyLimitMiddleware:
 
         started = time.monotonic()
         deadline = started + REQUEST_BODY_TIMEOUT_SECONDS
-        declared = _declared_content_length(scope.get("headers"))
+        headers = scope.get("headers")
+        declared = _declared_content_length(headers)
         if declared is not None and declared > MAX_REQUEST_BODY_BYTES:
             raise self._too_large()
+        announces_body = _announces_body(headers)
 
         replay: list[Message] = []
         received = 0
+        complete = False
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -420,7 +437,15 @@ class RequestBodyLimitMiddleware:
                 raise self._too_large()
             replay.append(message)
             if not message.get("more_body", False):
+                complete = True
                 break
+
+        if announces_body and not complete:
+            # The client promised body bytes and the connection ended before the last
+            # part (or a broken chunk let the server's own 400 through as a disconnect).
+            # The route must not run: a body-less command would otherwise be carried
+            # out although the request was not complete. No answer of ours is sent.
+            return
 
         position = 0
 

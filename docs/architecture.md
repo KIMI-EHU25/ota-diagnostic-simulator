@@ -342,6 +342,11 @@ it the request answers 408 `REQUEST_TIMEOUT` in the usual envelope with
 `Connection: close`; the route never runs (a command has not begun and nothing is
 stored). OpenAPI documents 408 wherever it documents 413, and SIGTERM ends the server
 within 15 s even with such a request open. A body that completes within the 10 s is processed normally.
+When a request announces a body (`Transfer-Encoding`, or `Content-Length` above 0) and the
+connection ends before its last part, the route does not run: the command is not carried
+out and nothing is stored. No answer of ours is needed; a broken chunk keeps the 400 the
+server itself sends. A request that announces no body is complete with its headers, and a
+complete body is still ignored by the commands that take none.
 
 A control command and its post-commit technician read share one 9 s answer deadline
 (`COMMAND_ANSWER_TIMEOUT_SECONDS`); its transaction keeps the 5 s

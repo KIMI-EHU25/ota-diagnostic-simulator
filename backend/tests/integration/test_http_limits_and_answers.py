@@ -19,11 +19,13 @@ import pathlib
 import re
 import signal
 import socket
+import struct
 import subprocess
 import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -2068,3 +2070,337 @@ def test_commands_frozen_after_commit_with_a_tick_in_flight_answer_within_nine_s
             await tech_pool.dispose()
 
     asyncio.run(scenario())
+
+
+# --------------------------------------------------------------------------------------
+# Step 0: a command whose announced body never completes must not run
+# --------------------------------------------------------------------------------------
+
+
+def _announced_raw_request(
+    api_server: support.ApiServer,
+    method: str,
+    path: str,
+    mode: str,
+    *,
+    body: bytes = b"",
+    declared: int | None = None,
+) -> dict[str, Any]:
+    """Asynchronous body modes on a raw socket; returns what the server sent (or none)."""
+
+    parsed = urlsplit(api_server.base_url)
+    assert parsed.hostname is not None and parsed.port is not None
+    connection = socket.create_connection((parsed.hostname, parsed.port), timeout=6.0)
+    connection.settimeout(3.0)
+    started = time.monotonic()
+    try:
+        if mode == "reset":
+            connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        head = f"{method} {path} HTTP/1.1\r\nHost: {parsed.hostname}:{parsed.port}\r\n"
+        if mode in ("chunked-no-end", "broken-chunk"):
+            head += "Transfer-Encoding: chunked\r\nContent-Type: application/json\r\n"
+        elif mode == "no-body-close":
+            head += "Connection: close\r\n"
+        else:
+            length = declared if declared is not None else len(body) + 20
+            head += f"Content-Length: {length}\r\nContent-Type: application/json\r\n"
+            if mode not in ("open-408",):
+                head += "Connection: close\r\n"
+        connection.sendall((head + "\r\n").encode("ascii"))
+        if mode == "short-closed":
+            connection.sendall(b'{"x":1')
+            connection.shutdown(socket.SHUT_WR)
+        elif mode == "short-reset":
+            connection.sendall(b'{"x":1')
+            connection.close()
+            return {
+                "status": None,
+                "elapsed": time.monotonic() - started,
+                "raw": b"",
+                "error": "reset",
+            }
+        elif mode == "none-closed" or mode == "write-side-closed":
+            connection.shutdown(socket.SHUT_WR)
+        elif mode == "chunked-no-end":
+            connection.sendall(b"1\r\nx\r\n")
+            connection.shutdown(socket.SHUT_WR)
+        elif mode == "broken-chunk":
+            connection.sendall(b"ZZ\r\n")
+        elif mode == "open-408":
+            pass
+        elif mode == "complete-nonjson":
+            connection.sendall(body)
+        elif mode == "no-body-close":
+            time.sleep(0.1)
+            connection.shutdown(socket.SHUT_WR)
+        elif mode == "json-longer":
+            connection.sendall(body)
+            connection.shutdown(socket.SHUT_WR)
+        else:
+            raise AssertionError(mode)
+
+        chunks: list[bytes] = []
+        error = None
+        connection.settimeout(12.0 if mode == "open-408" else 2.5)
+        while True:
+            try:
+                chunk = connection.recv(65536)
+            except (TimeoutError, ConnectionResetError, OSError) as exc:
+                error = type(exc).__name__
+                break
+            if not chunk:
+                break
+            chunks.append(chunk)
+        raw = b"".join(chunks)
+        status = None
+        if raw.startswith(b"HTTP/"):
+            status = int(raw.split(b"\r\n", 1)[0].split()[1])
+        return {"status": status, "elapsed": time.monotonic() - started, "raw": raw, "error": error}
+    finally:
+        with contextlib.suppress(OSError):
+            connection.close()
+
+
+def _four_command_sessions(
+    api_client: httpx.Client, vehicle_id: str, scenario_id: str
+) -> dict[str, uuid.UUID]:
+    """Fresh sessions for start (CREATED), pause/cancel (RUNNING), resume (paused)."""
+
+    ids: dict[str, uuid.UUID] = {}
+    for name in ("start", "pause", "resume", "cancel"):
+        created = support.create_session(
+            api_client, vehicle_id, scenario_id, target_version=TARGET_VERSION, speed=1
+        )
+        ids[name] = uuid.UUID(created["id"])
+    for name in ("pause", "resume", "cancel"):
+        response = api_client.post(f"/sessions/{ids[name]}/start")
+        assert response.status_code == 200, (name, response.text[:300])
+    paused = api_client.post(f"/sessions/{ids['resume']}/pause")
+    assert paused.status_code == 200, paused.text[:300]
+    return ids
+
+
+def _command_events_seen(
+    owner: Any, ids: dict[str, uuid.UUID]
+) -> tuple[dict[str, list[str]], dict[str, dict[str, Any]]]:
+    rows = asyncio.run(_runner_rows(owner, list(ids.values())))
+    types = asyncio.run(_event_types(owner, list(ids.values())))
+    return types, rows
+
+
+def test_a_command_with_an_announced_but_incomplete_body_never_runs(
+    api_server: support.ApiServer, api_client: httpx.Client, db_urls: DatabaseUrls
+) -> None:
+    """Every row of the Step 0 table for the four body-less commands, read back from DB."""
+
+    vehicle = support.create_vehicle(api_client)
+    scenario = support.scenario_id_by_slug(api_client, "healthy")
+    command_events = {
+        "start": "SESSION_STARTED",
+        "resume": "SESSION_RESUMED",
+        "pause": "SESSION_PAUSED",
+        "cancel": "SESSION_CANCELLED",
+    }
+    initial_state = {
+        "start": "CREATED",
+        "pause": "RUNNING",
+        "resume": "OPERATOR_PAUSED",
+        "cancel": "RUNNING",
+    }
+    path = "/api/v1/sessions/{}/{}"
+
+    async def inspect(
+        ids: dict[str, uuid.UUID],
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, list[str]]]:
+        async with support.connected(db_urls.admin_dsn) as owner:
+            rows = await _runner_rows(owner, list(ids.values()))
+            types = await _event_types(owner, list(ids.values()))
+        return rows, types
+
+    def cleanup(ids: dict[str, uuid.UUID]) -> None:
+        for sid in ids.values():
+            response = api_client.post(f"/sessions/{sid}/cancel")
+            assert response.status_code == 200, response.text[:300]
+
+    async def assert_refused(mode: str, *, expect_status: int | None = None) -> None:
+        ids = _four_command_sessions(api_client, vehicle["id"], scenario)
+        before_rows, before_events = await inspect(ids)
+        assert {
+            name: before_rows[sid]["runner_state"] for name, sid in ids.items()
+        } == initial_state
+        results: dict[str, dict[str, Any]] = {}
+        if mode == "open-408":
+            # Keep the RUNNING sessions' rows locked during the ten seconds so their
+            # ticks cannot add unrelated events; read the unchanged rows before release.
+            async with support.connected(db_urls.admin_dsn) as locker:
+                lock_tx = locker.transaction()
+                await lock_tx.start()
+                try:
+                    await locker.fetch(
+                        "SELECT 1 FROM runner.runner_states "
+                        "WHERE session_id = ANY($1::uuid[]) FOR UPDATE",
+                        list(ids.values()),
+                    )
+                    with ThreadPoolExecutor(max_workers=4) as pool:
+                        futures = {
+                            name: pool.submit(
+                                _announced_raw_request,
+                                api_server,
+                                "POST",
+                                path.format(sid, name),
+                                mode,
+                            )
+                            for name, sid in ids.items()
+                        }
+                        results = {name: future.result() for name, future in futures.items()}
+                    after_rows, after_events = await inspect(ids)
+                finally:
+                    await lock_tx.rollback()
+        else:
+            for name, sid in ids.items():
+                results[name] = _announced_raw_request(
+                    api_server, "POST", path.format(sid, name), mode
+                )
+            if expect_status is not None:
+                assert all(result["status"] == expect_status for result in results.values()), (
+                    results
+                )
+            else:
+                assert all(result["status"] != 200 for result in results.values()), results
+            after_rows, after_events = await inspect(ids)
+        for name, sid in ids.items():
+            assert after_rows[sid]["runner_state"] == before_rows[sid]["runner_state"], (mode, name)
+            assert after_rows[sid]["pause_reason"] == before_rows[sid]["pause_reason"], (mode, name)
+            assert after_rows[sid]["speed"] == before_rows[sid]["speed"], (mode, name)
+            assert after_rows[sid]["owner_epoch"] == before_rows[sid]["owner_epoch"], (mode, name)
+            assert after_events[sid].count(command_events[name]) == before_events[sid].count(
+                command_events[name]
+            ), (mode, name, after_events[sid])
+            non_telemetry = [e for e in after_events[sid] if e != "TELEMETRY_RECEIVED"]
+            before_non_telemetry = [e for e in before_events[sid] if e != "TELEMETRY_RECEIVED"]
+            assert non_telemetry == before_non_telemetry, (mode, name, non_telemetry)
+        # The running sessions still have a live task: their virtual time goes on.
+        running = {name: sid for name, sid in ids.items() if initial_state[name] == "RUNNING"}
+        deadline = time.monotonic() + 3.0
+        while True:
+            later_rows, _ = await inspect(running)
+            if all(
+                int(later_rows[sid]["sim_ms"]) > int(after_rows[sid]["sim_ms"])
+                for sid in running.values()
+            ):
+                break
+            assert time.monotonic() < deadline, (mode, "a refused request stopped the running task")
+            await asyncio.sleep(0.02)
+        if mode in ("short-closed", "short-reset"):
+            # A refused cancel leaves the session able to accept a normal cancel.
+            response = api_client.post(f"/sessions/{ids['cancel']}/cancel")
+            assert response.status_code == 200, (mode, response.text[:300])
+            assert response.json()["runner_state"] == "CANCELLED"
+            _, final_events = await inspect({"cancel": ids["cancel"]})
+            assert final_events[ids["cancel"]].count("SESSION_CANCELLED") == 1
+        cleanup(ids)
+
+    async def scenario_run() -> None:
+        for mode in ("short-closed", "short-reset", "none-closed", "write-side-closed"):
+            await assert_refused(mode)
+        await assert_refused("chunked-no-end")
+        await assert_refused("broken-chunk", expect_status=400)
+        await assert_refused("open-408", expect_status=408)
+
+    asyncio.run(scenario_run())
+
+    async def rest() -> None:
+
+        # The two body-carrying commands still work when their JSON is complete.
+        for mode in ("complete-nonjson",):
+            ids = _four_command_sessions(api_client, vehicle["id"], scenario)
+            before_rows, before_events = await inspect(ids)
+            for name, sid in ids.items():
+                result = _announced_raw_request(
+                    api_server,
+                    "POST",
+                    path.format(sid, name),
+                    mode,
+                    body=b"not json at all",
+                    declared=15,
+                )
+                assert result["status"] == 200, (mode, name, result)
+            after_rows, after_events = await inspect(ids)
+            assert after_rows[ids["start"]]["runner_state"] == "RUNNING"
+            assert after_rows[ids["pause"]]["runner_state"] == "OPERATOR_PAUSED"
+            assert after_rows[ids["resume"]]["runner_state"] == "RUNNING"
+            assert after_rows[ids["cancel"]]["runner_state"] == "CANCELLED"
+            for name, sid in ids.items():
+                assert (
+                    after_events[sid].count(command_events[name])
+                    == before_events[sid].count(command_events[name]) + 1
+                )
+        cleanup(ids)
+
+        # No body at all and the client closes at once: the request was complete.
+        ids = _four_command_sessions(api_client, vehicle["id"], scenario)
+        for name, sid in ids.items():
+            _announced_raw_request(api_server, "POST", path.format(sid, name), "no-body-close")
+        rows, _ = await inspect(ids)
+        assert rows[ids["start"]]["runner_state"] == "RUNNING"
+        assert rows[ids["pause"]]["runner_state"] == "OPERATOR_PAUSED"
+        assert rows[ids["resume"]]["runner_state"] == "RUNNING"
+        assert rows[ids["cancel"]]["runner_state"] == "CANCELLED"
+        cleanup(ids)
+
+        # 413 unchanged: a body above 64 KiB is refused and stores nothing.
+        ids = _four_command_sessions(api_client, vehicle["id"], scenario)
+        before_rows, before_events = await inspect({"pause": ids["pause"]})
+        oversized = api_client.post(
+            f"/sessions/{ids['pause']}/pause",
+            content=b"x" * (MAX_REQUEST_BODY_BYTES + 1),
+            headers={"Content-Type": "application/json"},
+        )
+        assert oversized.status_code == 413, oversized.text[:300]
+        after_rows, after_events = await inspect({"pause": ids["pause"]})
+        assert after_rows[ids["pause"]]["runner_state"] == before_rows[ids["pause"]]["runner_state"]
+        assert after_events[ids["pause"]].count("SESSION_PAUSED") == before_events[
+            ids["pause"]
+        ].count("SESSION_PAUSED")
+        cleanup(ids)
+
+        # Speed and session creation need their body: a complete JSON announced longer must not run.
+        ids = _four_command_sessions(api_client, vehicle["id"], scenario)
+        speed_before, _ = await inspect({"pause": ids["pause"]})
+        speed_body = json.dumps({"speed": 30}).encode()
+        speed_result = _announced_raw_request(
+            api_server,
+            "PATCH",
+            f"/api/v1/sessions/{ids['pause']}/speed",
+            "json-longer",
+            body=speed_body,
+            declared=len(speed_body) + 9,
+        )
+        assert speed_result["status"] != 200, speed_result
+        speed_after, speed_events = await inspect({"pause": ids["pause"]})
+        assert speed_after[ids["pause"]]["speed"] == speed_before[ids["pause"]]["speed"]
+        assert speed_after[ids["pause"]]["runner_state"] == "RUNNING"
+        assert speed_events[ids["pause"]].count("SPEED_CHANGED") == 0
+        cleanup(ids)
+
+        before_count = len(support.list_items(api_client, "/sessions"))
+        session_body = json.dumps(
+            {
+                "vehicle_id": vehicle["id"],
+                "scenario_id": scenario,
+                "target_version": TARGET_VERSION,
+                "speed": 1,
+            }
+        ).encode()
+        created_result = _announced_raw_request(
+            api_server,
+            "POST",
+            "/api/v1/sessions",
+            "json-longer",
+            body=session_body,
+            declared=len(session_body) + 9,
+        )
+        assert created_result["status"] != 201, created_result
+        assert len(support.list_items(api_client, "/sessions")) == before_count
+
+    asyncio.run(rest())
