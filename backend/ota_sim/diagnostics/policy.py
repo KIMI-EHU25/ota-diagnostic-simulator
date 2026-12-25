@@ -35,6 +35,11 @@ KNOWN_RULE_CODES = (
     "EXCESSIVE_RETRIES",
 )
 
+# The five classic rules are required in every policy.  Policy 1.1.0 adds the
+# terminal VERIFICATION_FAILED finding; older policies deliberately do not
+# know it.
+OPTIONAL_RULE_CODES = ("VERIFICATION_FAILED",)
+
 
 class RuleDefinition(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
@@ -203,7 +208,58 @@ def _load_policy_bytes(raw: bytes) -> DiagnosticPolicy:
 
 @lru_cache(maxsize=1)
 def load_policy_v1() -> DiagnosticPolicy:
-    """Load the packaged default profile once. Callers cannot mutate the frozen result."""
+    """Load the 1.0.0 policy once. Callers cannot mutate the frozen result.
+
+    The name is historical: schema version 1 is shared by every policy file.
+    Stored 1.0.0 sessions keep this exact policy and its old texts.
+    """
 
     raw = files("ota_sim.diagnostics").joinpath("policy_v1.json").read_bytes()
     return _load_policy_bytes(raw)
+
+
+@lru_cache(maxsize=1)
+def load_policy_v1_1() -> DiagnosticPolicy:
+    """Load the 1.1.0 policy once: new stalls texts and VERIFICATION_FAILED."""
+
+    raw = files("ota_sim.diagnostics").joinpath("policy_v1_1.json").read_bytes()
+    return _load_policy_bytes(raw)
+
+
+@lru_cache(maxsize=1)
+def load_default_policy() -> DiagnosticPolicy:
+    """The policy a new session uses."""
+
+    return load_policy_v1_1()
+
+
+def seed_policies() -> tuple[DiagnosticPolicy, ...]:
+    """Both packaged policies, in version order, for the seed command."""
+
+    return (load_policy_v1(), load_policy_v1_1())
+
+
+def policy_from_stored(
+    policy_hash: str, version: str, canonical_json: str
+) -> DiagnosticPolicy:
+    """Parse a stored policy only when its text hashes to the stored hash.
+
+    A damaged, unknown or replaced policy is refused; it is never substituted
+    with the newest packaged policy.
+    """
+
+    if hashlib.sha256(canonical_json.encode("utf-8")).hexdigest() != policy_hash:
+        raise ValueError("stored policy text does not have its stored hash")
+    policy = DiagnosticPolicy.model_validate_json(canonical_json)
+    if policy.policy_hash != policy_hash or policy.version != version:
+        raise ValueError("stored policy does not match its hash and version")
+    return policy
+
+
+def load_policy_by_hash(policy_hash: str) -> DiagnosticPolicy | None:
+    """Return a packaged policy by its canonical hash, or None."""
+
+    for policy in seed_policies():
+        if policy.policy_hash == policy_hash:
+            return policy
+    return None

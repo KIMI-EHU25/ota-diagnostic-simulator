@@ -17,7 +17,7 @@ from sqlalchemy import text
 
 from ota_sim import ENGINE_VERSION
 from ota_sim.api.errors import ApiError
-from ota_sim.diagnostics.policy import load_policy_v1
+from ota_sim.diagnostics.policy import load_default_policy
 from ota_sim.persistence.events import SessionCreatedPayload, append_event
 from ota_sim.persistence.pools import ApplicationPool
 from ota_sim.runner.config import LIMIT_LOCK_KEY
@@ -232,7 +232,7 @@ async def create_session(
                 "vehicle_id": vehicle_id,
                 "starting_version": starting_version,
                 "target_version": target_version,
-                "policy_hash": load_policy_v1().policy_hash,
+                "policy_hash": load_default_policy().policy_hash,
                 "engine_version": ENGINE_VERSION,
             },
         )

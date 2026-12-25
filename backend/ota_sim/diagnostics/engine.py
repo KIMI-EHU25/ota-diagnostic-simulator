@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import itertools
+from bisect import bisect_right
 from collections.abc import Iterable, Mapping, Sequence
 from decimal import Decimal
 from typing import Any
 
 from ota_sim.diagnostics.contracts import (
+    RULES,
+    SIXTH,
+    Assessment,
+    Check,
     DiagnosticEvent,
     DiagnosticEventType,
     DiagnosticResult,
@@ -19,6 +24,7 @@ from ota_sim.diagnostics.contracts import (
     JsonScalar,
     Resolution,
     SummaryCode,
+    aggregate,
 )
 from ota_sim.diagnostics.memory import DiagnosticMemory
 from ota_sim.diagnostics.policy import DiagnosticPolicy
@@ -120,6 +126,7 @@ class DiagnosticEngine:
         self._evidence_reset_sim_ms: dict[str, int] = {}
         self._pending_start: dict[str, int] = {}
         self._low_recovery_start: int | None = None
+        self._low_pattern_start_sim_ms: int | None = None
         self._mismatch_clear_start: int | None = None
         self._retry_quiet_reset_sim_ms: int | None = None
         self._retry_events: list[int] = []
@@ -209,6 +216,7 @@ class DiagnosticEngine:
         if self._failure_reason is not None:
             raise RuntimeError("cannot export memory from a failed diagnostic engine")
         return DiagnosticMemory(
+            memory_version=2,
             last_evaluated_sim_ms=self._last_evaluated_sim_ms,
             heartbeat_gap_sequences=sorted(self._heartbeat_gap_sequences),
             source_gap_sequences=sorted(self._source_gap_sequences),
@@ -224,6 +232,7 @@ class DiagnosticEngine:
             evidence_reset_sim_ms=dict(sorted(self._evidence_reset_sim_ms.items())),
             pending_start=dict(sorted(self._pending_start.items())),
             low_recovery_start=self._low_recovery_start,
+            low_pattern_start_sim_ms=self._low_pattern_start_sim_ms,
             mismatch_clear_start=self._mismatch_clear_start,
             retry_quiet_reset_sim_ms=self._retry_quiet_reset_sim_ms,
             retry_events=list(self._retry_events),
@@ -321,6 +330,7 @@ class DiagnosticEngine:
         engine._evidence_reset_sim_ms = dict(memory.evidence_reset_sim_ms)
         engine._pending_start = dict(memory.pending_start)
         engine._low_recovery_start = memory.low_recovery_start
+        engine._low_pattern_start_sim_ms = memory.low_pattern_start_sim_ms
         engine._mismatch_clear_start = memory.mismatch_clear_start
         engine._retry_quiet_reset_sim_ms = memory.retry_quiet_reset_sim_ms
         engine._retry_events = list(memory.retry_events)
@@ -370,6 +380,15 @@ class DiagnosticEngine:
             if finding.code != event.code:
                 raise ValueError("diagnostic event code does not match its finding row")
         engine._events = event_rows
+        if memory.memory_version == 1:
+            # The old checkpoint had no remembered pattern start.  Rebuild it once
+            # from the stored delivered reports; later seconds use rule memory.
+            run = engine._download_run(connected_required=True)
+            reset = engine._evidence_reset_sim_ms.get("NETWORK_THROUGHPUT_LOW")
+            if reset is not None:
+                run = [obs for obs in run if obs.source_sim_ms >= reset]
+            if len(run) >= 2 and engine._rate_state(run) in ("none", "gaps"):
+                engine._low_pattern_start_sim_ms = engine._compute_low_pattern_start(run)
         return engine
 
     # ------------------------------------------------------------- observation IO
@@ -708,6 +727,27 @@ class DiagnosticEngine:
                 },
                 sample_refs=(latest.source_sequence,),
             )
+        # Policy 1.1.0 knows one terminal finding beyond the five running rules:
+        # a delivered FAILED report whose failure code is VERIFICATION_FAILED.
+        # It opens once, in the tick of that report, and is never closed.
+        verification = latest.failure_code
+        if (
+            verification is not None
+            and verification.value == "VERIFICATION_FAILED"
+            and "VERIFICATION_FAILED" in self.policy.rules
+            and self._active("VERIFICATION_FAILED") is None
+        ):
+            self._open_finding(
+                "VERIFICATION_FAILED",
+                first_seen_sim_ms=now,
+                detected_sim_ms=now,
+                now_sim_ms=now,
+                compared_values={
+                    "terminal_stage": latest.reported_stage.value,
+                    "failure_code": verification.value,
+                },
+                sample_refs=(latest.source_sequence,),
+            )
         self._clear_pending_windows()
         self._reset_recovery_count()
 
@@ -965,6 +1005,11 @@ class DiagnosticEngine:
             # A recovered occurrence starts a new evidence window. A complete trailing
             # window for the next occurrence may use only reports at or after recovery.
             run = [obs for obs in run if obs.source_sim_ms >= evidence_reset]
+        if len(run) >= 2 and self._rate_state(run) in ("none", "gaps"):
+            if self._low_pattern_start_sim_ms is None:
+                self._low_pattern_start_sim_ms = self._compute_low_pattern_start(run)
+        else:
+            self._low_pattern_start_sim_ms = None
 
         if (
             latest.reported_stage in _SUCCESS_PATH_AFTER_TRANSFER
@@ -1512,6 +1557,8 @@ class DiagnosticEngine:
                 f"more than {p.excessive_retries_gt} retries in trailing "
                 f"{p.excessive_retries_window_ms} ms"
             )
+        if code == "VERIFICATION_FAILED":
+            return "the delivered final report says FAILED with failure code VERIFICATION_FAILED"
         raise KeyError(code)
 
     def _open_finding(
@@ -1743,6 +1790,558 @@ class DiagnosticEngine:
         self._low_recovery_start = None
         self._mismatch_clear_start = None
 
+    # ------------------------------------------------------- assessment
+
+    def _retry_counter_rise(self, now: int) -> int:
+        """Vehicle retry counter rise in the trailing 600 s, gaps included.
+
+        The rule's own retry events deliberately omit increments whose timing
+        is unknown.  This check is about the reported counter itself, so it
+        compares the latest counter with the last report at or before the
+        window start, exactly as the delivered reports show it.
+        """
+
+        if not self._accepted or self._latest is None:
+            return 0
+        cutoff = now - self.policy.excessive_retries_window_ms
+        base = self._accepted[0]
+        for obs in reversed(self._accepted):
+            if obs.delivered_sim_ms <= cutoff:
+                base = obs
+                break
+        return max(0, self._latest.retries - base.retries)
+
+    def _rate_state(self, run: Sequence[ObservedSnapshot]) -> str:
+        """The rate pattern of a report run: short/none/low/gaps/ok."""
+
+        window = self._throughput_window(run)
+        if window is None:
+            return "short"
+        mean, _, all_positive, _ = window
+        if mean <= 0:
+            return "none"
+        if mean < self.policy.throughput_low_lt_mbps:
+            return "low" if all_positive else "gaps"
+        return "ok"
+
+    def _compute_low_pattern_start(self, run: Sequence[ObservedSnapshot]) -> int | None:
+        """Delivered time from which the trailing none/gaps pattern is counted.
+
+        Walk back while the short trailing window is still none/gaps; the report
+        just after that prefix starts the 120 s clock.  Called only when the
+        pattern begins (or once to rebuild an old checkpoint); the result is
+        remembered in rule memory so later seconds do not read the history again.
+        """
+
+        if len(run) < 2 or self._rate_state(run) not in ("none", "gaps"):
+            return None
+        window = self.policy.throughput_low_window_ms
+        low = self.policy.throughput_low_lt_mbps
+        sources = [obs.source_sim_ms for obs in run]
+        retained = [obs.retained_bytes for obs in run]
+
+        def state(prefix_len: int) -> str:
+            latest = prefix_len - 1
+            target = sources[latest] - window
+            if target < 0:
+                return "short"
+            start = bisect_right(sources, target, 0, prefix_len) - 1
+            if start < 0:
+                return "short"
+            span = sources[latest] - sources[start]
+            if span < window:
+                return "short"
+            total = retained[latest] - retained[start]
+            mean = (
+                Decimal(total) * Decimal(8) * Decimal(1000) / (Decimal(span) * Decimal(1_000_000))
+            )
+            if mean <= 0:
+                return "none"
+            if mean < low:
+                all_positive = all(
+                    retained[i] > retained[i - 1] for i in range(start + 1, latest + 1)
+                )
+                return "low" if all_positive else "gaps"
+            return "ok"
+
+        # Each trailing 30 s window is looked up directly instead of rebuilding the
+        # whole prefix.  A long zero-bandwidth run is otherwise quadratic on every
+        # tick.
+        index = len(run)
+        while index > 1 and state(index) in ("none", "gaps"):
+            index -= 1
+        return run[index].delivered_sim_ms
+
+    def _check_text(
+        self,
+        code: str,
+        result: str,
+        reason_code: str,
+        *,
+        stage: str | None = None,
+    ) -> str:
+        p = self.policy
+        where = f"this stage ({stage})" if stage is not None else "this stage"
+        if result == "UNAVAILABLE" and reason_code in ("NO_REPORT_YET", "REPORTS_STALE"):
+            return (
+                "No report has been received yet."
+                if reason_code == "NO_REPORT_YET"
+                else "There are no current reports."
+            )
+        if result == "NOT_APPLICABLE" and reason_code == "RUN_ENDED":
+            return "The vehicle sent its final report."
+        if code == "TELEMETRY_STALE":
+            return {
+                ("FAILED", "FINDING_OPEN"): (
+                    "No current reports: the report age is at or above the telemetry stale limit."
+                ),
+                ("PASSED", "CONDITION_FALSE"): "Reports arrive in time.",
+                ("UNAVAILABLE", "NO_REPORT_YET"): "No report has been received yet.",
+                ("UNAVAILABLE", "REPORTS_STALE"): "There are no current reports.",
+            }[(result, reason_code)]
+        if code == "EXCESSIVE_RETRIES":
+            limit = p.excessive_retries_gt
+            window_s = p.excessive_retries_window_ms // 1000
+            return {
+                ("FAILED", "FINDING_OPEN"): (
+                    f"More than {limit} retries were counted in the last {window_s} s."
+                ),
+                ("PASSED", "CONDITION_FALSE"): (
+                    f"At most {limit} retries were counted in the last {window_s} s."
+                ),
+                ("NOT_COMPLETED", "RETRIES_PARTLY_UNSEEN"): (
+                    f"The retry counter rose by more than {limit} in the last "
+                    f"{window_s} s, partly while no reports arrived."
+                ),
+            }[(result, reason_code)]
+        if code == "DOWNLOAD_STALLED":
+            return {
+                ("FAILED", "FINDING_OPEN"): (
+                    f"No new bytes were reported for {p.download_stalled_after_ms // 1000} s "
+                    "while the download was connected."
+                ),
+                ("PASSED", "CONDITION_FALSE"): "The last report brought new bytes.",
+                ("PENDING", "CONDITION_HOLDS"): (
+                    "No new bytes have been reported since the start of this window."
+                ),
+                ("NOT_COMPLETED", "FIRST_REPORT_AFTER_GAP"): (
+                    "One more report after the gap is needed to compare the bytes."
+                ),
+                ("NOT_COMPLETED", "BYTES_FELL"): (
+                    "The received bytes fell. The window starts again."
+                ),
+                ("UNAVAILABLE", "NOT_CONNECTED"): "The vehicle reports no connection.",
+                ("NOT_APPLICABLE", "PACKAGE_COMPLETE"): "All bytes have been received.",
+                ("NOT_APPLICABLE", "OTHER_STAGE"): (
+                    f"This check belongs to the download, not to {where}."
+                ),
+                ("NOT_APPLICABLE", "RUN_ENDED"): "The vehicle sent its final report.",
+            }[(result, reason_code)]
+        if code == "NETWORK_THROUGHPUT_LOW":
+            window_s = p.throughput_low_window_ms // 1000
+            sustained_s = p.throughput_low_sustained_ms // 1000
+            limit = p.throughput_low_lt_mbps
+            return {
+                ("FAILED", "FINDING_OPEN"): (
+                    f"The mean payload rate over {window_s} s was below {limit} Mbps "
+                    f"for the full {sustained_s} s."
+                ),
+                ("PASSED", "CONDITION_FALSE"): (
+                    f"The mean payload rate over {window_s} s is at least {limit} Mbps."
+                ),
+                ("PENDING", "CONDITION_HOLDS"): (
+                    f"The mean payload rate over {window_s} s is below {limit} Mbps."
+                ),
+                ("NOT_COMPLETED", "WINDOW_FILLING"): (
+                    f"The rate needs {window_s} s of reports without a gap."
+                ),
+                ("NOT_COMPLETED", "NO_TRANSFER"): ("No bytes arrive. The stall check decides."),
+                ("NOT_COMPLETED", "INTERVAL_WITHOUT_BYTES"): (
+                    "Slow, but not every report brought bytes."
+                ),
+                ("UNAVAILABLE", "PATTERN_WITHOUT_RULE"): (
+                    "Bytes come and go in a way that no rule can judge, for at least "
+                    f"{p.download_stalled_after_ms // 1000} s."
+                ),
+                ("UNAVAILABLE", "NOT_CONNECTED"): "The vehicle reports no connection.",
+                ("NOT_APPLICABLE", "PACKAGE_COMPLETE"): "All bytes have been received.",
+                ("NOT_APPLICABLE", "OTHER_STAGE"): (
+                    f"This check belongs to the download, not to {where}."
+                ),
+                ("NOT_APPLICABLE", "RUN_ENDED"): "The vehicle sent its final report.",
+            }[(result, reason_code)]
+        if code == "PROGRESS_REPORTING_MISMATCH":
+            limit = p.progress_mismatch_gt_pp
+            sustained_s = p.progress_mismatch_sustained_ms // 1000
+            return {
+                ("FAILED", "FINDING_OPEN"): (
+                    f"The display has been more than {limit} points behind the "
+                    f"received bytes for the full {sustained_s} s."
+                ),
+                ("PASSED", "CONDITION_FALSE"): (
+                    f"The display is at most {limit} points behind the received bytes."
+                ),
+                ("PENDING", "CONDITION_HOLDS"): (
+                    f"The display is more than {limit} points behind the received bytes."
+                ),
+                ("NOT_COMPLETED", "NO_TRANSFER"): (
+                    "The display is behind, but no bytes arrive to compare with."
+                ),
+                ("UNAVAILABLE", "NOT_CONNECTED"): "The vehicle reports no connection.",
+                ("NOT_APPLICABLE", "OTHER_STAGE"): (
+                    f"This check belongs to the download, not to {where}."
+                ),
+                ("NOT_APPLICABLE", "RUN_ENDED"): "The vehicle sent its final report.",
+            }[(result, reason_code)]
+        if code == "FINAL_REPORT":
+            return {
+                ("PASSED", "REPORTED_COMPLETED"): "The final report says COMPLETED.",
+                ("FAILED", "REPORTED_FAILED"): "The final report says FAILED.",
+                ("UNAVAILABLE", "REPORTED_CANCELLED"): "The final report says CANCELLED.",
+            }[(result, reason_code)]
+        if code == "COVERAGE":
+            return {
+                "DISPLAY_AHEAD_WITHOUT_RULE": (
+                    f"The display is more than {p.progress_mismatch_gt_pp} points ahead "
+                    "of the received bytes. No rule watches this."
+                ),
+                "PACKAGE_COMPLETE_WITHOUT_RULE": (
+                    "All bytes are there, but the stage has not changed. No rule watches this."
+                ),
+                "CONNECTION_LOST_WITHOUT_RULE": "No rule watches a lost connection.",
+                "STAGE_WITHOUT_RULE": f"No rule watches the stage {stage}.",
+            }[reason_code]
+        raise KeyError((code, result, reason_code))
+
+    def _check(
+        self,
+        code: str,
+        result: str,
+        reason_code: str,
+        *,
+        stage: str | None = None,
+        occurrence_id: str | None = None,
+        window_start: int | None = None,
+        required: int | None = None,
+    ) -> Check:
+        return Check(
+            code=code,
+            result=result,
+            reason_code=reason_code,
+            reason=self._check_text(code, result, reason_code, stage=stage),
+            window_start_sim_ms=window_start,
+            required_ms=required,
+            occurrence_id=occurrence_id,
+        )
+
+    def _download_checks(
+        self,
+        latest: ObservedSnapshot,
+        *,
+        full: bool,
+        gap: Decimal,
+        situation: str,
+        run: Sequence[ObservedSnapshot],
+        q: Sequence[ObservedSnapshot],
+        now: int,
+    ) -> list[Check]:
+        checks: list[Check] = []
+        stall = self._active("DOWNLOAD_STALLED")
+        low = self._active("NETWORK_THROUGHPUT_LOW")
+        mismatch = self._active("PROGRESS_REPORTING_MISMATCH")
+        stall_open = stall is not None and stall.status is FindingStatus.OPEN
+        low_open = low is not None and low.status is FindingStatus.OPEN
+        mismatch_open = mismatch is not None and mismatch.status is FindingStatus.OPEN
+
+        # DOWNLOAD_STALLED -- judged at reports, not between them.
+        if stall_open:
+            checks.append(
+                self._check(
+                    "DOWNLOAD_STALLED",
+                    "FAILED",
+                    "FINDING_OPEN",
+                    occurrence_id=stall.occurrence_id,
+                )
+            )
+        elif full:
+            checks.append(self._check("DOWNLOAD_STALLED", "NOT_APPLICABLE", "PACKAGE_COMPLETE"))
+        elif len(run) < 2:
+            checks.append(
+                self._check("DOWNLOAD_STALLED", "NOT_COMPLETED", "FIRST_REPORT_AFTER_GAP")
+            )
+        elif run[-1].retained_bytes < run[-2].retained_bytes:
+            checks.append(self._check("DOWNLOAD_STALLED", "NOT_COMPLETED", "BYTES_FELL"))
+        elif run[-1].retained_bytes > run[-2].retained_bytes:
+            checks.append(self._check("DOWNLOAD_STALLED", "PASSED", "CONDITION_FALSE"))
+        else:
+            start = self._pending_start.get("DOWNLOAD_STALLED")
+            if start is None:
+                start = self._unchanged_since(run)
+            checks.append(
+                self._check(
+                    "DOWNLOAD_STALLED",
+                    "PENDING",
+                    "CONDITION_HOLDS",
+                    window_start=start,
+                    required=self.policy.download_stalled_after_ms,
+                )
+            )
+
+        # NETWORK_THROUGHPUT_LOW -- bytes decide, never the reported rate.
+        if low_open:
+            checks.append(
+                self._check(
+                    "NETWORK_THROUGHPUT_LOW",
+                    "FAILED",
+                    "FINDING_OPEN",
+                    occurrence_id=low.occurrence_id,
+                )
+            )
+        elif full:
+            checks.append(
+                self._check("NETWORK_THROUGHPUT_LOW", "NOT_APPLICABLE", "PACKAGE_COMPLETE")
+            )
+        else:
+            window = self._throughput_window(run)
+            if window is None:
+                start = run[0].source_sim_ms if run else latest.source_sim_ms
+                checks.append(
+                    self._check(
+                        "NETWORK_THROUGHPUT_LOW",
+                        "NOT_COMPLETED",
+                        "WINDOW_FILLING",
+                        window_start=start,
+                        required=self.policy.throughput_low_window_ms,
+                    )
+                )
+            else:
+                mean, _, all_positive, _ = window
+                if mean >= self.policy.throughput_low_lt_mbps:
+                    checks.append(
+                        self._check("NETWORK_THROUGHPUT_LOW", "PASSED", "CONDITION_FALSE")
+                    )
+                elif mean > 0 and all_positive:
+                    start = self._pending_start.get("NETWORK_THROUGHPUT_LOW")
+                    if start is None:
+                        start = max(
+                            now,
+                            self._evidence_reset_sim_ms.get("NETWORK_THROUGHPUT_LOW", 0),
+                        )
+                    checks.append(
+                        self._check(
+                            "NETWORK_THROUGHPUT_LOW",
+                            "PENDING",
+                            "CONDITION_HOLDS",
+                            window_start=start,
+                            required=self.policy.throughput_low_sustained_ms,
+                        )
+                    )
+                else:
+                    pattern_start = self._low_pattern_start_sim_ms
+                    stall_blocks = stall is not None and stall.status is FindingStatus.OPEN
+                    if (
+                        pattern_start is not None
+                        and now - pattern_start >= self.policy.download_stalled_after_ms
+                        and not stall_blocks
+                    ):
+                        checks.append(
+                            self._check(
+                                "NETWORK_THROUGHPUT_LOW",
+                                "UNAVAILABLE",
+                                "PATTERN_WITHOUT_RULE",
+                            )
+                        )
+                    elif mean <= 0:
+                        checks.append(
+                            self._check(
+                                "NETWORK_THROUGHPUT_LOW",
+                                "NOT_COMPLETED",
+                                "NO_TRANSFER",
+                            )
+                        )
+                    else:
+                        checks.append(
+                            self._check(
+                                "NETWORK_THROUGHPUT_LOW",
+                                "NOT_COMPLETED",
+                                "INTERVAL_WITHOUT_BYTES",
+                            )
+                        )
+
+        # PROGRESS_REPORTING_MISMATCH -- exact gap from bytes, never rounded.
+        if mismatch_open:
+            checks.append(
+                self._check(
+                    "PROGRESS_REPORTING_MISMATCH",
+                    "FAILED",
+                    "FINDING_OPEN",
+                    occurrence_id=mismatch.occurrence_id,
+                )
+            )
+        elif gap <= self.policy.progress_mismatch_gt_pp:
+            checks.append(self._check("PROGRESS_REPORTING_MISMATCH", "PASSED", "CONDITION_FALSE"))
+        elif len(q) < 2 or latest.retained_bytes <= q[-2].retained_bytes:
+            checks.append(
+                self._check("PROGRESS_REPORTING_MISMATCH", "NOT_COMPLETED", "NO_TRANSFER")
+            )
+        else:
+            start = self._pending_start.get("PROGRESS_REPORTING_MISMATCH")
+            if start is None:
+                start = latest.delivered_sim_ms
+            checks.append(
+                self._check(
+                    "PROGRESS_REPORTING_MISMATCH",
+                    "PENDING",
+                    "CONDITION_HOLDS",
+                    window_start=start,
+                    required=self.policy.progress_mismatch_sustained_ms,
+                )
+            )
+        return checks
+
+    def _build_checks(self, now: int) -> tuple[Assessment, tuple[Check, ...], tuple[str, ...]]:
+        """Project the checks from the rule state of this evaluation second."""
+
+        latest = self._latest
+        suspended = tuple(
+            sorted(
+                finding.occurrence_id
+                for finding in self._findings.values()
+                if finding.status is FindingStatus.SUSPENDED
+            )
+        )
+        checks: list[Check] = []
+        terminal = latest is not None and latest.terminal_report
+        if terminal:
+            assert latest is not None
+            stage = latest.reported_stage.value
+            for code in RULES:
+                finding = self._active(code)
+                if finding is not None and finding.status is FindingStatus.OPEN:
+                    checks.append(
+                        self._check(
+                            code,
+                            "FAILED",
+                            "FINDING_OPEN",
+                            occurrence_id=finding.occurrence_id,
+                        )
+                    )
+                else:
+                    checks.append(self._check(code, "NOT_APPLICABLE", "RUN_ENDED"))
+            verification = self._active("VERIFICATION_FAILED")
+            if latest.reported_stage is OtaStage.COMPLETED:
+                checks.append(self._check("FINAL_REPORT", "PASSED", "REPORTED_COMPLETED"))
+            elif latest.reported_stage is OtaStage.FAILED:
+                checks.append(
+                    self._check(
+                        "FINAL_REPORT",
+                        "FAILED",
+                        "REPORTED_FAILED",
+                        occurrence_id=(
+                            verification.occurrence_id
+                            if verification is not None
+                            and verification.status is FindingStatus.OPEN
+                            else None
+                        ),
+                    )
+                )
+            else:
+                checks.append(self._check("FINAL_REPORT", "UNAVAILABLE", "REPORTED_CANCELLED"))
+            return aggregate(checks, bool(suspended)), tuple(checks), suspended
+
+        stale = self._active("TELEMETRY_STALE")
+        if stale is not None and stale.status is FindingStatus.OPEN:
+            checks.append(
+                self._check(
+                    "TELEMETRY_STALE",
+                    "FAILED",
+                    "FINDING_OPEN",
+                    occurrence_id=stale.occurrence_id,
+                )
+            )
+            why = "NO_REPORT_YET" if latest is None else "REPORTS_STALE"
+            for code in RULES[1:]:
+                checks.append(self._check(code, "UNAVAILABLE", why))
+            return aggregate(checks, bool(suspended)), tuple(checks), suspended
+
+        if latest is None:
+            for code in RULES:
+                checks.append(self._check(code, "UNAVAILABLE", "NO_REPORT_YET"))
+            return aggregate(checks, bool(suspended)), tuple(checks), suspended
+
+        checks.append(self._check("TELEMETRY_STALE", "PASSED", "CONDITION_FALSE"))
+        retries = self._active("EXCESSIVE_RETRIES")
+        if retries is not None and retries.status is FindingStatus.OPEN:
+            checks.append(
+                self._check(
+                    "EXCESSIVE_RETRIES",
+                    "FAILED",
+                    "FINDING_OPEN",
+                    occurrence_id=retries.occurrence_id,
+                )
+            )
+        elif self._retry_counter_rise(now) <= self.policy.excessive_retries_gt:
+            checks.append(self._check("EXCESSIVE_RETRIES", "PASSED", "CONDITION_FALSE"))
+        else:
+            checks.append(
+                self._check("EXCESSIVE_RETRIES", "NOT_COMPLETED", "RETRIES_PARTLY_UNSEEN")
+            )
+
+        stage = latest.reported_stage
+        connected = latest.connected
+        full = latest.retained_bytes >= latest.package_size_bytes
+        gap = latest.retained_progress_pct - latest.displayed_progress_pct
+        if stage is not OtaStage.DOWNLOADING:
+            situation = "OTHER_STAGE"
+        elif not connected:
+            situation = "NOT_CONNECTED"
+        elif full:
+            situation = "PACKAGE_COMPLETE"
+        elif gap < -self.policy.progress_mismatch_gt_pp:
+            situation = "DISPLAY_AHEAD"
+        else:
+            situation = "DOWNLOADING"
+
+        if situation in ("OTHER_STAGE", "NOT_CONNECTED"):
+            for code in RULES[2:]:
+                finding = self._active(code)
+                if finding is not None and finding.status is FindingStatus.OPEN:
+                    checks.append(
+                        self._check(
+                            code,
+                            "FAILED",
+                            "FINDING_OPEN",
+                            occurrence_id=finding.occurrence_id,
+                        )
+                    )
+                elif situation == "NOT_CONNECTED":
+                    checks.append(self._check(code, "UNAVAILABLE", "NOT_CONNECTED"))
+                else:
+                    checks.append(
+                        self._check(
+                            code,
+                            "NOT_APPLICABLE",
+                            "OTHER_STAGE",
+                            stage=stage.value,
+                        )
+                    )
+        else:
+            checks.extend(
+                self._download_checks(
+                    latest,
+                    full=full,
+                    gap=gap,
+                    situation=situation,
+                    run=self._download_run(connected_required=True),
+                    q=self._download_run(connected_required=False),
+                    now=now,
+                )
+            )
+        if situation in SIXTH:
+            _, result, reason_code = SIXTH[situation]
+            checks.append(self._check("COVERAGE", result, reason_code, stage=stage.value))
+        return aggregate(checks, bool(suspended)), tuple(checks), suspended
+
     def _result(self, now: int) -> DiagnosticResult:
         stale = self._active("TELEMETRY_STALE")
         latest = self._latest
@@ -1810,6 +2409,7 @@ class DiagnosticEngine:
             )
         else:
             summary_evidence_grade = EvidenceGrade.STRONG
+        assessment, checks, suspended_ids = self._build_checks(now)
         return DiagnosticResult(
             evaluation_sim_ms=now,
             policy_version=self.policy.version,
@@ -1820,6 +2420,9 @@ class DiagnosticEngine:
             fresh_valid_samples=self._fresh_sample_count(),
             findings=findings,
             events=tuple(self._events),
+            assessment=assessment,
+            checks=checks,
+            suspended=suspended_ids,
         )
 
     def _fresh_sample_count(self) -> int:

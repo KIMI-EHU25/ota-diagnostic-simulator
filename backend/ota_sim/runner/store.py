@@ -17,7 +17,7 @@ from ota_sim.diagnostics.contracts import (
     Finding,
 )
 from ota_sim.diagnostics.engine import DiagnosticEngine
-from ota_sim.diagnostics.policy import DiagnosticPolicy, load_policy_v1
+from ota_sim.diagnostics.policy import DiagnosticPolicy, policy_from_stored
 from ota_sim.observation.contracts import ObservedSnapshot, OtaStage
 from ota_sim.observation.delivery import ObservationSequencer, SuppressionWindow
 from ota_sim.persistence.events import (
@@ -62,6 +62,39 @@ _DIAGNOSTIC_EVENT_TYPES = frozenset(
 
 class StateUnreadable(RuntimeError):
     """The stored checkpoint, policy or cursor cannot be resumed safely."""
+
+
+async def _load_session_policy(
+    conn: AsyncConnection, policy_hash: str
+) -> DiagnosticPolicy:
+    """Load the session's own stored policy by hash.
+
+    The canonical text must still hash to the stored hash and name the stored
+    version.  An unknown or damaged row is refused; it is never replaced by the
+    newest packaged policy.
+    """
+
+    row = (
+        (
+            await conn.execute(
+                text(
+                    "SELECT hash, version, canonical_json FROM observed.diagnostic_policies "
+                    "WHERE hash = :hash"
+                ),
+                {"hash": policy_hash},
+            )
+        )
+        .mappings()
+        .first()
+    )
+    if row is None:
+        raise StateUnreadable("session policy is missing")
+    try:
+        return policy_from_stored(
+            str(row["hash"]), str(row["version"]), str(row["canonical_json"])
+        )
+    except Exception as error:
+        raise StateUnreadable("stored policy text does not match its hash") from error
 
 
 @dataclass
@@ -717,11 +750,8 @@ async def start_session_transaction(
         )
         if session is None or config_row is None:
             raise StateUnreadable("session config is missing")
-        policy = load_policy_v1()
-        if (
-            session["policy_hash"] != policy.policy_hash
-            or int(config_row["config_schema_version"]) != CONFIG_SCHEMA_VERSION
-        ):
+        policy = await _load_session_policy(conn, str(session["policy_hash"]))
+        if int(config_row["config_schema_version"]) != CONFIG_SCHEMA_VERSION:
             raise StateUnreadable("policy or config version does not match")
         try:
             config = SimulationConfig.model_validate(config_row["config"])
@@ -1212,9 +1242,7 @@ async def load_runtime(
         )
         if session is None or config_row is None:
             raise StateUnreadable("session configuration is missing")
-        policy = load_policy_v1()
-        if session["policy_hash"] != policy.policy_hash:
-            raise StateUnreadable("session policy hash differs from the loaded policy")
+        policy = await _load_session_policy(conn, str(session["policy_hash"]))
         if int(config_row["config_schema_version"]) != CONFIG_SCHEMA_VERSION:
             raise StateUnreadable("config schema version is unknown")
         try:

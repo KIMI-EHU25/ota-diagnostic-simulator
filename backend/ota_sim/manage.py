@@ -22,7 +22,7 @@ from sqlalchemy import pool, text
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from ota_sim.diagnostics.policy import load_policy_v1
+from ota_sim.diagnostics.policy import seed_policies
 from ota_sim.simulation.scenarios import ALL_CORE_CASE_VARIANTS, core_case_label, core_config
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -313,21 +313,22 @@ async def _bootstrap() -> str:
 
 
 def _seed_rows() -> list[tuple[str, dict[str, Any]]]:
-    policy = load_policy_v1()
-    rows: list[tuple[str, dict[str, Any]]] = [
-        (
-            """
-            INSERT INTO observed.diagnostic_policies (hash, version, canonical_json)
-            VALUES (:hash, :version, :canonical_json)
-            ON CONFLICT DO NOTHING
-            """,
-            {
-                "hash": policy.policy_hash,
-                "version": policy.version,
-                "canonical_json": policy.canonical_json(),
-            },
+    rows: list[tuple[str, dict[str, Any]]] = []
+    for policy in seed_policies():
+        rows.append(
+            (
+                """
+                INSERT INTO observed.diagnostic_policies (hash, version, canonical_json)
+                VALUES (:hash, :version, :canonical_json)
+                ON CONFLICT DO NOTHING
+                """,
+                {
+                    "hash": policy.policy_hash,
+                    "version": policy.version,
+                    "canonical_json": policy.canonical_json(),
+                },
+            )
         )
-    ]
     for case in ALL_CORE_CASE_VARIANTS:
         config = json.loads(core_config(case).model_dump_json())
         rows.append(
@@ -371,7 +372,10 @@ async def _seed() -> str:
                 await connection.execute(text(statement), parameters)
     finally:
         await engine.dispose()
-    return "seed: default policy, five version-1 scenario presets and SYN-VEH-001 are present"
+    return (
+        "seed: policy 1.0.0 and 1.1.0, five version-1 scenario presets and "
+        "SYN-VEH-001 are present"
+    )
 
 
 def _migrate() -> str:

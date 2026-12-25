@@ -33,10 +33,10 @@ POLICY = load_policy_v1()
 REPORT_MS = 600_000
 LATER_MS = 640_000
 CORE_HASHES = {
-    "healthy": "3fc2b6bf8bfa4c4b",
-    "actual_stall": "a12a5918a9717092",
-    "stale_display": "d0031a6846b1e684",
-    "missing_telemetry": "d841325f1efcec0a",
+    "healthy": "1723b2baab67ae62",
+    "actual_stall": "306cb68c5c52e78e",
+    "stale_display": "7bdc3701f86cd4b2",
+    "missing_telemetry": "9d6d6a74974211eb",
 }
 
 

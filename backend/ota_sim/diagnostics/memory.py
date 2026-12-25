@@ -33,7 +33,7 @@ class DiagnosticMemory(BaseModel):
         allow_inf_nan=False,
     )
 
-    memory_version: Literal[1] = 1
+    memory_version: Literal[1, 2] = 2
 
     # Evaluation clock and gap markers accepted from the report stream.
     last_evaluated_sim_ms: NonNegativeInt | None
@@ -57,6 +57,7 @@ class DiagnosticMemory(BaseModel):
     evidence_reset_sim_ms: dict[str, NonNegativeInt]
     pending_start: dict[str, NonNegativeInt]
     low_recovery_start: NonNegativeInt | None
+    low_pattern_start_sim_ms: NonNegativeInt | None = None
     mismatch_clear_start: NonNegativeInt | None
     retry_quiet_reset_sim_ms: NonNegativeInt | None
 

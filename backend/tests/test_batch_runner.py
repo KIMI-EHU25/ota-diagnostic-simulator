@@ -18,7 +18,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "run_batch.py"
 CASES = ("healthy", "actual_stall", "stale_display", "missing_telemetry")
-COLUMNS = 19  # session, vehicle_id, seed, case, 12 checks, history_sha256, result, mismatches
+COLUMNS = 21  # session, vehicle_id, seed, case, 14 checks, history_sha256, result, mismatches
 EXPECTED_FIELDS = (
     "last_reported_bytes",
     "last_displayed_pct",
@@ -27,10 +27,12 @@ EXPECTED_FIELDS = (
     "current_connected",
     "current_throughput_mbps",
     "checkpoint_summary",
+    "checkpoint_assessment",
     "checkpoint_findings",
     "observed_outcome",
     "last_report_s",
     "final_summary",
+    "final_assessment",
     "all_events",
 )
 
@@ -100,7 +102,7 @@ def test_eight_sessions_pass_with_unique_ids_case_rotation_and_same_csv_twice(
     assert summary["results"] == {"PASS": 8}
     assert summary["sessions_per_case"] == dict.fromkeys(CASES, 2)
     assert summary["passed_per_case"] == dict.fromkeys(CASES, 2)
-    assert summary["checks_per_session"] == 12
+    assert summary["checks_per_session"] == len(EXPECTED_FIELDS)
     assert summary["distinct_report_histories"] == 4
     assert summary["problems"] == []
     assert summary["batch_errors"] == []
@@ -172,7 +174,7 @@ def test_wrong_expectation_exits_one_names_expected_and_actual_and_keeps_session
     assert all(row["mismatches"] == "" for row in rows[1:])
 
     printed = capsys.readouterr()
-    assert "3/4 sessions passed all 12 checks" in printed.out
+    assert f"3/4 sessions passed all {len(EXPECTED_FIELDS)} checks" in printed.out
     assert "SYN-VEH-001 (healthy): last_report_s: expected 9999, got 1055" in printed.out
 
     summary = _read_summary(output)
@@ -282,7 +284,9 @@ def test_batch_error_alone_exits_one_when_every_session_passes(
 ) -> None:
     _duplicate_vehicle_ids(runner, monkeypatch)
     hashes = iter(("policy-before", "policy-after"))
-    monkeypatch.setattr(runner, "load_policy_v1", lambda: SimpleNamespace(policy_hash=next(hashes)))
+    monkeypatch.setattr(
+        runner, "load_default_policy", lambda: SimpleNamespace(policy_hash=next(hashes))
+    )
     output = tmp_path / "batch-errors"
 
     # Both batch errors are present; either one alone still leaves the exit code under test.
@@ -301,7 +305,9 @@ def test_policy_hash_change_during_the_batch_is_reported_as_a_batch_error(
     runner: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     hashes = iter(("policy-before", "policy-after"))
-    monkeypatch.setattr(runner, "load_policy_v1", lambda: SimpleNamespace(policy_hash=next(hashes)))
+    monkeypatch.setattr(
+        runner, "load_default_policy", lambda: SimpleNamespace(policy_hash=next(hashes))
+    )
     output = tmp_path / "policy-changed"
 
     runner.main(["--sessions", "1", "--seed", "1000", "--output", str(output)])

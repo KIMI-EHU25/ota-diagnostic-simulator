@@ -85,6 +85,7 @@ DIAGNOSTIC_ATTRIBUTE_SOURCES: dict[str, str] = {
     "_evidence_reset_sim_ms": "checkpoint rule memory: evidence_reset_sim_ms",
     "_pending_start": "checkpoint rule memory: pending_start",
     "_low_recovery_start": "checkpoint rule memory: low_recovery_start",
+    "_low_pattern_start_sim_ms": "checkpoint rule memory: low_pattern_start_sim_ms",
     "_mismatch_clear_start": "checkpoint rule memory: mismatch_clear_start",
     "_retry_quiet_reset_sim_ms": "checkpoint rule memory: retry_quiet_reset_sim_ms",
     "_retry_events": "checkpoint rule memory: retry_events",
@@ -163,6 +164,7 @@ DIAGNOSTIC_MEMORY_FIELD_ATTRIBUTES: dict[str, str] = {
     "evidence_reset_sim_ms": "_evidence_reset_sim_ms",
     "pending_start": "_pending_start",
     "low_recovery_start": "_low_recovery_start",
+    "low_pattern_start_sim_ms": "_low_pattern_start_sim_ms",
     "mismatch_clear_start": "_mismatch_clear_start",
     "retry_quiet_reset_sim_ms": "_retry_quiet_reset_sim_ms",
     "retry_events": "_retry_events",
@@ -342,7 +344,16 @@ def test_memory_models_roundtrip_json_and_reject_unknown_fields_or_versions(name
     assert validated.model_dump(mode="json") == dump
     with pytest.raises(ValidationError):
         model.model_validate({**dump, "unexpected_field": 1})
-    if "memory_version" in dump:
+    if name == "diagnostic":
+        assert dump["memory_version"] == 2
+        # A checkpoint from the previous release (version 1) has no pattern start.
+        old_dump = {**dump, "memory_version": 1}
+        old_dump.pop("low_pattern_start_sim_ms", None)
+        old = DiagnosticMemory.model_validate(old_dump)
+        assert old.low_pattern_start_sim_ms is None
+        with pytest.raises(ValidationError):
+            model.model_validate({**dump, "memory_version": 3})
+    elif "memory_version" in dump:
         assert dump["memory_version"] == 1
         with pytest.raises(ValidationError):
             model.model_validate({**dump, "memory_version": 2})
