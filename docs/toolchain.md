@@ -100,7 +100,7 @@ Run on 2026-12-24 with the Node 22 directory first on `PATH`:
 | `cd frontend && npm run build` | exit 0; Vite built `dist/` with relative `./assets/` paths |
 | `cd frontend && npx playwright install chromium` | exit 0; Playwright 1.66.1, Chromium 161.0.8219.4 and its headless shell installed |
 | `cd frontend && npm run playwright` | exit 0; 15 Chromium browser tests against the built files |
-| `./scripts/check.sh` | exit 0; static checks plus 782 backend tests (488 no-database + 288 PostgreSQL integration), including the real-process recovery tests |
+| `./scripts/check.sh` | exit 0; static checks plus 783 backend tests (488 no-database + 289 PostgreSQL integration), including the real-process recovery tests |
 | `cd frontend && npm run screenshots` | exit 0; four real screenshots in `docs/images/`; scrolled/pressed views go to ignored test-results |
 | `uv run --frozen python scripts/export_demo.py --check` | exit 0; both recorded parts reproduce byte for byte |
 
@@ -139,14 +139,14 @@ once. The non-process tests run in four disjoint parts; the file lists are the t
 | Job | Tests | Files | Local wall time (previous 767-test tree; load-inflated upper bound) |
 |---|---|---|---|
 | `backend-unit` (no database) | 488 | 24 | 12:07 |
-| `backend-integration-1` | 94 | 11 | 13:51 |
+| `backend-integration-1` | 95 | 11 | 13:51 |
 | `backend-integration-2` | 87 | 10 | 7:21 |
 | `backend-integration-3` | 107 | 3 | 26:36 |
 
-The sum is 488 + 94 + 87 + 107 = 776 non-process tests; the 6 `runner_process` tests run
-only in the `runner-process` job, for 782 backend tests in total. `backend-coverage`
+The sum is 488 + 95 + 87 + 107 = 777 non-process tests; the 6 `runner_process` tests run
+only in the `runner-process` job, for 783 backend tests in total. `backend-coverage`
 re-collects the node ids of each part and of the whole `pytest -m "not runner_process"`
-collection, fails unless the four sets are pairwise disjoint and their union is all 776,
+collection, fails unless the four sets are pairwise disjoint and their union is all 777,
 then downloads the four `coverage-backend-*` artifacts with `merge-multiple: true` into
 `coverage-parts/`, runs `coverage combine coverage-parts/part-*` and prints
 `coverage report --show-missing`. Each part runs its tests with
@@ -154,7 +154,7 @@ then downloads the four `coverage-backend-*` artifacts with `merge-multiple: tru
 Those four times are from the previous 767-test tree and were measured on the authoring
 host while other suites and a container build used the same machine (load 15-30, and up
 to 60-76 with heavy swap pressure); they are load-inflated upper bounds, not quiet-host
-timings. Fifteen tests were added afterwards; the clean-clone run of the 782-test tree is in
+timings. Sixteen tests were added afterwards; the clean-clone run of the 783-test tree is in
 the test report. The `backend-integration-2` value is a solo rerun after one load timeout
 in the batch. On the earlier 736-test tree at low load the same parts took 3:40 (unit),
 3:48, 3:59 and 7:13; hosted CI gives every part its own runner. The previous unsplit

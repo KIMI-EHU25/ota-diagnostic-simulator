@@ -31,6 +31,7 @@ from uuid import UUID
 import asyncpg
 import httpx
 import pytest
+from sqlalchemy import text
 
 from ota_sim.api import writes
 from ota_sim.api.errors import (
@@ -1625,20 +1626,15 @@ def test_every_command_answers_within_ten_seconds_when_the_database_freezes(
                         return outcome
 
                     runner_service.pause_session_transaction = pause_then_hook
-                    row_tx = owner.transaction()
-                    await row_tx.start()
-                    await owner.fetchval(
-                        "SELECT 1 FROM runner.runner_states WHERE session_id = $1 FOR UPDATE",
-                        after_commit,
-                    )
                     command_started = time.monotonic()
                     commit_task = asyncio.create_task(
                         client.post(f"/api/v1/sessions/{after_commit}/pause")
                     )
                     try:
-                        await asyncio.sleep(4.6)
-                        await row_tx.rollback()
-                        await asyncio.wait_for(commit_done.wait(), timeout=3.0)
+                        # No row lock and no 4.6 s wait here: the commit is fast and
+                        # the hook freezes directly after the transaction returned,
+                        # before the answer is sent.  (The row-wait case is Phase B.)
+                        await asyncio.wait_for(commit_done.wait(), timeout=5.0)
                         freezer.freeze()
                         continue_after_commit.set()
                         try:
@@ -1709,3 +1705,344 @@ async def _event_count(owner: asyncpg.Connection, session_id: uuid.UUID) -> int:
         "SELECT count(*) FROM runner.session_events WHERE session_id = $1", session_id
     )
     return int(value)
+
+
+# --------------------------------------------------------------------------------------
+# The background retirement is protected: a tick in flight when the DB is frozen
+# --------------------------------------------------------------------------------------
+
+
+def test_commands_frozen_after_commit_with_a_tick_in_flight_answer_within_nine_seconds(
+    answer_database: DatabaseUrls,
+) -> None:
+    """Pause, cancel and speed commit while the same session's tick waits for the DB.
+
+    The tick is made to wait in PostgreSQL by a hook on ``commit_next_tick``: it
+    runs a ``pg_sleep`` query on the application pool and is asserted active in
+    ``pg_stat_activity`` before the command is sent and before PostgreSQL is
+    frozen.  The command transaction commits; a wrapper freezes the database
+    directly after that commit, before the command answers.  The old waiting
+    cleanup would wait for the cancelled tick (and its frozen query) before
+    answering; the bounded retirement must answer 503 in under 9.5 s from the
+    request start.  Start and resume are frozen directly after their commit with
+    no task/tick in flight.  After the thaw: the right state, exactly one event
+    for the change, a repeated command 200, and one task or none as appropriate.
+    """
+
+    urls = answer_database
+    assert COMMAND_ANSWER_TIMEOUT_SECONDS == 9.0
+
+    async def scenario() -> None:
+        from ota_sim.api.app import create_app
+        from ota_sim.runner import service as runner_service
+
+        app_pool = ApplicationPool(urls.app.render_as_string(hide_password=False))
+        tech_pool = TechnicianPool(urls.technician.render_as_string(hide_password=False))
+        runner = None
+        freezer = _DatabaseFreezer(urls)
+        original_commit = runner_service.commit_next_tick
+        transaction_names = {
+            "pause": "pause_session_transaction",
+            "cancel": "cancel_session_transaction",
+            "speed": "set_speed_transaction",
+            "start": "start_session_transaction",
+            "resume": "resume_session_transaction",
+        }
+        originals = {
+            name: getattr(runner_service, name) for name in set(transaction_names.values())
+        }
+        try:
+            base = load_settings()
+            settings = Settings(
+                app_database_url=urls.app.render_as_string(hide_password=False),
+                technician_database_url=urls.technician.render_as_string(hide_password=False),
+                limits=base.limits,
+            )
+            app = create_app(app_pool, tech_pool, settings)
+            runner = app.state.runner
+            clock = ManualClock()
+            runner._clock = clock
+            await runner.start()
+            await _wait_until(lambda: runner.ready, timeout=20.0, what="the runner ownership")
+
+            async with (
+                support.connected(urls.owner_dsn) as owner,
+                support.connected(urls.admin_dsn) as admin,
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://testserver",
+                    timeout=30.0,
+                ) as client,
+            ):
+                scenario_id = await owner.fetchval(
+                    "SELECT id FROM private.scenario_presets WHERE slug = 'healthy'"
+                )
+                vehicle_id = await owner.fetchval(
+                    "SELECT id FROM observed.vehicles WHERE synthetic_code = 'SYN-VEH-001'"
+                )
+                assert scenario_id is not None and vehicle_id is not None
+
+                async def new_session(speed: int | str = 120) -> uuid.UUID:
+                    return await writes.create_session(
+                        app_pool,
+                        vehicle_id=vehicle_id,
+                        scenario_id=scenario_id,
+                        target_version=TARGET_VERSION,
+                        seed=42,
+                        speed=speed,
+                    )
+
+                async def command(
+                    session_id: uuid.UUID, name: str, value: int = 30
+                ) -> httpx.Response:
+                    if name == "speed":
+                        return await client.patch(
+                            f"/api/v1/sessions/{session_id}/speed", json={"speed": value}
+                        )
+                    return await client.post(f"/api/v1/sessions/{session_id}/{name}")
+
+                async def tick_query_active() -> bool:
+                    return bool(
+                        await admin.fetchval(
+                            "SELECT count(*) FROM pg_stat_activity "
+                            "WHERE pid <> pg_backend_pid() AND state = 'active' "
+                            "AND query LIKE '%pg_sleep%'"
+                        )
+                    )
+
+                def live_task_count(session_id: uuid.UUID) -> int:
+                    return sum(
+                        1
+                        for task in asyncio.all_tasks()
+                        if task.get_name() == f"runner-session-{session_id}" and not task.done()
+                    )
+
+                async def one_change_event(session_id: uuid.UUID, event_type: str) -> None:
+                    events = (await _event_types(owner, [session_id]))[session_id]
+                    assert events.count(event_type) == 1, (session_id, event_type, events)
+
+                # Tick in flight for pause, cancel and speed.
+                for name in ("pause", "cancel", "speed"):
+                    session_id = await new_session()
+                    started = await client.post(f"/api/v1/sessions/{session_id}/start")
+                    assert started.status_code == 200, started.text[:300]
+                    await _wait_until(
+                        lambda: clock.pending_sleeps == 1,
+                        timeout=5.0,
+                        what=f"the {name} session parked before its tick",
+                    )
+                    tick_waiting = asyncio.Event()
+                    blocked_once = {"value": False}
+
+                    async def tick_wait(
+                        pool: Any,
+                        runtime: Any,
+                        *,
+                        limits: Any = None,
+                        _sid: uuid.UUID = session_id,
+                        _waiting: asyncio.Event = tick_waiting,
+                        _once: dict[str, bool] = blocked_once,
+                    ) -> Any:
+                        if runtime.session_id == _sid and not _once["value"]:
+                            _once["value"] = True
+                            _waiting.set()
+                            async with pool.connect() as connection:
+                                # The tick waits in PostgreSQL, like a slow database
+                                # call; the command can still take the session row.
+                                await connection.execute(text("SELECT pg_sleep(60)"))
+                            return None
+                        return await original_commit(pool, runtime, limits=limits)
+
+                    runner_service.commit_next_tick = tick_wait
+                    transaction_name = transaction_names[name]
+                    original_transaction = originals[transaction_name]
+                    commit_done = asyncio.Event()
+                    continue_after_commit = asyncio.Event()
+
+                    async def commit_then_hook(
+                        *args: Any,
+                        _orig: Any = original_transaction,
+                        _done: asyncio.Event = commit_done,
+                        _go: asyncio.Event = continue_after_commit,
+                        **kwargs: Any,
+                    ) -> Any:
+                        outcome = await _orig(*args, **kwargs)
+                        _done.set()
+                        await _go.wait()
+                        return outcome
+
+                    setattr(runner_service, transaction_name, commit_then_hook)
+                    try:
+                        await freezer.prepare()
+                        clock.advance(1.0 / 120.0)
+                        await asyncio.wait_for(tick_waiting.wait(), timeout=5.0)
+                        await _wait_until_async(
+                            tick_query_active,
+                            timeout=5.0,
+                            what="the tick to wait in PostgreSQL before the command",
+                        )
+                        command_started = time.monotonic()
+                        commit_task = asyncio.create_task(command(session_id, name))
+                        await asyncio.wait_for(commit_done.wait(), timeout=5.0)
+                        # Still waiting in the database immediately before the freeze.
+                        assert await tick_query_active(), (
+                            f"{name}: the tick left its database wait before the freeze"
+                        )
+                        freezer.freeze()
+                        continue_after_commit.set()
+                        try:
+                            response = await commit_task
+                        finally:
+                            freezer.thaw()
+                        elapsed = time.monotonic() - command_started
+                        assert elapsed < 9.5, (name, elapsed)
+                        assert_error(response, 503, "DATABASE_UNAVAILABLE")
+                    finally:
+                        runner_service.commit_next_tick = original_commit
+                        setattr(runner_service, transaction_name, original_transaction)
+
+                    expected = {
+                        "pause": ("OPERATOR_PAUSED", "SESSION_PAUSED", False),
+                        "cancel": ("CANCELLED", "SESSION_CANCELLED", False),
+                        "speed": ("RUNNING", "SPEED_CHANGED", True),
+                    }[name]
+                    expected_state, event_type, has_task = expected
+                    await _wait_until(
+                        lambda _sid=session_id: _sid not in runner._cleanup_tasks,
+                        timeout=10.0,
+                        what=f"the {name} tick cleanup after the thaw",
+                    )
+                    await _wait_until(
+                        lambda _sid=session_id, _has=has_task: (
+                            _sid in runner._tasks if _has else _sid not in runner._tasks
+                        ),
+                        timeout=10.0,
+                        what=f"the {name} session to have its expected task",
+                    )
+                    if has_task:
+                        await _wait_until(
+                            lambda _sid=session_id: live_task_count(_sid) == 1,
+                            timeout=5.0,
+                            what=f"the {name} session to have exactly one task",
+                        )
+                    else:
+                        assert live_task_count(session_id) == 0
+                    row = (await _runner_rows(owner, [session_id]))[session_id]
+                    assert row["runner_state"] == expected_state, (name, row)
+                    await one_change_event(session_id, event_type)
+                    repeated = await command(session_id, name)
+                    assert repeated.status_code == 200, (name, repeated.text[:400])
+                    assert repeated.json()["runner_state"] == expected_state, name
+                    await one_change_event(session_id, event_type)
+
+                # Start and resume: frozen directly after the commit, no tick yet.
+                for name in ("start", "resume"):
+                    session_id = await new_session()
+                    if name == "resume":
+                        begun = await client.post(f"/api/v1/sessions/{session_id}/start")
+                        assert begun.status_code == 200, begun.text[:300]
+                        await _wait_until(
+                            lambda _sid=session_id: _sid in runner._tasks,
+                            timeout=5.0,
+                            what="the resume candidate running",
+                        )
+                        stopped = await client.post(f"/api/v1/sessions/{session_id}/pause")
+                        assert stopped.status_code == 200, stopped.text[:300]
+                        await _wait_until(
+                            lambda _sid=session_id: (
+                                _sid not in runner._tasks and not runner._cleanup_tasks
+                            ),
+                            timeout=5.0,
+                            what="the resume candidate paused with no task",
+                        )
+                    transaction_name = transaction_names[name]
+                    original_transaction = originals[transaction_name]
+                    commit_done = asyncio.Event()
+                    continue_after_commit = asyncio.Event()
+
+                    async def commit_then_hook2(
+                        *args: Any,
+                        _orig: Any = original_transaction,
+                        _done: asyncio.Event = commit_done,
+                        _go: asyncio.Event = continue_after_commit,
+                        **kwargs: Any,
+                    ) -> Any:
+                        outcome = await _orig(*args, **kwargs)
+                        _done.set()
+                        await _go.wait()
+                        return outcome
+
+                    setattr(runner_service, transaction_name, commit_then_hook2)
+                    try:
+                        await freezer.prepare()
+                        command_started = time.monotonic()
+                        commit_task = asyncio.create_task(command(session_id, name))
+                        await asyncio.wait_for(commit_done.wait(), timeout=5.0)
+                        # No tick or task exists yet for this session.
+                        assert session_id not in runner._tasks
+                        await _wait_until(
+                            lambda _sid=session_id: live_task_count(_sid) == 0,
+                            timeout=2.0,
+                            what=f"no {name} task before the answer",
+                        )
+                        freezer.freeze()
+                        continue_after_commit.set()
+                        try:
+                            response = await commit_task
+                        finally:
+                            freezer.thaw()
+                        elapsed = time.monotonic() - command_started
+                        assert elapsed < 9.5, (name, elapsed)
+                        assert_error(response, 503, "DATABASE_UNAVAILABLE")
+                    finally:
+                        setattr(runner_service, transaction_name, original_transaction)
+
+                    await _wait_until(
+                        lambda: not runner._cleanup_tasks,
+                        timeout=10.0,
+                        what=f"the {name} cleanup to finish after the thaw",
+                    )
+                    await _wait_until(
+                        lambda _sid=session_id: _sid in runner._tasks,
+                        timeout=10.0,
+                        what=f"the {name} session to get its one task after the thaw",
+                    )
+                    await _wait_until(
+                        lambda _sid=session_id: live_task_count(_sid) == 1,
+                        timeout=5.0,
+                        what=f"the {name} session to have exactly one task",
+                    )
+                    row = (await _runner_rows(owner, [session_id]))[session_id]
+                    assert row["runner_state"] == "RUNNING", (name, row)
+                    event_type = "SESSION_STARTED" if name == "start" else "SESSION_RESUMED"
+                    await one_change_event(session_id, event_type)
+                    repeated = await command(session_id, name)
+                    assert repeated.status_code == 200, (name, repeated.text[:400])
+                    assert repeated.json()["runner_state"] == "RUNNING", name
+                    await one_change_event(session_id, event_type)
+                    await _wait_until(
+                        lambda _sid=session_id: live_task_count(_sid) == 1,
+                        timeout=5.0,
+                        what=f"still exactly one task after repeating {name}",
+                    )
+
+                assert not runner._cleanup_tasks
+                await _wait_until(
+                    lambda: (
+                        app_pool.engine.pool.checkedout() == 0
+                        and tech_pool.engine.pool.checkedout() == 0
+                    ),
+                    timeout=10.0,
+                    what="all connections returned after the tick-in-flight commands",
+                )
+        finally:
+            runner_service.commit_next_tick = original_commit
+            for name, original in originals.items():
+                setattr(runner_service, name, original)
+            freezer.thaw()
+            if runner is not None:
+                await runner.stop()
+            await app_pool.dispose()
+            await tech_pool.dispose()
+
+    asyncio.run(scenario())

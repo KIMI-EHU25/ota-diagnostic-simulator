@@ -421,11 +421,11 @@ stopped by its 5 s transaction timeout before committing and also answers 503.
 Cancellation of a session task and of the technician read is bounded: the command waits
 only a short grace after cancelling its old task (`TASK_CLEANUP_GRACE_SECONDS`), and the
 read is awaited in its own task only until the answer deadline. Whatever is still
-unwinding — the old runner task, a stuck read — is reaped by **one background cleanup
-task per session**; its exception is consumed, no second runner task is made while it
+unwinding — the old runner task (even one whose tick is waiting on PostgreSQL), a
+stuck read — is reaped by **one background cleanup task per session**; its exception is consumed, no second runner task is made while it
 runs, the periodic sweep gives a running session its one task once it is gone, and
 `stop()` waits for the cleanup. A frozen PostgreSQL therefore still gets a 503 within
-10 s from the request start, and a retry after it thaws is a 200 no-op.
+9 s from the request start, and a retry after it thaws is a 200 no-op.
 
 ### Runner controls and recovery
 

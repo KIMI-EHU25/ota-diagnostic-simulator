@@ -173,9 +173,10 @@ the check fail, and the watcher notices that within a second.
   message saying the result could not be confirmed, the change may have been stored and
   repeating the command is safe. The change stands; repeating the command is a 200 no-op
   (start/resume creates no second task).
-- When the database itself stops answering, a command still answers within 10 s: the
-  old session task's cancellation and a stuck technician read continue in one background
-  cleanup task per session. Whatever they still have to clean up finishes there without
+- When the database itself stops answering, a command still answers within 9 s: the
+  old session task's cancellation (also when its tick is already waiting on
+  PostgreSQL) and a stuck technician read continue in one background cleanup task per
+  session. Whatever they still have to clean up finishes there without
   holding the answer; the task's exception is consumed, no second runner task is made,
   the periodic sweep gives a RUNNING session its one task again afterwards, and `stop()`
   waits for that cleanup. A retry after the database thaws is a 200 no-op with the

@@ -347,8 +347,8 @@ A control command and its post-commit technician read share one 9 s answer deadl
 (`COMMAND_ANSWER_TIMEOUT_SECONDS`); its transaction keeps the 5 s
 `COMMAND_TIMEOUT_SECONDS`. Cancelling a session task or the technician read is bounded
 by a short grace and the rest of the unwind continues in **one background cleanup task
-per session**, so a database that stops answering cannot hold the HTTP answer; the
-periodic sweep later gives a running session its one task again, and `stop()` waits for
+per session**, so a database that stops answering cannot hold the HTTP answer, even while a tick of
+the same session is already waiting on PostgreSQL; the periodic sweep later gives a running session its one task again, and `stop()` waits for
 that cleanup. If the change committed but the answer cannot be read, the request
 answers 503 `DATABASE_UNAVAILABLE` with "The result could not be confirmed; the change
 may have been stored. Repeating the command is safe."; the change stands and a retry
