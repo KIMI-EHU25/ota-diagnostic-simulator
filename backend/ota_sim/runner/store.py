@@ -1363,7 +1363,20 @@ async def load_runtime(
             raise StateUnreadable("restored simulation memory does not match the checkpoint")
         if sequencer.export_memory().model_dump(mode="json") != checkpoint["delivery_state"]:
             raise StateUnreadable("restored delivery memory does not match the checkpoint")
-        if diagnostics.export_memory().model_dump(mode="json") != checkpoint["rule_memory"]:
+        exported_rule_memory = diagnostics.export_memory().model_dump(mode="json")
+        stored_rule_memory = checkpoint["rule_memory"]
+        if isinstance(stored_rule_memory, dict) and stored_rule_memory.get("memory_version") == 1:
+            # A version 1 checkpoint was written before the low-rate pattern start
+            # existed.  Compare it in its own form; the restored version 2 memory is
+            # converted back only for this equality check.  A changed or damaged
+            # version 1 checkpoint still differs and is refused.
+            comparable = dict(exported_rule_memory)
+            comparable["memory_version"] = 1
+            comparable.pop("low_pattern_start_sim_ms", None)
+            memory_matches = comparable == stored_rule_memory
+        else:
+            memory_matches = exported_rule_memory == stored_rule_memory
+        if not memory_matches:
             raise StateUnreadable("restored diagnostic memory does not match the checkpoint")
         sim_dump = checkpoint["sim_state"]
         if (
