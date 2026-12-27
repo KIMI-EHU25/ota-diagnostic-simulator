@@ -328,3 +328,13 @@ event-row limit. SESSION_STARTED and SESSION_RESUMED carry schema version 2 with
 engine version; older version 1 events remain readable. A version 1 diagnostic
 checkpoint is compared in its own form (version 1, no low-pattern start) and resumes;
 a damaged checkpoint is still refused.
+
+
+## Bundle barrier at restart
+
+A bundle session stops once at its barrier second inside the tick transaction, with
+`SESSION_PAUSED` reason `BARRIER`, no ASSESSMENT_CHANGED and no later event of that tick.
+A restart at the barrier leaves the paused session paused; a resume continues from the
+same second and never stops at the barrier again. The barrier is stored with the
+comparison, not in the session, so the tick asks the comparison membership under the
+session row lock.

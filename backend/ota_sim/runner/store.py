@@ -37,6 +37,7 @@ from ota_sim.persistence.events import (
     TelemetryReceivedPayload,
 )
 from ota_sim.persistence.pools import ApplicationPool
+from ota_sim.runner.barrier import pause_at_barrier
 from ota_sim.runner.config import (
     CHECKPOINT_SCHEMA_VERSION,
     CONFIG_SCHEMA_VERSION,
@@ -1671,6 +1672,12 @@ async def commit_next_tick(
             or _speed_text(row["speed"]) != _speed_text(runtime.speed)
         ):
             raise TickRejected()
+
+        # A bundle session stops once at its barrier second. The barrier pause is
+        # written without an ASSESSMENT_CHANGED and the planned tick is not committed.
+        paused_event_id = await pause_at_barrier(conn, runtime, row, limits=limits)
+        if paused_event_id is not None:
+            return WrittenTick(last_event_id=paused_event_id, finished=True)
 
         last_event_id = int(row["last_event_id"])
         limit_hit: tuple[str, int] | None = None

@@ -22,6 +22,8 @@ TABLE_NAMES = {
     "runner.runner_states",
     "runner.session_events",
     "runner.runner_ownership",
+    "runner.comparisons",
+    "runner.comparison_sessions",
     "observed.session_summaries",
     "observed.telemetry_samples",
     "observed.findings",
@@ -38,6 +40,7 @@ TYPE_NAMES = {
     "text": "text",
     "bigint": "bigint",
     "integer": "integer",
+    "smallint": "smallint",
     "timestamptz": "timestamp with time zone",
     "numeric": "numeric",
     "boolean": "boolean",
@@ -92,6 +95,18 @@ EXPECTED_COLUMNS: dict[str, dict[str, tuple[str, bool]]] = {
         "schema_version": ("integer", False),
         "payload": ("jsonb", False),
         "public_id": ("bigint", True),
+    },
+    "runner.comparisons": {
+        "id": ("uuid", False),
+        "idempotency_key": ("text", False),
+        "request_sha256": ("text", False),
+        "barrier_sim_ms": ("bigint", False),
+        "created_at": ("timestamptz", False),
+    },
+    "runner.comparison_sessions": {
+        "comparison_id": ("uuid", False),
+        "position": ("smallint", False),
+        "session_id": ("uuid", False),
     },
     "runner.runner_ownership": {
         "singleton": ("boolean", False),
@@ -220,6 +235,13 @@ EXPECTED_VIEWS: dict[str, list[str]] = {
         "synthetic_code",
         "vehicle_profile",
     ],
+    "technician.comparison_sessions": [
+        "comparison_id",
+        "position",
+        "session_id",
+        "barrier_sim_ms",
+        "created_at",
+    ],
     "technician.telemetry_samples": [
         "session_id",
         "source_sequence",
@@ -281,6 +303,8 @@ EXPECTED_PRIMARY_KEYS = {
     "runner.runner_states": ["session_id"],
     "runner.session_events": ["session_id", "event_id"],
     "runner.runner_ownership": ["singleton"],
+    "runner.comparisons": ["id"],
+    "runner.comparison_sessions": ["comparison_id", "position"],
     "observed.session_summaries": ["session_id"],
     "observed.telemetry_samples": ["session_id", "source_sequence"],
     "observed.findings": ["id"],
@@ -297,6 +321,13 @@ EXPECTED_FOREIGN_KEYS = {
     ("runner.update_sessions", ("policy_hash",), "observed.diagnostic_policies", ("hash",)),
     ("runner.runner_states", ("session_id",), "runner.update_sessions", ("id",)),
     ("runner.session_events", ("session_id",), "runner.update_sessions", ("id",)),
+    ("runner.comparison_sessions", ("comparison_id",), "runner.comparisons", ("id",)),
+    (
+        "runner.comparison_sessions",
+        ("session_id",),
+        "runner.update_sessions",
+        ("id",),
+    ),
     ("observed.session_summaries", ("session_id",), "runner.update_sessions", ("id",)),
     ("observed.telemetry_samples", ("session_id",), "runner.update_sessions", ("id",)),
     ("observed.findings", ("session_id",), "runner.update_sessions", ("id",)),
@@ -381,6 +412,21 @@ EXPECTED_INDEXES = {
     "runner.runner_ownership_pkey": (
         "CREATE UNIQUE INDEX runner_ownership_pkey ON runner.runner_ownership "
         "USING btree (singleton)"
+    ),
+    "runner.comparisons_pkey": (
+        "CREATE UNIQUE INDEX comparisons_pkey ON runner.comparisons USING btree (id)"
+    ),
+    "runner.comparisons_idempotency_key_key": (
+        "CREATE UNIQUE INDEX comparisons_idempotency_key_key ON runner.comparisons "
+        "USING btree (idempotency_key)"
+    ),
+    "runner.comparison_sessions_pkey": (
+        "CREATE UNIQUE INDEX comparison_sessions_pkey ON runner.comparison_sessions "
+        'USING btree (comparison_id, "position")'
+    ),
+    "runner.comparison_sessions_session_id_key": (
+        "CREATE UNIQUE INDEX comparison_sessions_session_id_key ON "
+        "runner.comparison_sessions USING btree (session_id)"
     ),
     "runner.session_events_pkey": (
         "CREATE UNIQUE INDEX session_events_pkey ON runner.session_events "
@@ -912,7 +958,7 @@ def test_alembic_version_is_in_runner_at_the_single_script_head(db_urls: Databas
 
     config = Config(str(support.REPO_ROOT / "alembic.ini"))
     heads = ScriptDirectory.from_config(config).get_heads()
-    assert len(heads) == 1 and heads[0] == "0004_diagnosis_events", heads
+    assert len(heads) == 1 and heads[0] == "0005_comparisons", heads
 
     async def scenario() -> list[str]:
         async with connected(db_urls.admin_dsn) as connection:

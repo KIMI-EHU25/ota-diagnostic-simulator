@@ -61,6 +61,7 @@ env:
     backend/tests/integration/test_zz_log_hygiene.py
   BACKEND_INTEGRATION_2_FILES: >-
     backend/tests/integration/test_assessment_events.py
+    backend/tests/integration/test_comparison_report.py
     backend/tests/integration/test_constraints.py
     backend/tests/integration/test_events.py
     backend/tests/integration/test_privileges.py

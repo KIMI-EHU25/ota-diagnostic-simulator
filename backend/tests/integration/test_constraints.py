@@ -820,3 +820,107 @@ def test_simulation_config_seed_is_non_negative_and_references_a_preset(
         "missing_preset": "ForeignKeyViolationError",
         "bad_schema_version": "CheckViolationError",
     }, results
+
+
+def test_comparison_bundle_constraints_and_membership_uniqueness(
+    db_urls: DatabaseUrls,
+) -> None:
+    async def scenario() -> dict[str, str | None]:
+        async with connected(db_urls.owner_dsn) as connection:
+            first = await _baseline_session(connection)
+            second = await _baseline_session(connection)
+            third = await _baseline_session(connection)
+            comparison_sql = (
+                "INSERT INTO runner.comparisons (id, idempotency_key, request_sha256, "
+                "barrier_sim_ms) VALUES ($1, $2, $3, $4)"
+            )
+            member_sql = (
+                "INSERT INTO runner.comparison_sessions (comparison_id, position, session_id) "
+                "VALUES ($1, $2, $3)"
+            )
+            bundle = uuid.uuid4()
+            other_bundle = uuid.uuid4()
+            sha = "a" * 64
+            results: dict[str, str | None] = {
+                "good_bundle": await _attempt(
+                    connection, comparison_sql, bundle, "bundle-key-0001", sha, 1000
+                ),
+                "duplicate_idempotency_key": await _attempt(
+                    connection,
+                    comparison_sql,
+                    uuid.uuid4(),
+                    "bundle-key-0001",
+                    sha,
+                    1000,
+                ),
+                "short_idempotency_key": await _attempt(
+                    connection, comparison_sql, uuid.uuid4(), "short", sha, 1000
+                ),
+                "bad_idempotency_key_characters": await _attempt(
+                    connection, comparison_sql, uuid.uuid4(), "bundle key bad!", sha, 1000
+                ),
+                "bad_request_sha256": await _attempt(
+                    connection,
+                    comparison_sql,
+                    uuid.uuid4(),
+                    "bundle-key-0002",
+                    "A" * 64,
+                    1000,
+                ),
+                "zero_barrier": await _attempt(
+                    connection, comparison_sql, uuid.uuid4(), "bundle-key-0003", sha, 0
+                ),
+                "misaligned_barrier": await _attempt(
+                    connection, comparison_sql, uuid.uuid4(), "bundle-key-0004", sha, 1500
+                ),
+                "good_member": await _attempt(
+                    connection, member_sql, bundle, 1, first["session_id"]
+                ),
+                "duplicate_position": await _attempt(
+                    connection, member_sql, bundle, 1, second["session_id"]
+                ),
+                "position_zero": await _attempt(
+                    connection, member_sql, bundle, 0, second["session_id"]
+                ),
+                "position_four": await _attempt(
+                    connection, member_sql, bundle, 4, second["session_id"]
+                ),
+                "unknown_comparison": await _attempt(
+                    connection, member_sql, uuid.uuid4(), 2, second["session_id"]
+                ),
+                "unknown_session": await _attempt(connection, member_sql, bundle, 2, uuid.uuid4()),
+                "second_bundle": await _attempt(
+                    connection, comparison_sql, other_bundle, "bundle-key-0005", sha, 2000
+                ),
+                "session_only_in_one_bundle": await _attempt(
+                    connection, member_sql, other_bundle, 1, first["session_id"]
+                ),
+                "second_session": await _attempt(
+                    connection, member_sql, other_bundle, 2, second["session_id"]
+                ),
+                "third_session": await _attempt(
+                    connection, member_sql, other_bundle, 3, third["session_id"]
+                ),
+            }
+            return results
+
+    results = _run(scenario())
+    assert results == {
+        "good_bundle": None,
+        "duplicate_idempotency_key": "UniqueViolationError",
+        "short_idempotency_key": "CheckViolationError",
+        "bad_idempotency_key_characters": "CheckViolationError",
+        "bad_request_sha256": "CheckViolationError",
+        "zero_barrier": "CheckViolationError",
+        "misaligned_barrier": "CheckViolationError",
+        "good_member": None,
+        "duplicate_position": "UniqueViolationError",
+        "position_zero": "CheckViolationError",
+        "position_four": "CheckViolationError",
+        "unknown_comparison": "ForeignKeyViolationError",
+        "unknown_session": "ForeignKeyViolationError",
+        "second_bundle": None,
+        "session_only_in_one_bundle": "UniqueViolationError",
+        "second_session": None,
+        "third_session": None,
+    }, results

@@ -16,7 +16,7 @@ from .support import DatabaseUrls, connected
 
 pytestmark = pytest.mark.integration
 
-ALEMBIC_HEAD = "0004_diagnosis_events"
+ALEMBIC_HEAD = "0005_comparisons"
 
 
 def _run(coroutine):
@@ -113,6 +113,10 @@ async def _counts(urls: DatabaseUrls) -> dict[str, int]:
             "vehicles": await connection.fetchval("SELECT count(*) FROM observed.vehicles"),
             "sessions": await connection.fetchval("SELECT count(*) FROM runner.update_sessions"),
             "events": await connection.fetchval("SELECT count(*) FROM runner.session_events"),
+            "comparisons": await connection.fetchval("SELECT count(*) FROM runner.comparisons"),
+            "comparison_sessions": await connection.fetchval(
+                "SELECT count(*) FROM runner.comparison_sessions"
+            ),
         }
 
 
@@ -172,6 +176,8 @@ def test_fresh_database_migrates_twice_seeds_twice_and_preserves_history(
             "vehicles": 1,
             "sessions": 0,
             "events": 0,
+            "comparisons": 0,
+            "comparison_sessions": 0,
         }
 
         # User history: migrate and seed must preserve it and never replace it.
@@ -187,6 +193,8 @@ def test_fresh_database_migrates_twice_seeds_twice_and_preserves_history(
             "vehicles": 2,
             "sessions": 1,
             "events": 1,
+            "comparisons": 0,
+            "comparison_sessions": 0,
         }
 
         async def history_rows() -> dict[str, object]:
@@ -270,6 +278,8 @@ def test_history_survives_server_restart_reseed_and_migration(
             "vehicles": 2,
             "sessions": 1,
             "events": 1,
+            "comparisons": 0,
+            "comparison_sessions": 0,
         }
     finally:
         support.drop_database(db_urls, database)

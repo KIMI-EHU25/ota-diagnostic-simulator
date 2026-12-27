@@ -27,6 +27,8 @@ ALL_TABLES = {
     "private.state_transitions",
     "private.session_truth",
     "runner.runner_ownership",
+    "runner.comparisons",
+    "runner.comparison_sessions",
 }
 ALEMBIC_TABLE = "runner.alembic_version"
 ALL_RELATIONS = ALL_TABLES | {ALEMBIC_TABLE}
@@ -37,6 +39,7 @@ VIEWS = {
     "technician.telemetry_samples",
     "technician.session_events",
     "technician.findings",
+    "technician.comparison_sessions",
 }
 APP_INSERT_TABLES = ALL_TABLES - {
     "observed.diagnostic_policies",
@@ -153,7 +156,7 @@ def test_application_role_has_exact_relation_privileges(db_urls: DatabaseUrls) -
     )
 
 
-def test_technician_role_has_only_select_on_the_six_views(db_urls: DatabaseUrls) -> None:
+def test_technician_role_has_only_select_on_the_seven_views(db_urls: DatabaseUrls) -> None:
     async def scenario() -> dict[str, set[str]]:
         async with connected(db_urls.admin_dsn) as connection:
             relations = await _relations(connection)
@@ -482,6 +485,7 @@ def test_technician_cannot_write_any_view(db_urls: DatabaseUrls) -> None:
         "technician.telemetry_samples": "reported_version",
         "technician.session_events": "event_type",
         "technician.findings": "status",
+        "technician.comparison_sessions": "barrier_sim_ms",
     }
     assert set(text_column) == VIEWS
 
@@ -574,6 +578,16 @@ def test_app_cannot_delete_truncate_or_update_disallowed_tables(db_urls: Databas
         ),
         "delete-ownership": "DELETE FROM runner.runner_ownership WHERE false",
         "truncate-ownership": "TRUNCATE runner.runner_ownership",
+        "update-comparisons": (
+            "UPDATE runner.comparisons SET request_sha256 = request_sha256 WHERE false"
+        ),
+        "update-comparison-sessions": (
+            "UPDATE runner.comparison_sessions SET position = position WHERE false"
+        ),
+        "delete-comparisons": "DELETE FROM runner.comparisons WHERE false",
+        "delete-comparison-sessions": "DELETE FROM runner.comparison_sessions WHERE false",
+        "truncate-comparisons": "TRUNCATE runner.comparisons",
+        "truncate-comparison-sessions": "TRUNCATE runner.comparison_sessions",
     }
 
     async def scenario() -> dict[str, str | None]:

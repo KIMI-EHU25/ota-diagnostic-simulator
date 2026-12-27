@@ -420,3 +420,24 @@ body differs from the last stored one, after finding events and before the termi
 event; never by a command or a restart pause. It counts in the event-row limit. A
 stored session keeps its own policy row by hash; a version 1 diagnostic checkpoint
 is converted in its own form and resumes (a damaged one is refused).
+
+
+## Comparison, the three-session bundle, reports and ground truth
+
+`GET /api/v1/sessions/compare` (two or three distinct session ids, request order kept)
+returns the compared sessions in one repeatable-read moment, their common barrier when
+they belong to one bundle and notices for different virtual times or missing starts.
+`POST /api/v1/comparisons/50` needs `Idempotency-Key`; in one transaction it creates
+three unlabelled sessions from the three presets (actual stall, stale display, missing
+telemetry; seed 42), three vehicles and one comparison at barrier 640000 ms. A replay of
+the same key and body answers the first result with `Idempotency-Replayed: true`; another
+body is 409; fewer than three free stored places is 429 and stores nothing. Every
+bundle session stops once at its barrier second with an operator pause reason `BARRIER`;
+a resume continues from the same second and never stops there again. `GET .../report`
+returns the hashed report JSON or one escaped self-contained HTML page, built from
+public events and stored reports and independently checked against storage;
+`GET .../telemetry?format=csv` is the whole delivered history as UTF-8 CSV with formula
+and control-character guards; `GET .../ground-truth` requires the evaluator token
+(constant-time comparison, 403 first, 404/409/200, absent setting always 403) and is the
+one answer that may carry private fields. Migration 0005 adds `runner.comparisons`,
+`runner.comparison_sessions` and the read-only `technician.comparison_sessions` view.

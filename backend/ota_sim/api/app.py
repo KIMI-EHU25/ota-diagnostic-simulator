@@ -21,6 +21,7 @@ from sqlalchemy.exc import DisconnectionError, InterfaceError, OperationalError
 
 from ota_sim import ENGINE_VERSION
 from ota_sim.api import (
+    comparison_report_routes,
     lab_reads,
     pagination,
     readiness,
@@ -619,6 +620,9 @@ def create_app(
             raise unavailable() from None
 
     app.include_router(technician_routes.build_router(technician_pool, streams))
+    comparison_report_routes.register_comparison_report_routes(
+        app, app_pool=app_pool, technician_pool=technician_pool, settings=settings
+    )
 
     return app
 

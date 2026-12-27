@@ -84,6 +84,8 @@ CONTRACT_UNAVAILABLE = (
     "The database or the ownership is not available; for a command the change may "
     "have been stored, repeating is safe."
 )
+# The comparison/report/truth routes keep the earlier wording with "The database is".
+R14_UNAVAILABLE = "The database is unavailable or its schema is not at the expected revision."
 
 EXPECTED_ANSWERS: dict[tuple[str, str], dict[str, str]] = {
     ("/api/v1/health/live", "get"): {
@@ -237,6 +239,42 @@ EXPECTED_ANSWERS: dict[tuple[str, str], dict[str, str]] = {
         "500": CONTRACT_INTERNAL,
         "503": CONTRACT_UNAVAILABLE,
     },
+    ("/api/v1/sessions/compare", "get"): {
+        "200": SUCCESSFUL,
+        "404": UNKNOWN_ID,
+        "413": CONTRACT_TOO_LARGE,
+        "422": CONTRACT_VALIDATION,
+        "500": CONTRACT_INTERNAL,
+        "503": R14_UNAVAILABLE,
+    },
+    ("/api/v1/comparisons/50", "post"): {
+        "200": "The same key and body again: the first answer.",
+        "201": SUCCESSFUL,
+        "409": STATE_CONFLICT,
+        "413": CONTRACT_TOO_LARGE,
+        "422": CONTRACT_VALIDATION,
+        "429": LIMIT_REACHED,
+        "500": CONTRACT_INTERNAL,
+        "503": R14_UNAVAILABLE,
+    },
+    ("/api/v1/sessions/{session_id}/report", "get"): {
+        "200": "JSON, or with format=html one self-contained page",
+        "404": UNKNOWN_ID,
+        "413": CONTRACT_TOO_LARGE,
+        "422": CONTRACT_VALIDATION,
+        "500": CONTRACT_INTERNAL,
+        "503": R14_UNAVAILABLE,
+    },
+    ("/api/v1/sessions/{session_id}/ground-truth", "get"): {
+        "200": SUCCESSFUL,
+        "403": "Evaluator access is required.",
+        "404": UNKNOWN_ID,
+        "409": STATE_CONFLICT,
+        "413": CONTRACT_TOO_LARGE,
+        "422": CONTRACT_VALIDATION,
+        "500": CONTRACT_INTERNAL,
+        "503": R14_UNAVAILABLE,
+    },
 }
 
 # The new technician routes use the contract's Problem model and wording.
@@ -248,7 +286,12 @@ _CONTRACT_PROBLEM_ROUTES = {
 }
 
 # The new routes use the contract wording for the body deadline as well.
-_CONTRACT_TIMEOUT_ROUTES = set(_CONTRACT_PROBLEM_ROUTES)
+_CONTRACT_TIMEOUT_ROUTES = _CONTRACT_PROBLEM_ROUTES | {
+    ("/api/v1/sessions/compare", "get"),
+    ("/api/v1/comparisons/50", "post"),
+    ("/api/v1/sessions/{session_id}/report", "get"),
+    ("/api/v1/sessions/{session_id}/ground-truth", "get"),
+}
 
 # The body-receive deadline exists on every route, exactly where the 413 does.
 for _key, _answers in EXPECTED_ANSWERS.items():
@@ -276,6 +319,10 @@ SUCCESS_SCHEMAS: dict[tuple[str, str], str] = {
     # The stream's 200 is text/event-stream and its 204 has no content: both are
     # checked apart from the JSON answers below, never as a SUCCESS_SCHEMAS ref.
     ("/api/v1/sessions/{session_id}/stream", "get"): "EventStream",
+    ("/api/v1/sessions/compare", "get"): "Comparison",
+    ("/api/v1/comparisons/50", "post"): "BundleOut",
+    ("/api/v1/sessions/{session_id}/report", "get"): "Report",
+    ("/api/v1/sessions/{session_id}/ground-truth", "get"): "GroundTruth",
 }
 
 _LIVE_LIMIT_ROUTES = {
@@ -283,6 +330,7 @@ _LIVE_LIMIT_ROUTES = {
     ("/api/v1/sessions/{session_id}/start", "post"),
     ("/api/v1/sessions/{session_id}/resume", "post"),
     ("/api/v1/sessions/{session_id}/stream", "get"),
+    ("/api/v1/comparisons/50", "post"),
 }
 _COMMAND_ROUTES = {
     ("/api/v1/sessions/{session_id}/start", "post"),
@@ -1120,6 +1168,8 @@ def test_openapi_documents_each_route_and_its_answer_statuses(
     conflict_routes = {key for key, answers in EXPECTED_ANSWERS.items() if "409" in answers}
     assert conflict_routes == _COMMAND_ROUTES | {
         ("/api/v1/vehicles", "post"),
+        ("/api/v1/comparisons/50", "post"),
+        ("/api/v1/sessions/{session_id}/ground-truth", "get"),
     }
     for key in _COMMAND_ROUTES:
         assert EXPECTED_ANSWERS[key]["409"] == SESSION_STATE_CONFLICT

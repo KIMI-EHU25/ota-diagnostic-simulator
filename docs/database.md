@@ -531,3 +531,14 @@ technician views expose the public number, the session's public cursor, and the
 vehicle code/profile. ASSESSMENT_CHANGED joins the event vocabulary and is written
 only when the stored assessment body changes. Migration 0004 cannot be downgraded:
 the public numbers are the stable reference; restore a backup.
+
+
+## Comparison bundles (0005)
+
+`runner.comparisons` holds one idempotency key (unique), request hash and barrier second;
+`runner.comparison_sessions` binds exactly three positions to three sessions, each
+session in at most one bundle. `technician.comparison_sessions` exposes only the
+comparison id, position, session id, barrier second and created time; no case or label.
+The app role may select and insert these rows; the technician sees only the view.
+The bundle is written in one transaction with the idempotency lookup, the three
+sessions, vehicles and presets; a failure leaves nothing. Downgrade is not supported.
