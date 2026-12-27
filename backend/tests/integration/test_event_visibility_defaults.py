@@ -260,8 +260,9 @@ def test_named_visibilities_are_stored_and_private_rows_stay_out_of_the_technici
         (4, "OWNER_CHANGED", "ADMIN"),
         (5, "OWNER_CHANGED", "PRIVATE"),
     ]
-    # The technician view exposes the OBSERVED stage change and the lifecycle ADMIN row;
-    # the PRIVATE stage change and both OWNER_CHANGED rows are absent.
-    assert [row["event_id"] for row in visible] == [1, 2]
-    assert [row["event_type"] for row in visible] == ["SESSION_CREATED", "STAGE_CHANGED"]
-    assert json.loads(visible[1]["payload"]) == observed.model_dump(mode="json")
+    # 0004: the technician view numbers the public rows only. STAGE_CHANGED and
+    # OWNER_CHANGED are never public, whatever their visibility; only the creation
+    # event is numbered and shown, and its event_id is the public number 1.
+    assert [row["event_id"] for row in visible] == [1]
+    assert [row["event_type"] for row in visible] == ["SESSION_CREATED"]
+    assert json.loads(visible[0]["payload"])["target_version"] == "SYN-1.5.0"

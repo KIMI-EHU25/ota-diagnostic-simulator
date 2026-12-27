@@ -213,10 +213,15 @@ def test_start_and_resume_rules_for_created_running_and_paused_sessions(
     assert started_state["runner"]["runner_state"] == "RUNNING"
     started_at = _runner_row(e2e_urls, created_id)["started_at"]
     assert started_at is not None
-    assert started_state["event_max"] == 3
+    assert started_state["event_max"] == 4
     assert_checkpoint_tuple(started_state)
     events = _events_of(e2e_urls, created_id)
-    assert _event_types(events)[:3] == ["SESSION_CREATED", "SESSION_STARTED", "TELEMETRY_RECEIVED"]
+    assert _event_types(events)[:4] == [
+        "SESSION_CREATED",
+        "SESSION_STARTED",
+        "TELEMETRY_RECEIVED",
+        "ASSESSMENT_CHANGED",
+    ]
 
     # A second start and a resume while RUNNING are both 200 and write nothing:
     # no second start event, no resume event, the start time is unchanged.
@@ -572,6 +577,7 @@ def test_a_killed_owner_takeover_resumes_to_the_uninterrupted_final_state(
             ]
             assert resumed_events[-2]["sim_ms"] == resumed_events[-1]["sim_ms"] == paused_at
             assert resumed_events[-1]["payload"]["speed"] == 60
+            assert resumed_events[-1]["payload"]["engine_version"]
 
             finished_body = _wait_for_session(
                 client,

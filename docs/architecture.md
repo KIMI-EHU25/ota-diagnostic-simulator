@@ -388,3 +388,35 @@ age of a session. `assessment` is calculated and used on the recorded page; it i
 stored in a database yet. New sessions use policy 1.1.0, with the new stall wording and
 the VERIFICATION_FAILED finding for a delivered FAILED report; a stored session keeps its
 own policy row by hash. The summary, findings, thresholds and rule events are unchanged.
+
+
+## Public event numbers and technician history
+
+A technician sees a short gapless public number in `event_id` for every event they
+may see, while the internal `event_id` stays the storage, recovery and audit key.
+`runner.session_events.public_id` is written once by a BEFORE INSERT trigger from
+`runner.runner_states.last_public_id` under the writer's row lock; a partial unique
+index and CHECKs keep `last_public_id` equal to the highest public number and to the
+count. `runner.is_public_event(event_type, visibility)` is the only allowlist (it
+never admits STAGE_CHANGED or OWNER_CHANGED); `runner.public_payload` passes only the
+listed payload fields. `technician.session_events` shows the public number as
+`event_id` and `technician.sessions` exposes `last_public_id` as `last_event_id`,
+plus `synthetic_code`, `vehicle_profile`; every session answer carries
+`event_numbering: "public-1"`. No technician answer, header or log carries an
+internal event number. Existing rows are backfilled in internal order by migration
+0004; downgrade is not supported (restore a backup).
+
+New technician reads (all read through the technician pool and are checked by the
+published contract models before sending): `GET /api/v1/sessions/{id}/diagnostics`
+(one repeatable-read moment: session, present assessment, findings, readings,
+evidence, policy); `GET .../events` (public numbered pages with a bound cursor);
+`GET .../telemetry` (delivered reports as JSON pages or a UTF-8 CSV export);
+`GET .../stream` (SSE: `session_event`, `state`, `clock`, `keepalive`, `resync`,
+`end`; shared reader per session, at most ten state messages a second, 200-event
+pages, bounded cursor and `Last-Event-ID`/`after`, 32 open streams per process, 10 s
+slow-reader timeout, 204 at an exhausted cursor, stream ends on a refused state).
+`ASSESSMENT_CHANGED` is written in the tick transaction only when the assessment
+body differs from the last stored one, after finding events and before the terminal
+event; never by a command or a restart pause. It counts in the event-row limit. A
+stored session keeps its own policy row by hash; a version 1 diagnostic checkpoint
+is converted in its own form and resumes (a damaged one is refused).

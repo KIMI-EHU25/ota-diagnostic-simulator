@@ -102,6 +102,8 @@ class SessionOut(BaseModel):
 
     id: UUID
     vehicle_id: UUID
+    synthetic_code: str
+    vehicle_profile: str
     starting_version: str
     target_version: str
     runner_state: RunnerState
@@ -111,6 +113,7 @@ class SessionOut(BaseModel):
     achieved_speed: float | None = None
     sim_ms: int
     last_event_id: int
+    event_numbering: Literal["public-1"]
     observed_outcome: ObservedOutcome
     duplicate_count: int
     late_count: int

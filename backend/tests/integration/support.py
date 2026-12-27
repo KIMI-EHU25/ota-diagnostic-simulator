@@ -56,6 +56,8 @@ SESSION_FIELDS = frozenset(
     {
         "id",
         "vehicle_id",
+        "synthetic_code",
+        "vehicle_profile",
         "starting_version",
         "target_version",
         "runner_state",
@@ -65,6 +67,7 @@ SESSION_FIELDS = frozenset(
         "achieved_speed",
         "sim_ms",
         "last_event_id",
+        "event_numbering",
         "observed_outcome",
         "duplicate_count",
         "late_count",
@@ -75,9 +78,9 @@ SESSION_FIELDS = frozenset(
         "finished_at",
     }
 )
-# The technician.sessions view stays unchanged: stop_reason/owner_epoch are private and
-# requested/achieved speed are an API overlay. View-column assertions use this set.
-SESSION_VIEW_FIELDS = SESSION_FIELDS - {"requested_speed", "achieved_speed"}
+# stop_reason/owner_epoch are private, requested/achieved speed and event_numbering are
+# an API overlay. View-column assertions use this set.
+SESSION_VIEW_FIELDS = SESSION_FIELDS - {"requested_speed", "achieved_speed", "event_numbering"}
 ERROR_FIELDS = frozenset({"code", "message", "request_id", "details"})
 
 # Names that may not appear as properties of a technician response schema.  Scenario

@@ -3,9 +3,11 @@
 Migration ``0003_runner_recovery`` adds the singleton ownership row, keeps the four
 checkpoint state columns and the three finding collections inline (``MAIN``) and sets
 fillfactor 25 on both tables. These tests read the live catalog, compare the schema
-across a full upgrade/downgrade round trip and measure the page growth and HOT ratio of
-14,400 updates of one checkpoint row. The state columns are migration-independent JSON
-in the shape of the simulation, delivery and diagnostic memories.
+across the 0002 <-> 0003 upgrade/downgrade round trip, check that the later revisions
+0004 and 0005 leave those properties intact, and measure the page growth and HOT ratio
+of 14,400 updates of one checkpoint row. Going back after 0004 is not supported, so
+the round trip stops at 0003. The state columns are migration-independent JSON in the
+shape of the simulation, delivery and diagnostic memories.
 """
 
 from __future__ import annotations
@@ -25,7 +27,8 @@ from .support import DatabaseUrls, connected
 
 pytestmark = pytest.mark.integration
 
-HEAD = "0003_runner_recovery"
+HEAD = "0004_diagnosis_events"
+RUNNER_RECOVERY = "0003_runner_recovery"
 PREVIOUS = "0002_function_defaults"
 
 CHECKPOINT_STATE_COLUMNS = ("sim_state", "rng_state", "delivery_state", "rule_memory")
@@ -260,13 +263,13 @@ def test_upgrade_seeds_epoch_zero_and_downgrade_restores_the_previous_schema(
         assert before["version"] == PREVIOUS
         assert before["ownership"] is None
 
-        # A fresh database reaches head through the migration: one ownership row at
-        # epoch zero, MAIN storage and fillfactor 25, and the new table's privileges.
-        result = support.run_manage("migrate", urls)
+        # 0003 adds the ownership row at epoch zero, MAIN storage and fillfactor 25,
+        # and the new table's privileges.
+        result = _alembic(urls, "upgrade", RUNNER_RECOVERY)
         assert result.returncode == 0, result.stderr[-800:]
-        after = _run(_schema_metadata(urls))
-        assert after == {
-            "version": HEAD,
+        after_recovery = _run(_schema_metadata(urls))
+        assert after_recovery == {
+            "version": RUNNER_RECOVERY,
             "storage": EXPECTED_MAIN_STORAGE,
             "fillfactor": EXPECTED_FILLFACTOR_25,
             "indexes": [
@@ -283,9 +286,11 @@ def test_upgrade_seeds_epoch_zero_and_downgrade_restores_the_previous_schema(
         assert result.returncode == 0, (result.stdout + result.stderr)[-1200:]
         assert _run(_schema_metadata(urls)) == before
 
-        result = _alembic(urls, "upgrade", "head")
+        # The full upgrade reaches 0004 and leaves the 0003 properties untouched.
+        result = support.run_manage("migrate", urls)
         assert result.returncode == 0, (result.stdout + result.stderr)[-1200:]
-        assert _run(_schema_metadata(urls)) == after
+        after = _run(_schema_metadata(urls))
+        assert after == {**after_recovery, "version": HEAD}
     finally:
         support.drop_database(db_urls, database)
 

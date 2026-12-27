@@ -71,6 +71,8 @@ import asyncpg
 import httpx
 import pytest
 
+from ota_sim import ENGINE_VERSION
+
 from . import support
 from .support import DatabaseUrls, connected
 
@@ -275,7 +277,7 @@ async def _read_runner_rows(
 ) -> dict[str, dict[str, Any]]:
     rows = await db.fetch(
         "SELECT session_id, runner_state, pause_reason, stop_reason, speed, sim_ms, "
-        "last_event_id, owner_epoch FROM runner.runner_states"
+        "last_event_id, last_public_id, owner_epoch FROM runner.runner_states"
     )
     by_case: dict[str, dict[str, Any]] = {}
     for row in rows:
@@ -287,6 +289,7 @@ async def _read_runner_rows(
             "speed": row["speed"],
             "sim_ms": int(row["sim_ms"]),
             "last_event_id": int(row["last_event_id"]),
+            "last_public_id": int(row["last_public_id"]),
             "owner_epoch": int(row["owner_epoch"]),
         }
     assert set(by_case) == set(CASES), f"unexpected session rows: {sorted(by_case)}"
@@ -565,12 +568,15 @@ def _semantic_events(
             )
             assert event["sim_ms"] % 1000 == 0, f"{case}: pause on a partial second"
             assert (event["visibility"], event["schema_version"]) == ("ADMIN", 1), event
-            assert (resume["visibility"], resume["schema_version"]) == ("ADMIN", 1), resume
+            assert (resume["visibility"], resume["schema_version"]) == ("ADMIN", 2), resume
             assert event["payload"] == {
                 "reason": pause_reason,
                 "previous_state": "RUNNING",
             }, event
-            assert resume["payload"] == {"speed": speed}, resume
+            assert resume["payload"] == {
+                "speed": speed,
+                "engine_version": ENGINE_VERSION,
+            }, resume
             if pairs:
                 assert event["sim_ms"] >= pairs[-1], (
                     f"{case}: restart/resume pairs are not in simulated-time order"
@@ -613,7 +619,7 @@ def _assert_admin_shape(
         "starting_version": STARTING_VERSION,
         "target_version": TARGET_VERSION,
     }, created
-    assert started["payload"] == {"speed": speed}, started
+    assert started["payload"] == {"speed": speed, "engine_version": ENGINE_VERSION}, started
     assert finished["sim_ms"] == runner["sim_ms"], (finished, runner)
     assert finished["payload"] == {"observed_outcome": summary["observed_outcome"]}, finished
     admin_types = [event["event_type"] for event in semantic if event["visibility"] == "ADMIN"]
@@ -1147,7 +1153,8 @@ async def _reconcile(
             assert body["runner_state"] == "RUNNING", body
             assert body["pause_reason"] is None, body
             assert body["sim_ms"] == row["sim_ms"], (body, row)
-            assert body["last_event_id"] == row["last_event_id"] + 1, (body, row)
+            # The API answer carries the public event number; the raw row keeps both.
+            assert body["last_event_id"] == row["last_public_id"] + 1, (body, row)
         else:
             raise AssertionError(f"{spec.case} cannot be resumed from {state}: {row}")
 
@@ -1413,7 +1420,7 @@ async def _run_database_crash(
                     body,
                     paused_rows[spec.case],
                 )
-                assert body["last_event_id"] == (paused_rows[spec.case]["last_event_id"] + 1), (
+                assert body["last_event_id"] == (paused_rows[spec.case]["last_public_id"] + 1), (
                     spec.case,
                     body,
                     paused_rows[spec.case],

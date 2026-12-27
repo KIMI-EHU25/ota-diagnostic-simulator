@@ -46,6 +46,8 @@ import asyncpg
 import httpx
 import pytest
 
+from ota_sim import ENGINE_VERSION
+
 from . import support
 from .support import DatabaseUrls, connected
 from .test_runner_db import all_session_rows
@@ -247,7 +249,11 @@ def _assert_event_log(
         "SESSION_STARTED",
     ], (name, admin[:2])
     assert int(admin[0]["sim_ms"]) == 0 and int(admin[1]["sim_ms"]) == 0, (name, admin[:2])
-    assert all(int(event["schema_version"]) == 1 for event in admin), name
+    # SESSION_STARTED and SESSION_RESUMED are schema version 2 (they name the running
+    # engine); the rest of the administrative events keep version 1.
+    for event in admin:
+        expected_version = 2 if event["event_type"] in {"SESSION_STARTED", "SESSION_RESUMED"} else 1
+        assert int(event["schema_version"]) == expected_version, (name, event)
     return admin
 
 
@@ -334,7 +340,8 @@ async def _runner_rows(
 ) -> dict[str, dict[str, Any]]:
     rows = await db.fetch(
         "SELECT session_id, runner_state, pause_reason, stop_reason, speed, sim_ms, "
-        "last_event_id, owner_epoch, started_at, finished_at FROM runner.runner_states"
+        "last_event_id, last_public_id, owner_epoch, started_at, finished_at "
+        "FROM runner.runner_states"
     )
     by_id = {row["session_id"]: dict(row) for row in rows}
     result: dict[str, dict[str, Any]] = {}
@@ -746,7 +753,7 @@ async def _exercise_after_recovery(
     )
     assert body["runner_state"] == "RESTART_PAUSED", body
     assert body["pause_reason"] == reason, body
-    assert body["last_event_id"] == paused_row["last_event_id"], body
+    assert body["last_event_id"] == paused_row["last_public_id"], body
     assert body["sim_ms"] == paused_row["sim_ms"], body
     _assert_conflict(
         await client.post(f"/sessions/{by['running'].session_id}/start", timeout=30.0),
@@ -763,7 +770,7 @@ async def _exercise_after_recovery(
         "cancel a cancelled session",
     )
     assert body["runner_state"] == "CANCELLED", body
-    assert body["last_event_id"] == cancelled_row["last_event_id"], body
+    assert body["last_event_id"] == cancelled_row["last_public_id"], body
     assert body["sim_ms"] == cancelled_row["sim_ms"], body
     for action in ("start", "pause", "resume"):
         _assert_conflict(
@@ -799,7 +806,7 @@ async def _exercise_after_recovery(
     assert body["runner_state"] == "RESTART_PAUSED", body
     assert body["pause_reason"] == reason, body
     assert body["speed"] == KILL_SPEED and body["requested_speed"] == KILL_SPEED, body
-    assert body["last_event_id"] == speed_row["last_event_id"] + 1, body
+    assert body["last_event_id"] == speed_row["last_public_id"] + 1, body
     assert body["sim_ms"] == speed_row["sim_ms"], body
     speed_change_body = body
 
@@ -812,17 +819,21 @@ async def _exercise_after_recovery(
     )
     assert body["runner_state"] == "OPERATOR_PAUSED", body
     assert body["pause_reason"] == "OPERATOR", body
-    assert body["last_event_id"] == paused_base["last_event_id"], body
+    assert body["last_event_id"] == paused_base["last_public_id"], body
     assert body["sim_ms"] == paused_base["sim_ms"], body
 
     # Resume all four paused rows: the operator-paused survivor and the three sessions
     # taken over as RESTART_PAUSED.  The speed change above is the base for the speed
     # session's cursor.
+    def _public(row: dict[str, Any]) -> dict[str, Any]:
+        # API answers carry the public event number, raw rows the internal cursor.
+        return {**row, "last_event_id": row["last_public_id"]}
+
     resume_base = {
-        "paused": _runner(before["paused"]),
-        "running": _runner(before["running"]),
+        "paused": _public(_runner(before["paused"])),
+        "running": _public(_runner(before["running"])),
         "speed": speed_change_body,
-        "cancel_after_resume": _runner(before["cancel_after_resume"]),
+        "cancel_after_resume": _public(_runner(before["cancel_after_resume"])),
     }
     for name in ("paused", "running", "speed", "cancel_after_resume"):
         base = resume_base[name]
@@ -928,7 +939,10 @@ def _assert_final_snapshots(
     row = _runner(snap)
     assert admin[2]["payload"] == {"reason": "OPERATOR"}, admin[2]
     assert int(admin[2]["sim_ms"]) == int(admin[3]["sim_ms"]), (admin[2], admin[3])
-    assert admin[3]["payload"] == {"speed": KILL_SPEED}, admin[3]
+    assert admin[3]["payload"] == {
+        "speed": KILL_SPEED,
+        "engine_version": ENGINE_VERSION,
+    }, admin[3]
     assert admin[4]["sim_ms"] == row["sim_ms"], (admin[4], row)
     assert admin[4]["payload"] == {"observed_outcome": FINISHED_OUTCOME["paused"]}, admin[4]
     assert row["runner_state"] == "FINISHED", row
@@ -954,7 +968,10 @@ def _assert_final_snapshots(
     _assert_pause_event(
         admin[2], name="running", reason=reason, expected_sim=int(admin[2]["sim_ms"])
     )
-    assert admin[3]["payload"] == {"speed": KILL_SPEED}, admin[3]
+    assert admin[3]["payload"] == {
+        "speed": KILL_SPEED,
+        "engine_version": ENGINE_VERSION,
+    }, admin[3]
     assert int(admin[3]["sim_ms"]) == int(admin[2]["sim_ms"]), (admin[2], admin[3])
     assert admin[4]["sim_ms"] == row["sim_ms"], (admin[4], row)
     assert admin[4]["payload"] == {"observed_outcome": FINISHED_OUTCOME["running"]}, admin[4]
@@ -981,7 +998,10 @@ def _assert_final_snapshots(
         "new_speed": KILL_SPEED,
     }, admin[4]
     assert int(admin[4]["sim_ms"]) == restart_sim, (admin[4], admin[3])
-    assert admin[5]["payload"] == {"speed": KILL_SPEED}, admin[5]
+    assert admin[5]["payload"] == {
+        "speed": KILL_SPEED,
+        "engine_version": ENGINE_VERSION,
+    }, admin[5]
     assert int(admin[5]["sim_ms"]) == restart_sim, (admin[5], admin[3])
     assert admin[6]["sim_ms"] == row["sim_ms"], (admin[6], row)
     assert admin[6]["payload"] == {"observed_outcome": FINISHED_OUTCOME["speed"]}, admin[6]
@@ -1005,7 +1025,10 @@ def _assert_final_snapshots(
     _assert_pause_event(
         admin[2], name="cancel_after_resume", reason=reason, expected_sim=restart_sim
     )
-    assert admin[3]["payload"] == {"speed": KILL_SPEED}, admin[3]
+    assert admin[3]["payload"] == {
+        "speed": KILL_SPEED,
+        "engine_version": ENGINE_VERSION,
+    }, admin[3]
     assert int(admin[3]["sim_ms"]) == restart_sim, (admin[3], admin[2])
     assert admin[4]["payload"] == {}, admin[4]
     assert int(admin[4]["sim_ms"]) == int(row["sim_ms"]), (admin[4], row)

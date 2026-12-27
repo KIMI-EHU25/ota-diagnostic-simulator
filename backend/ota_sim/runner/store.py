@@ -11,6 +11,7 @@ from uuid import UUID
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
+from ota_sim import ENGINE_VERSION
 from ota_sim.diagnostics.contracts import (
     DiagnosticEvent,
     DiagnosticEventType,
@@ -21,6 +22,7 @@ from ota_sim.diagnostics.policy import DiagnosticPolicy, policy_from_stored
 from ota_sim.observation.contracts import ObservedSnapshot, OtaStage
 from ota_sim.observation.delivery import ObservationSequencer, SuppressionWindow
 from ota_sim.persistence.events import (
+    AssessmentChangedPayload,
     FindingEndedUnresolvedPayload,
     FindingOpenedPayload,
     FindingRecoveredPayload,
@@ -29,6 +31,8 @@ from ota_sim.persistence.events import (
     ResourceLimitPayload,
     RestartReason,
     SessionFinishedPayload,
+    SessionResumedPayloadV2,
+    SessionStartedPayloadV2,
     StageChangedPayload,
     TelemetryReceivedPayload,
 )
@@ -114,6 +118,9 @@ class SessionRuntime:
     last_source_sequence: int
     last_accepted_sequence: int
     last_accepted_source_sim_ms: int
+    # The last stored ASSESSMENT_CHANGED payload, compared on every tick and read
+    # back from the event log on restart so a change is written once, never twice.
+    last_assessment: dict[str, Any] | None = None
 
     @property
     def sim_ms(self) -> int:
@@ -160,6 +167,7 @@ class TickPlan:
     truth_installed_version: str | None
     completed_version: str | None
     completed_vehicle_id: UUID | None
+    assessment: dict[str, Any] | None
 
 
 @dataclass
@@ -227,6 +235,7 @@ def new_runtime(
         last_source_sequence=0,
         last_accepted_sequence=0,
         last_accepted_source_sim_ms=-1,
+        last_assessment=None,
     )
 
 
@@ -341,6 +350,16 @@ def _plan_for_tick(runtime: SessionRuntime, *, initial: bool) -> TickPlan:
     for event in new_diagnostic_events:
         events.append(PendingEvent(payload=_diagnostic_payload(event), sim_ms=event.sim_ms))
 
+    # The assessment of this tick goes after its findings and before SESSION_FINISHED,
+    # and only when the published body changed since the last stored one.
+    assessment: dict[str, Any] | None = result.to_assessment_body().model_dump(mode="json")
+    if assessment != runtime.last_assessment:
+        events.append(
+            PendingEvent(payload=AssessmentChangedPayload.model_validate(assessment), sim_ms=sim_ms)
+        )
+    else:
+        assessment = None
+
     state = runtime.simulation.state
     truth_internal: str | None = None
     truth_failure: str | None = None
@@ -391,6 +410,7 @@ def _plan_for_tick(runtime: SessionRuntime, *, initial: bool) -> TickPlan:
         truth_installed_version=truth_installed,
         completed_version=completed_version,
         completed_vehicle_id=completed_vehicle_id,
+        assessment=assessment,
     )
 
 
@@ -670,6 +690,8 @@ async def _commit_plan(
     )
     runtime.observed_outcome = plan.observed_outcome or runtime.observed_outcome
     runtime.last_source_sequence = plan.last_source_sequence
+    if plan.assessment is not None:
+        runtime.last_assessment = plan.assessment
     return WrittenTick(last_event_id=reserved, finished=plan.terminal)
 
 
@@ -773,7 +795,7 @@ async def start_session_transaction(
                 f"initial runtime could not be built: {type(error).__name__}"
             ) from error
 
-        from ota_sim.persistence.events import SessionStartedPayload, append_event
+        from ota_sim.persistence.events import append_event
 
         plan = plan_initial(runtime)
         budget = event_budget(state.last_event_id, 1 + len(plan.events), limits.max_event_rows)
@@ -822,7 +844,7 @@ async def start_session_transaction(
         await append_event(
             conn,
             session_id,
-            SessionStartedPayload(speed=state.speed),
+            SessionStartedPayloadV2(speed=state.speed, engine_version=ENGINE_VERSION),
             sim_ms=0,
         )
         reserved = await _reserve(
@@ -926,7 +948,7 @@ async def resume_session_transaction(
         running = await _running_session_count(conn)
         if running >= limits.max_live_sessions:
             raise _live_limit(limits, running)
-        from ota_sim.persistence.events import SessionResumedPayload, append_event
+        from ota_sim.persistence.events import append_event
 
         if not await event_log_fits(conn, session_id, int(row["last_event_id"])):
             # The event log cannot accept a SESSION_RESUMED id. Accept the resume
@@ -984,7 +1006,7 @@ async def resume_session_transaction(
         record = await append_event(
             conn,
             session_id,
-            SessionResumedPayload(speed=state.speed),
+            SessionResumedPayloadV2(speed=state.speed, engine_version=ENGINE_VERSION),
             sim_ms=state.sim_ms,
         )
         resumed = state.model_copy(
@@ -1252,7 +1274,10 @@ async def load_runtime(
             (
                 await conn.execute(
                     text(
-                        "SELECT COALESCE(MAX(event_id), 0) AS max_id, COUNT(*) AS count "
+                        "SELECT COALESCE(MAX(event_id), 0) AS max_id, COUNT(*) AS count, "
+                        "COUNT(*) FILTER (WHERE public_id IS NOT NULL) AS public_count, "
+                        "COALESCE(MAX(public_id), 0) AS max_public_id, "
+                        "COALESCE(MIN(public_id), 0) AS min_public_id "
                         "FROM runner.session_events WHERE session_id = :session_id"
                     ),
                     {"session_id": session_id},
@@ -1265,6 +1290,30 @@ async def load_runtime(
         event_count = int(event_stats["count"])
         if max_event_id != runner.last_event_id or event_count != max_event_id:
             raise StateUnreadable("event cursor does not match the contiguous event log")
+        last_public_id = int(row["last_public_id"])
+        public_count = int(event_stats["public_count"])
+        if (
+            public_count != last_public_id
+            or int(event_stats["max_public_id"]) != last_public_id
+            or (public_count > 0 and int(event_stats["min_public_id"]) != 1)
+        ):
+            raise StateUnreadable("public event numbers do not match the runner cursor")
+        out_of_order = int(
+            (
+                await conn.execute(
+                    text(
+                        "SELECT count(*) FROM ("
+                        "SELECT public_id, row_number() OVER (ORDER BY event_id) AS expected "
+                        "FROM runner.session_events WHERE session_id = :session_id "
+                        "AND public_id IS NOT NULL"
+                        ") AS numbered WHERE public_id <> expected"
+                    ),
+                    {"session_id": session_id},
+                )
+            ).scalar_one()
+        )
+        if out_of_order:
+            raise StateUnreadable("public event numbers do not follow the internal order")
         event_rows = (
             (
                 await conn.execute(
@@ -1279,6 +1328,22 @@ async def load_runtime(
             .all()
         )
         diagnostic_events = _diagnostic_events(list(event_rows))
+        last_assessment_row = (
+            await conn.execute(
+                text(
+                    "SELECT payload FROM runner.session_events "
+                    "WHERE session_id = :session_id AND event_type = 'ASSESSMENT_CHANGED' "
+                    "ORDER BY public_id DESC LIMIT 1"
+                ),
+                {"session_id": session_id},
+            )
+        ).scalar_one_or_none()
+        if last_assessment_row is None:
+            last_assessment = None
+        elif isinstance(last_assessment_row, dict):
+            last_assessment = last_assessment_row
+        else:
+            raise StateUnreadable("stored assessment payload is not an object")
 
         transition_rows = (
             (
@@ -1427,6 +1492,7 @@ async def load_runtime(
             last_accepted_source_sim_ms=(
                 accepted_reports[-1].source_sim_ms if accepted_reports else -1
             ),
+            last_assessment=last_assessment,
         )
         return LoadedRuntime(runner=runner, runtime=runtime)
 

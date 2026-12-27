@@ -45,9 +45,10 @@ VISIBLE_ADMIN_TYPES = (
     "RESOURCE_LIMIT",
 )
 # Events inserted beyond event 1: private rows, unlisted ADMIN rows, one OBSERVED row and
-# all nine listed ADMIN types.  The technician view must keep exactly event 1, the
-# OBSERVED row and the nine listed ADMIN rows.
-EXPECTED_VISIBLE_EVENT_IDS = {1, 53, *range(60, 69)}
+# all nine listed ADMIN types.  The rows a technician may see are event 1, the OBSERVED
+# row and the nine listed ADMIN rows; 0004 numbers them 1..11 in their internal order.
+VISIBLE_INTERNAL_EVENT_IDS = {1, 53, *range(60, 69)}
+EXPECTED_VISIBLE_EVENT_IDS = set(range(1, len(VISIBLE_INTERNAL_EVENT_IDS) + 1))
 HIDDEN_EVENT_IDS = {50, 51, 52, 69}
 OWNER_EPOCH_MARKER = "918273645"
 
@@ -336,7 +337,11 @@ def test_technician_routes_never_expose_private_markers(
     assert set(listed_sessions) == {"items", "next_cursor"}
     assert session["id"] in [item["id"] for item in listed_sessions["items"]]
     session_response = check(api_client.get(f"/sessions/{session_id}"), 200)
-    assert session_response.json() == session
+    # The injected public events moved the public last_event_id from 1 to 11.
+    assert session_response.json() == {
+        **session,
+        "last_event_id": len(EXPECTED_VISIBLE_EVENT_IDS),
+    }
     assert "stop_reason" not in session_response.text
     assert "owner_epoch" not in session_response.text
 
@@ -471,7 +476,7 @@ def test_technician_views_hide_private_columns_and_unlisted_admin_events(
     assert set(state["session_row"]) == support.SESSION_VIEW_FIELDS
     assert state["session_row"]["runner_state"] == "CREATED"
     assert state["session_row"]["pause_reason"] is None
-    assert state["session_row"]["last_event_id"] == 1
+    assert state["session_row"]["last_event_id"] == len(EXPECTED_VISIBLE_EVENT_IDS)
     assert state["view_columns"]["technician.session_events"] == [
         "session_id",
         "event_id",

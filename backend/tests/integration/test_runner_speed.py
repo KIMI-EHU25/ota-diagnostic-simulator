@@ -346,18 +346,24 @@ def _normalise_state(
     if dropped:
         kept: list[dict[str, Any]] = []
         mapping: dict[int, int] = {}
+        public_next = 0
         for event in copied["events"]:
             if event["event_type"] in dropped:
                 continue
             new_id = len(kept) + 1
             mapping[int(event["event_id"])] = new_id
             event["event_id"] = new_id
+            # The dropped control events are public (ADMIN), so renumber public ids too.
+            if event.get("public_id") is not None:
+                public_next += 1
+                event["public_id"] = public_next
             kept.append(event)
         copied["events"] = kept
         for transition in copied["transitions"]:
             transition["event_id"] = mapping[int(transition["event_id"])]
         for table in ("runner", "checkpoint"):
             copied[table][0]["last_event_id"] = len(kept)
+        copied["runner"][0]["last_public_id"] = public_next
     if drop_speed_setting:
         copied["runner"][0].pop("speed", None)
         for event in copied["events"]:

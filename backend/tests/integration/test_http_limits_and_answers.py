@@ -71,6 +71,19 @@ STORED_SESSION_LIMIT = "The stored-session limit is reached; nothing is stored."
 LIVE_SESSION_LIMIT = "The live-session limit is reached; the state is unchanged."
 PAYLOAD_TOO_LARGE = "The request body exceeds the 65536-byte limit."
 REQUEST_TIMEOUT = "The request body was not received within 10 seconds."
+# The batch-A routes document the contract Problem shape and its wording; the earlier
+# routes keep the wording they had.
+UNKNOWN_ID = "Unknown id."
+STATE_CONFLICT = "The state or an earlier request does not allow this; details say why."
+LIMIT_REACHED = "A limit is reached; details name limit, value, current number and what to do."
+CONTRACT_TIMEOUT = "The body was not complete within 10 s; nothing was done."
+CONTRACT_TOO_LARGE = "Body above 64 KiB."
+CONTRACT_VALIDATION = "Malformed input."
+CONTRACT_INTERNAL = "Unexpected error."
+CONTRACT_UNAVAILABLE = (
+    "The database or the ownership is not available; for a command the change may "
+    "have been stored, repeating is safe."
+)
 
 EXPECTED_ANSWERS: dict[tuple[str, str], dict[str, str]] = {
     ("/api/v1/health/live", "get"): {
@@ -190,11 +203,56 @@ EXPECTED_ANSWERS: dict[tuple[str, str], dict[str, str]] = {
         "500": INTERNAL,
         "503": UNAVAILABLE,
     },
+    ("/api/v1/sessions/{session_id}/diagnostics", "get"): {
+        "200": SUCCESSFUL,
+        "404": UNKNOWN_ID,
+        "413": CONTRACT_TOO_LARGE,
+        "422": CONTRACT_VALIDATION,
+        "500": CONTRACT_INTERNAL,
+        "503": CONTRACT_UNAVAILABLE,
+    },
+    ("/api/v1/sessions/{session_id}/events", "get"): {
+        "200": SUCCESSFUL,
+        "404": UNKNOWN_ID,
+        "413": CONTRACT_TOO_LARGE,
+        "422": CONTRACT_VALIDATION,
+        "500": CONTRACT_INTERNAL,
+        "503": CONTRACT_UNAVAILABLE,
+    },
+    ("/api/v1/sessions/{session_id}/telemetry", "get"): {
+        "200": "JSON page, or with format=csv the whole history as UTF-8 CSV",
+        "404": UNKNOWN_ID,
+        "413": CONTRACT_TOO_LARGE,
+        "422": CONTRACT_VALIDATION,
+        "500": CONTRACT_INTERNAL,
+        "503": CONTRACT_UNAVAILABLE,
+    },
+    ("/api/v1/sessions/{session_id}/stream", "get"): {
+        "200": "Messages session_event, state, clock, keepalive, resync, end.",
+        "204": "The session has ended and nothing is left after the cursor.",
+        "404": UNKNOWN_ID,
+        "413": CONTRACT_TOO_LARGE,
+        "422": CONTRACT_VALIDATION,
+        "429": LIMIT_REACHED,
+        "500": CONTRACT_INTERNAL,
+        "503": CONTRACT_UNAVAILABLE,
+    },
 }
 
+# The new technician routes use the contract's Problem model and wording.
+_CONTRACT_PROBLEM_ROUTES = {
+    ("/api/v1/sessions/{session_id}/diagnostics", "get"),
+    ("/api/v1/sessions/{session_id}/events", "get"),
+    ("/api/v1/sessions/{session_id}/telemetry", "get"),
+    ("/api/v1/sessions/{session_id}/stream", "get"),
+}
+
+# The new routes use the contract wording for the body deadline as well.
+_CONTRACT_TIMEOUT_ROUTES = set(_CONTRACT_PROBLEM_ROUTES)
+
 # The body-receive deadline exists on every route, exactly where the 413 does.
-for _answers in EXPECTED_ANSWERS.values():
-    _answers["408"] = REQUEST_TIMEOUT
+for _key, _answers in EXPECTED_ANSWERS.items():
+    _answers["408"] = CONTRACT_TIMEOUT if _key in _CONTRACT_TIMEOUT_ROUTES else REQUEST_TIMEOUT
 
 SUCCESS_SCHEMAS: dict[tuple[str, str], str] = {
     ("/api/v1/health/live", "get"): "LiveOut",
@@ -212,12 +270,19 @@ SUCCESS_SCHEMAS: dict[tuple[str, str], str] = {
     ("/api/v1/sessions/{session_id}/resume", "post"): "SessionOut",
     ("/api/v1/sessions/{session_id}/cancel", "post"): "SessionOut",
     ("/api/v1/sessions/{session_id}/speed", "patch"): "SessionOut",
+    ("/api/v1/sessions/{session_id}/diagnostics", "get"): "Snapshot",
+    ("/api/v1/sessions/{session_id}/events", "get"): "EventPage",
+    ("/api/v1/sessions/{session_id}/telemetry", "get"): "TelemetryPage",
+    # The stream's 200 is text/event-stream and its 204 has no content: both are
+    # checked apart from the JSON answers below, never as a SUCCESS_SCHEMAS ref.
+    ("/api/v1/sessions/{session_id}/stream", "get"): "EventStream",
 }
 
 _LIVE_LIMIT_ROUTES = {
     ("/api/v1/sessions", "post"),
     ("/api/v1/sessions/{session_id}/start", "post"),
     ("/api/v1/sessions/{session_id}/resume", "post"),
+    ("/api/v1/sessions/{session_id}/stream", "get"),
 }
 _COMMAND_ROUTES = {
     ("/api/v1/sessions/{session_id}/start", "post"),
@@ -1022,7 +1087,15 @@ def test_openapi_documents_each_route_and_its_answer_statuses(
         }
         assert actual == expected, (key, actual, expected)
         for code, details in operation["responses"].items():
-            schema = details["content"]["application/json"]["schema"]
+            if code == "204":
+                assert "content" not in details, (key, code)
+                continue
+            content = details["content"]
+            if key == ("/api/v1/sessions/{session_id}/stream", "get") and code == "200":
+                assert set(content) == {"text/event-stream"}, (key, code)
+                assert content["text/event-stream"]["schema"] == {"type": "string"}
+                continue
+            schema = content["application/json"]["schema"]
             if code.startswith("2"):
                 assert schema == {"$ref": f"#/components/schemas/{SUCCESS_SCHEMAS[key]}"}, (
                     key,
@@ -1030,7 +1103,8 @@ def test_openapi_documents_each_route_and_its_answer_statuses(
                     schema,
                 )
             else:
-                assert schema == {"$ref": "#/components/schemas/ErrorEnvelope"}, (key, code)
+                error_schema = "Problem" if key in _CONTRACT_PROBLEM_ROUTES else "ErrorEnvelope"
+                assert schema == {"$ref": f"#/components/schemas/{error_schema}"}, (key, code)
 
     # 413 is documented on every route; 429 only where a limit can refuse the write;
     # 409 on the session commands means the state, not a duplicate resource.
@@ -1044,7 +1118,9 @@ def test_openapi_documents_each_route_and_its_answer_statuses(
         _LIVE_LIMIT_ROUTES
     )
     conflict_routes = {key for key, answers in EXPECTED_ANSWERS.items() if "409" in answers}
-    assert conflict_routes == _COMMAND_ROUTES | {("/api/v1/vehicles", "post")}
+    assert conflict_routes == _COMMAND_ROUTES | {
+        ("/api/v1/vehicles", "post"),
+    }
     for key in _COMMAND_ROUTES:
         assert EXPECTED_ANSWERS[key]["409"] == SESSION_STATE_CONFLICT
         assert "already exists" not in EXPECTED_ANSWERS[key]["409"]

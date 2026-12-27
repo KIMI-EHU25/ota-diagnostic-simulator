@@ -22,7 +22,7 @@ from .support import DatabaseUrls, connected
 pytestmark = pytest.mark.integration
 
 SCHEMAS = ("private", "runner", "observed", "technician", "public")
-HEAD = "0003_runner_recovery"
+HEAD = "0004_diagnosis_events"
 
 
 def _run(coroutine):
@@ -194,8 +194,8 @@ def test_upgrade_from_0001_with_data_applies_the_global_function_default(
         result = support.run_manage("migrate", urls)
         assert result.returncode == 0, result.stderr[-800:]
         assert _run(_version(urls)) == HEAD
-        # The new migration adds the single ownership row: every earlier row is
-        # unchanged, and the new table holds exactly one row at the initial epoch.
+        # The later revision adds the single ownership row: every earlier row is
+        # unchanged, and the ownership row is at epoch 0.
         after = support.snapshot_database(urls)
         ownership = after.pop("runner.runner_ownership", "")
         assert ownership.startswith("1:"), ownership

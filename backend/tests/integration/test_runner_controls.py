@@ -32,6 +32,7 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
+from ota_sim import ENGINE_VERSION
 from ota_sim.api import writes
 from ota_sim.persistence.events import RestartReason
 from ota_sim.persistence.pools import ApplicationPool, TechnicianPool
@@ -647,7 +648,10 @@ async def _check_cell(
     event = lifecycle[0]
     assert event["event_type"] == rule.event
     assert event["visibility"] == "ADMIN", f"{where}: {event['visibility']}"
-    assert event["schema_version"] == 1, f"{where}: schema version {event['schema_version']}"
+    expected_version = 2 if command in {"start", "resume"} else 1
+    assert event["schema_version"] == expected_version, (
+        f"{where}: schema version {event['schema_version']}"
+    )
     assert event["recorded_at"], f"{where}: event has no recorded_at"
     before_row = before["runner"][0]
     after_row = after["runner"][0]
@@ -655,7 +659,10 @@ async def _check_cell(
 
     if command == "start":
         assert delta[0] is event, f"{where}: the start event is not the first new event"
-        assert event["payload"] == {"speed": initial_speed}, f"{where}: {event['payload']}"
+        assert event["payload"] == {
+            "speed": initial_speed,
+            "engine_version": ENGINE_VERSION,
+        }, f"{where}: {event['payload']}"
         assert event["sim_ms"] == 0, f"{where}: start sim_ms is {event['sim_ms']}"
         assert len(after["checkpoint"]) == 1 and len(before["checkpoint"]) == 0, (
             f"{where}: start did not create exactly one checkpoint"
@@ -697,7 +704,10 @@ async def _check_cell(
         elif command == "pause":
             assert event["payload"] == {"reason": "OPERATOR"}, f"{where}: {event['payload']}"
         elif command == "resume":
-            assert event["payload"] == {"speed": initial_speed}, f"{where}: {event['payload']}"
+            assert event["payload"] == {
+                "speed": initial_speed,
+                "engine_version": ENGINE_VERSION,
+            }, f"{where}: {event['payload']}"
         elif command == "cancel":
             assert event["payload"] == {}, f"{where}: {event['payload']}"
 
@@ -717,12 +727,22 @@ async def _check_cell(
         diff = _changed_fields(before_row, after_row)
 
         if command == "pause":
-            assert set(diff) == {"runner_state", "pause_reason", "last_event_id"}, (where, diff)
+            assert set(diff) == {
+                "runner_state",
+                "pause_reason",
+                "last_event_id",
+                "last_public_id",
+            }, (where, diff)
             assert after_row["runner_state"] == "OPERATOR_PAUSED"
             assert after_row["pause_reason"] == "OPERATOR"
             assert after_row["last_event_id"] == before_row["last_event_id"] + 1
         elif command == "resume":
-            assert set(diff) == {"runner_state", "pause_reason", "last_event_id"}, (where, diff)
+            assert set(diff) == {
+                "runner_state",
+                "pause_reason",
+                "last_event_id",
+                "last_public_id",
+            }, (where, diff)
             assert after_row["runner_state"] == "RUNNING"
             assert after_row["pause_reason"] is None
             assert after_row["owner_epoch"] == epoch
@@ -734,6 +754,7 @@ async def _check_cell(
                 "stop_reason",
                 "finished_at",
                 "last_event_id",
+                "last_public_id",
             }, (where, diff)
             assert after_row["runner_state"] == "CANCELLED"
             assert after_row["stop_reason"] == "CANCELLED"
@@ -744,7 +765,7 @@ async def _check_cell(
             assert after_row["speed"] == before_row["speed"]
             assert after_row["started_at"] == before_row["started_at"]
         elif command == "speed":
-            assert set(diff) == {"speed", "last_event_id"}, (where, diff)
+            assert set(diff) == {"speed", "last_event_id", "last_public_id"}, (where, diff)
             assert _json_speed(after_row["speed"]) == target
             assert after_row["last_event_id"] == before_row["last_event_id"] + 1
 
@@ -2288,15 +2309,22 @@ def test_race_start_start_200(control_urls: DatabaseUrls) -> None:
                 assert _event_types(delta) == [
                     "SESSION_STARTED",
                     "TELEMETRY_RECEIVED",
+                    "ASSESSMENT_CHANGED",
                 ], (where, _event_types(delta))
-                _assert_event(delta[0], "SESSION_STARTED", 0, {"speed": SPEED}, where)
+                _assert_event(
+                    delta[0],
+                    "SESSION_STARTED",
+                    0,
+                    {"speed": SPEED, "engine_version": ENGINE_VERSION},
+                    where,
+                )
                 assert _event_types(_lifecycle(after["events"])) == [
                     "SESSION_CREATED",
                     "SESSION_STARTED",
                 ], (where, _event_types(after["events"]))
                 assert _terminal_events(after["events"]) == [], where
                 assert after["telemetry"] == 1, where
-                assert len(after["events"]) == 3, where
+                assert len(after["events"]) == 4, where
                 await _assert_tasks(supervisor, {session_id}, where)
 
                 # Clean up the RUNNING row so the next repetition starts with no task.
@@ -2367,7 +2395,13 @@ def test_race_resume_resume_200(control_urls: DatabaseUrls) -> None:
                     where,
                     _event_types(delta),
                 )
-                _assert_event(delta[0], "SESSION_RESUMED", 0, {"speed": SPEED}, where)
+                _assert_event(
+                    delta[0],
+                    "SESSION_RESUMED",
+                    0,
+                    {"speed": SPEED, "engine_version": ENGINE_VERSION},
+                    where,
+                )
                 assert _event_types(after["events"]).count("SESSION_RESUMED") == 1
                 assert _terminal_events(after["events"]) == [], where
                 assert after["telemetry"] == before["telemetry"] == 1, where
@@ -3472,6 +3506,7 @@ def test_an_old_epoch_command_waits_for_an_uncommitted_takeover_and_answers_503(
                 "pause_reason",
                 "owner_epoch",
                 "last_event_id",
+                "last_public_id",
             }, _changed_fields(before_runner, after_runner)
             assert after_runner["sim_ms"] == before_runner["sim_ms"], after_runner
             assert after_runner["speed"] == before_runner["speed"], after_runner

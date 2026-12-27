@@ -16,7 +16,7 @@ from .support import DatabaseUrls, connected
 
 pytestmark = pytest.mark.integration
 
-ALEMBIC_HEAD = "0003_runner_recovery"
+ALEMBIC_HEAD = "0004_diagnosis_events"
 
 
 def _run(coroutine):

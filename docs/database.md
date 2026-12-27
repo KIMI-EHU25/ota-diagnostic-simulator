@@ -515,3 +515,19 @@ they are part of the engine result and the recording, not a new database column 
 in this step. The low-rate pattern start is part of the diagnostic checkpoint memory
 (version 2); a version 1 checkpoint has no such field and is converted once by rebuilding
 the start from its stored reports.
+
+
+## Public event numbering and assessment storage (0004)
+
+Migration 0004 keeps `runner.session_events.event_id` internal and adds
+`public_id` (BIGINT, nullable for private events) plus `runner.runner_states.last_public_id`.
+A BEFORE INSERT trigger assigns the next public number from the session row lock;
+the writer never sets it. `runner.is_public_event(event_type, visibility)` is the
+single allowlist and `runner.public_payload` filters a public payload to its listed
+fields; STAGE_CHANGED and OWNER_CHANGED are never public. A partial unique index on
+`(session_id, public_id)` and CHECKs bound `last_public_id` to the highest public
+number and the public count. Existing rows are backfilled by internal order; the
+technician views expose the public number, the session's public cursor, and the
+vehicle code/profile. ASSESSMENT_CHANGED joins the event vocabulary and is written
+only when the stored assessment body changes. Migration 0004 cannot be downgraded:
+the public numbers are the stable reference; restore a backup.

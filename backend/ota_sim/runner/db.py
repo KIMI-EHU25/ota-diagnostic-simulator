@@ -47,13 +47,20 @@ async def app_transaction(pool: ApplicationPool) -> AsyncIterator[AsyncConnectio
 
 
 async def event_log_fits(conn: AsyncConnection, session_id: UUID, last_event_id: int) -> bool:
-    """True only when the runner cursor names the exact contiguous event log."""
+    """True only when the runner cursors name the exact contiguous event log.
+
+    The internal cursor must equal both the count and the highest ``event_id``.
+    The public numbering cursor ``last_public_id`` must equal the count and the
+    highest ``public_id`` of the public rows: a gap or a stale cursor is refused.
+    """
 
     row = (
         (
             await conn.execute(
                 text(
-                    "SELECT COALESCE(MAX(event_id), 0) AS max_id, COUNT(*) AS count "
+                    "SELECT COALESCE(MAX(event_id), 0) AS max_id, COUNT(*) AS count, "
+                    "COUNT(*) FILTER (WHERE public_id IS NOT NULL) AS public_count, "
+                    "COALESCE(MAX(public_id), 0) AS max_public_id "
                     "FROM runner.session_events WHERE session_id = :session_id"
                 ),
                 {"session_id": session_id},
@@ -62,9 +69,23 @@ async def event_log_fits(conn: AsyncConnection, session_id: UUID, last_event_id:
         .mappings()
         .one()
     )
+    last_public_id = (
+        await conn.execute(
+            text("SELECT last_public_id FROM runner.runner_states WHERE session_id = :session_id"),
+            {"session_id": session_id},
+        )
+    ).scalar_one_or_none()
+    if last_public_id is None:
+        return False
     maximum = int(row["max_id"])
     count = int(row["count"])
-    return maximum == last_event_id and count == maximum
+    public = int(last_public_id)
+    return (
+        maximum == last_event_id
+        and count == maximum
+        and int(row["public_count"]) == public
+        and int(row["max_public_id"]) == public
+    )
 
 
 def _exception_chain(error: BaseException) -> list[BaseException]:

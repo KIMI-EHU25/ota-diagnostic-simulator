@@ -827,8 +827,10 @@ def test_concurrent_session_creation_yields_unique_sessions_and_events(
 def _openapi_response_names(spec: dict[str, object]) -> set[str]:
     """Collect every response property name a technician route can expose.
 
-    Lab scenario paths are excluded: scenario configuration is Lab-only.  References are
-    followed through ``components.schemas`` (with a cycle guard), like a client would.
+    Lab scenario paths are excluded: scenario configuration is Lab-only. The evaluator
+    ground truth is excluded too: it is the one response that deliberately carries
+    private fields and is guarded by its own token. References are followed through
+    ``components.schemas`` (with a cycle guard), like a client would.
     """
 
     def names(node: object, seen: set[str]) -> set[str]:
@@ -858,7 +860,7 @@ def _openapi_response_names(spec: dict[str, object]) -> set[str]:
     paths = spec["paths"]
     assert isinstance(paths, dict)
     for path, operations in paths.items():
-        if "scenarios" in path:
+        if "scenarios" in path or "ground-truth" in path:
             continue
         for operation in operations.values():
             if not isinstance(operation, dict):

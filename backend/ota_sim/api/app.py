@@ -20,7 +20,16 @@ from fastapi import FastAPI, Query, Request
 from sqlalchemy.exc import DisconnectionError, InterfaceError, OperationalError
 
 from ota_sim import ENGINE_VERSION
-from ota_sim.api import lab_reads, pagination, readiness, schemas, technician_reads, writes
+from ota_sim.api import (
+    lab_reads,
+    pagination,
+    readiness,
+    schemas,
+    technician_reads,
+    technician_routes,
+    technician_views,
+    writes,
+)
 from ota_sim.api.errors import (
     COMMAND_RESULT_UNAVAILABLE_MESSAGE,
     MAX_REQUEST_BODY_BYTES,
@@ -180,10 +189,13 @@ def create_app(
 
     settings = settings or load_settings()
     runner = RunnerSupervisor(app_pool, technician_pool, limits=settings.limits)
+    technician_views.set_achieved_speed_provider(runner.achieved_speed)
+    streams = technician_routes.StreamRegistry(technician_pool)
 
     def session_out(row: dict[str, Any]) -> schemas.SessionOut:
         payload = dict(row)
         payload["requested_speed"] = row["speed"]
+        payload["event_numbering"] = "public-1"
         state = row["runner_state"]
         payload["achieved_speed"] = (
             runner.achieved_speed(UUID(str(row["id"]))) if state == "RUNNING" else None
@@ -257,9 +269,14 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         await runner.start()
+        restore_signals = technician_routes.install_signal_stop(streams)
         try:
             yield
         finally:
+            # On a signal the open streams were already ended; this also ends any
+            # stream that is still open when the lifespan shuts down normally.
+            streams.stop_all()
+            restore_signals()
             await runner.stop()
             await app_pool.dispose()
             await technician_pool.dispose()
@@ -275,6 +292,7 @@ def create_app(
     app.state.app_pool = app_pool
     app.state.technician_pool = technician_pool
     app.state.runner = runner
+    app.state.streams = streams
     install_exception_handlers(app)
     # Added first, so SafeApiMiddleware wraps it: the request ID and the envelope are
     # owned by SafeApiMiddleware, and the body limit covers every HTTP route.
@@ -599,6 +617,8 @@ def create_app(
             ConnectionLayerError,
         ):
             raise unavailable() from None
+
+    app.include_router(technician_routes.build_router(technician_pool, streams))
 
     return app
 

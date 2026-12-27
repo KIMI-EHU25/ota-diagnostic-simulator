@@ -1,9 +1,11 @@
 """Typed event payload registry and the append_event writer against PostgreSQL.
 
-The registry must give every one of the 17 database event types exactly one
-``extra=forbid`` payload model for schema version 1.  ``append_event`` validates the
-payload, assigns the next monotonic event id, advances the runner state cursor and
-never commits the caller's transaction.
+The registry must give every one of the 18 database event types exactly one
+``extra=forbid`` payload model for schema version 1; SESSION_STARTED and
+SESSION_RESUMED also have version 2 with the running engine version.  ``append_event``
+validates the payload, assigns the next monotonic internal event id, advances the
+runner state cursor and never commits the caller's transaction.  The public number is
+the BEFORE INSERT trigger's business and is not part of the append request.
 """
 
 from __future__ import annotations
@@ -39,12 +41,63 @@ def _finding_evidence(phase, *, threshold: str = "threshold"):
     )
 
 
+def _assessment_body() -> dict:
+    """A valid present assessment (the OTHER_STAGE situation at VERIFYING)."""
+
+    def check(code: str, result: str, reason_code: str, reason: str) -> dict:
+        return {
+            "code": code,
+            "result": result,
+            "reason_code": reason_code,
+            "reason": reason,
+            "window_start_sim_ms": None,
+            "required_ms": None,
+            "occurrence_id": None,
+        }
+
+    return {
+        "summary": "NORMAL_OPERATION",
+        "summary_detail": (
+            "Fresh evidence is sufficient and no supported abnormal observation is active."
+        ),
+        "summary_evidence_grade": "STRONG",
+        "assessment": "UNKNOWN",
+        "checks": [
+            check("TELEMETRY_STALE", "PASSED", "CONDITION_FALSE", "Reports arrive in time."),
+            check(
+                "EXCESSIVE_RETRIES", "PASSED", "CONDITION_FALSE", "At most five retries in 600 s."
+            ),
+            check(
+                "DOWNLOAD_STALLED",
+                "NOT_APPLICABLE",
+                "OTHER_STAGE",
+                "This check belongs to the download, not to VERIFYING.",
+            ),
+            check(
+                "NETWORK_THROUGHPUT_LOW",
+                "NOT_APPLICABLE",
+                "OTHER_STAGE",
+                "This check belongs to the download, not to VERIFYING.",
+            ),
+            check(
+                "PROGRESS_REPORTING_MISMATCH",
+                "NOT_APPLICABLE",
+                "OTHER_STAGE",
+                "This check belongs to the download, not to VERIFYING.",
+            ),
+            check("COVERAGE", "NO_MONITOR", "STAGE_WITHOUT_RULE", "No rule watches the stage."),
+        ],
+        "suspended": [],
+    }
+
+
 def _valid_payloads(vehicle_id: uuid.UUID) -> dict:
     """One valid registered payload instance for every EventType."""
 
     from ota_sim.diagnostics.contracts import DiagnosticEventType, FindingStatus
     from ota_sim.observation.contracts import OtaStage
     from ota_sim.persistence.events import (
+        AssessmentChangedPayload,
         EventType,
         FindingEndedUnresolvedPayload,
         FindingOpenedPayload,
@@ -120,6 +173,7 @@ def _valid_payloads(vehicle_id: uuid.UUID) -> dict:
             FindingStatus.ENDED_UNRESOLVED,
             DiagnosticEventType.FINDING_ENDED_UNRESOLVED,
         ),
+        EventType.ASSESSMENT_CHANGED: AssessmentChangedPayload.model_validate(_assessment_body()),
     }
     assert set(payloads) == set(EventType)
     return payloads
@@ -175,7 +229,7 @@ def test_registry_has_one_forbid_payload_model_per_event_type_and_covers_dat02_k
     )
 
     expected = {event_type.value for event_type in EventType}
-    assert len(EventType) == 17
+    assert len(EventType) == 18
 
     async def database_event_types() -> set[str]:
         async with connected(db_urls.owner_dsn) as connection:
@@ -188,10 +242,16 @@ def test_registry_has_one_forbid_payload_model_per_event_type_and_covers_dat02_k
 
     assert _run(database_event_types()) == expected
 
-    # One registered model for every (EventType, schema_version=1) and nothing else.
-    assert set(EVENT_SPECS) == {(event_type, 1) for event_type in EventType}
-    assert len(EVENT_SPECS) == 17
-    assert {spec.schema_version for spec in EVENT_SPECS.values()} == {1}
+    # One registered model for every (EventType, schema_version=1), plus version 2 of
+    # the two lifecycle events that now carry the running engine version.
+    expected_specs = {(event_type, 1) for event_type in EventType}
+    expected_specs |= {
+        (EventType.SESSION_STARTED, 2),
+        (EventType.SESSION_RESUMED, 2),
+    }
+    assert set(EVENT_SPECS) == expected_specs
+    assert len(EVENT_SPECS) == 20
+    assert {spec.schema_version for spec in EVENT_SPECS.values()} == {1, 2}
 
     models = []
     for event_type in EventType:
@@ -209,7 +269,17 @@ def test_registry_has_one_forbid_payload_model_per_event_type_and_covers_dat02_k
         assert payload_model_for(event_type) is spec.payload_model
         assert payload_model_for(event_type, 1) is spec.payload_model
         models.append(spec.payload_model)
-    assert len(set(models)) == 17
+    assert len(set(models)) == 18
+
+    for event_type in (EventType.SESSION_STARTED, EventType.SESSION_RESUMED):
+        spec = event_spec(event_type, 2)
+        assert spec.event_type is event_type
+        assert spec.schema_version == 2
+        assert spec.payload_model.EVENT_TYPE is event_type
+        assert spec.payload_model.SCHEMA_VERSION == 2
+        assert spec.payload_model.model_config.get("extra") == "forbid"
+        assert spec.default_visibility is EventVisibility.ADMIN
+        assert "engine_version" in spec.payload_model.model_fields
 
     # DAT-02 kinds are all represented by at least one event type.
     kinds = {
@@ -226,6 +296,7 @@ def test_registry_has_one_forbid_payload_model_per_event_type_and_covers_dat02_k
         "transition": {"STAGE_CHANGED"},
         "diagnosis": {"FINDING_OPENED", "FINDING_SUSPENDED", "FINDING_RESUMED"},
         "resolution": {"FINDING_RECOVERED", "FINDING_ENDED_UNRESOLVED"},
+        "assessment": {"ASSESSMENT_CHANGED"},
         "restart": {"RESTART_PAUSED"},
         "administration": {"OWNER_CHANGED", "RESOURCE_LIMIT"},
     }
@@ -241,6 +312,7 @@ def test_registry_has_one_forbid_payload_model_per_event_type_and_covers_dat02_k
         lambda: event_spec("SESSION_CREATED", 2),
         lambda: event_spec("SESSION_CREATED", 0),
         lambda: payload_model_for("STAGE_CHANGED", 2),
+        lambda: event_spec("SESSION_STARTED", 3),
     ):
         with pytest.raises(EventVersionMismatch):
             call()
@@ -258,6 +330,72 @@ def test_every_registered_payload_model_validates_a_sample_and_forbids_extra_fie
         assert model.model_validate(dumped) == sample
         with pytest.raises(ValidationError):
             model.model_validate({**dumped, "unexpected_extra": "value"})
+
+
+def test_started_and_resumed_v2_require_engine_version_and_v1_stays_readable() -> None:
+    from ota_sim.persistence.events import (
+        EventType,
+        SessionResumedPayload,
+        SessionResumedPayloadV2,
+        SessionStartedPayload,
+        SessionStartedPayloadV2,
+        payload_model_for,
+    )
+
+    for version1, version2, event_type in (
+        (SessionStartedPayload, SessionStartedPayloadV2, EventType.SESSION_STARTED),
+        (SessionResumedPayload, SessionResumedPayloadV2, EventType.SESSION_RESUMED),
+    ):
+        old = version1(speed=60)
+        assert old.model_dump(mode="json") == {"speed": 60}
+        assert payload_model_for(event_type) is version1
+        assert payload_model_for(event_type, 1) is version1
+        assert payload_model_for(event_type, 2) is version2
+        new = version2(speed="instant", engine_version="0.2.0")
+        assert new.model_dump(mode="json") == {
+            "speed": "instant",
+            "engine_version": "0.2.0",
+        }
+        assert version2.model_validate(new.model_dump(mode="json")) == new
+        with pytest.raises(ValidationError):
+            version2(speed=60)
+        with pytest.raises(ValidationError):
+            version2(speed=60, engine_version="")
+        with pytest.raises(ValidationError):
+            version2(speed=60, engine_version="not a version")
+        with pytest.raises(ValidationError):
+            version2(speed=60, engine_version="0.2.0", extra="x")
+
+
+def test_append_event_stores_a_v2_started_payload_and_the_trigger_numbers_it(
+    created_session: dict, db_urls: DatabaseUrls
+) -> None:
+    from ota_sim.persistence.events import SessionStartedPayloadV2, append_event
+
+    session_id = uuid.UUID(created_session["id"])
+    pool = _app_pool(db_urls)
+
+    async def scenario():
+        try:
+            async with pool.begin() as connection:
+                record = await append_event(
+                    connection,
+                    session_id,
+                    SessionStartedPayloadV2(speed=5, engine_version="0.2.0"),
+                    sim_ms=0,
+                )
+            stored, last_event_id = await _stored_events(db_urls, session_id)
+            return record, stored, last_event_id
+        finally:
+            await pool.dispose()
+
+    record, stored, last_event_id = _run(scenario())
+    assert record.event_id == 2
+    assert record.public_id == 2
+    assert record.schema_version == 2
+    assert stored[1]["schema_version"] == 2
+    assert json.loads(stored[1]["payload"]) == {"speed": 5, "engine_version": "0.2.0"}
+    assert last_event_id == 2
 
 
 FINDING_CASES = [
@@ -550,7 +688,7 @@ def test_append_event_rejects_mismatches_unknown_types_visibility_and_extra_fiel
                 session_id,
                 {"speed": 5},
                 event_type="SESSION_STARTED",
-                schema_version=2,
+                schema_version=3,
             ),
             EventVersionMismatch,
         ),
@@ -735,7 +873,7 @@ def test_every_registered_event_type_can_be_appended_with_its_default_or_named_v
     vehicle_id = uuid.UUID(created_session["vehicle_id"])
     samples = _valid_payloads(vehicle_id)
     # These two types may be PRIVATE, so the writer has no default for them: the caller
-    # names a visibility. The other fifteen keep their natural default.
+    # names a visibility. The other sixteen keep their natural default.
     named = {
         EventType.OWNER_CHANGED: EventVisibility.PRIVATE,
         EventType.STAGE_CHANGED: EventVisibility.OBSERVED,
@@ -775,8 +913,8 @@ def test_every_registered_event_type_can_be_appended_with_its_default_or_named_v
             await pool.dispose()
 
     records, stored, last_event_id = _run(scenario())
-    assert len(records) == 17
-    assert [record.event_id for record in records] == list(range(2, 19))
+    assert len(records) == 18
+    assert [record.event_id for record in records] == list(range(2, 20))
     for offset, (event_type, record) in enumerate(zip(EventType, records, strict=True)):
         assert record.event_type is event_type
         assert record.visibility is chosen_visibility(event_type)
@@ -784,15 +922,15 @@ def test_every_registered_event_type_can_be_appended_with_its_default_or_named_v
         assert record.sim_ms == 20 + offset * 10
         assert record.payload == samples[event_type].model_dump(mode="json")
 
-    assert [row["event_id"] for row in stored] == list(range(1, 19))
+    assert [row["event_id"] for row in stored] == list(range(1, 20))
     assert [row["event_type"] for row in stored[1:]] == [
         event_type.value for event_type in EventType
     ]
     assert [row["visibility"] for row in stored[1:]] == [
         chosen_visibility(event_type).value for event_type in EventType
     ]
-    assert [row["sim_ms"] for row in stored[1:]] == [20 + offset * 10 for offset in range(17)]
+    assert [row["sim_ms"] for row in stored[1:]] == [20 + offset * 10 for offset in range(18)]
     assert all(row["schema_version"] == 1 for row in stored)
     for event_type, row in zip(EventType, stored[1:], strict=True):
         assert json.loads(row["payload"]) == samples[event_type].model_dump(mode="json")
-    assert last_event_id == 18
+    assert last_event_id == 19

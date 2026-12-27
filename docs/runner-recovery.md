@@ -315,3 +315,16 @@ new sessions use 1.1.0. Diagnostic checkpoint memory version 2 remembers the low
 pattern start; a version 1 checkpoint is converted once from the stored delivered reports,
 so a restart in the middle of the pattern gives the same checks and assessment. The
 assessment is derived only from the checks of the present second.
+
+
+## Public numbers and the assessment event in recovery
+
+On restart the runtime reads the last stored ASSESSMENT_CHANGED body, verifies the
+public numbering (`last_public_id` equals both the public count and the highest
+public id), and continues without writing a duplicate assessment event. Commands and
+restart pauses write no assessment. ASSESSMENT_CHANGED is written in the same tick
+transaction after finding events and before SESSION_FINISHED, and counts in the
+event-row limit. SESSION_STARTED and SESSION_RESUMED carry schema version 2 with the
+engine version; older version 1 events remain readable. A version 1 diagnostic
+checkpoint is compared in its own form (version 1, no low-pattern start) and resumes;
+a damaged checkpoint is still refused.

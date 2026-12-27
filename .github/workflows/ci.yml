@@ -60,9 +60,11 @@ env:
     backend/tests/integration/test_runner_db.py
     backend/tests/integration/test_zz_log_hygiene.py
   BACKEND_INTEGRATION_2_FILES: >-
+    backend/tests/integration/test_assessment_events.py
     backend/tests/integration/test_constraints.py
     backend/tests/integration/test_events.py
     backend/tests/integration/test_privileges.py
+    backend/tests/integration/test_public_numbering.py
     backend/tests/integration/test_readiness.py
     backend/tests/integration/test_runner_api.py
     backend/tests/integration/test_runner_e2e.py
@@ -70,6 +72,7 @@ env:
     backend/tests/integration/test_runner_schema.py
     backend/tests/integration/test_schema.py
     backend/tests/integration/test_security_regressions.py
+    backend/tests/integration/test_technician_api.py
   BACKEND_INTEGRATION_3_FILES: >-
     backend/tests/integration/test_runner_controls.py
     backend/tests/integration/test_runner_limits.py

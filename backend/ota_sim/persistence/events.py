@@ -4,8 +4,12 @@ Every event type has one Pydantic payload model per schema version, all with
 ``extra="forbid"``. A model also declares which visibility it may be written with.
 :func:`append_event` is the only writer: it validates the payload against the
 (type, version) registry, refuses a mismatched type or visibility, assigns the next
-monotonic ``event_id`` for the session and inserts inside the caller's transaction.
-It never commits and never advances the caller's transaction.
+monotonic internal ``event_id`` for the session and inserts inside the caller's
+transaction. It never commits and never advances the caller's transaction.
+
+The public number a technician reads is never set here: a database trigger in
+revision 0004 assigns ``public_id`` from ``runner.runner_states.last_public_id``
+for the rows the allowlist makes public. ``event_id`` stays the internal number.
 """
 
 from __future__ import annotations
@@ -23,7 +27,16 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from ota_sim.composition.headless import ObservedOutcome
-from ota_sim.diagnostics.contracts import DiagnosticEventType, FindingEvidence, FindingStatus
+from ota_sim.diagnostics.contracts import (
+    Assessment,
+    AssessmentBody,
+    Check,
+    DiagnosticEventType,
+    EvidenceGrade,
+    FindingEvidence,
+    FindingStatus,
+    SummaryCode,
+)
 from ota_sim.observation.contracts import (
     MAX_SEQUENCE,
     MAX_TIME_MS,
@@ -56,6 +69,7 @@ class EventType(StrEnum):
     FINDING_RESUMED = "FINDING_RESUMED"
     FINDING_RECOVERED = "FINDING_RECOVERED"
     FINDING_ENDED_UNRESOLVED = "FINDING_ENDED_UNRESOLVED"
+    ASSESSMENT_CHANGED = "ASSESSMENT_CHANGED"
 
 
 class EventVisibility(StrEnum):
@@ -146,6 +160,28 @@ class SessionResumedPayload(EventPayload):
     DEFAULT_VISIBILITY: ClassVar[EventVisibility] = EventVisibility.ADMIN
 
     speed: PlaybackSpeed = 1
+
+
+class SessionStartedPayloadV2(EventPayload):
+    """SESSION_STARTED schema version 2: the payload names the engine that ran it."""
+
+    EVENT_TYPE: ClassVar[EventType] = EventType.SESSION_STARTED
+    SCHEMA_VERSION: ClassVar[int] = 2
+    DEFAULT_VISIBILITY: ClassVar[EventVisibility] = EventVisibility.ADMIN
+
+    speed: PlaybackSpeed = 1
+    engine_version: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+class SessionResumedPayloadV2(EventPayload):
+    """SESSION_RESUMED schema version 2: the payload names the engine that ran it."""
+
+    EVENT_TYPE: ClassVar[EventType] = EventType.SESSION_RESUMED
+    SCHEMA_VERSION: ClassVar[int] = 2
+    DEFAULT_VISIBILITY: ClassVar[EventVisibility] = EventVisibility.ADMIN
+
+    speed: PlaybackSpeed = 1
+    engine_version: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 class SessionFinishedPayload(EventPayload):
@@ -315,6 +351,29 @@ class FindingEndedUnresolvedPayload(_FindingEventPayload):
     EXPECTED_PHASE: ClassVar[DiagnosticEventType] = DiagnosticEventType.FINDING_ENDED_UNRESOLVED
 
 
+class AssessmentChangedPayload(EventPayload):
+    """Payload of ``ASSESSMENT_CHANGED``: the present assessment, with no running number.
+
+    The writer validates the same decision table the read models enforce, so a body
+    that could not be published cannot be stored either.
+    """
+
+    EVENT_TYPE: ClassVar[EventType] = EventType.ASSESSMENT_CHANGED
+    DEFAULT_VISIBILITY: ClassVar[EventVisibility] = EventVisibility.OBSERVED
+
+    summary: SummaryCode
+    summary_detail: str = Field(min_length=1, max_length=600)
+    summary_evidence_grade: EvidenceGrade
+    assessment: Assessment
+    checks: tuple[Check, ...] = Field(min_length=5, max_length=6)
+    suspended: tuple[str, ...]
+
+    @model_validator(mode="after")
+    def validate_assessment(self) -> Self:
+        AssessmentBody.model_validate(self.model_dump())
+        return self
+
+
 @dataclass(frozen=True, slots=True)
 class EventSpec:
     """One registered (event type, schema version) payload model.
@@ -333,8 +392,10 @@ class EventSpec:
 _PAYLOAD_MODELS: tuple[type[EventPayload], ...] = (
     SessionCreatedPayload,
     SessionStartedPayload,
+    SessionStartedPayloadV2,
     SessionPausedPayload,
     SessionResumedPayload,
+    SessionResumedPayloadV2,
     SessionFinishedPayload,
     SessionCancelledPayload,
     RestartPausedPayload,
@@ -348,6 +409,7 @@ _PAYLOAD_MODELS: tuple[type[EventPayload], ...] = (
     FindingResumedPayload,
     FindingRecoveredPayload,
     FindingEndedUnresolvedPayload,
+    AssessmentChangedPayload,
 )
 
 
@@ -428,6 +490,7 @@ class EventRecord:
 
     session_id: UUID
     event_id: int
+    public_id: int | None
     sim_ms: int
     recorded_at: datetime
     event_type: EventType
@@ -571,7 +634,7 @@ async def append_event(
                     "schema_version, payload) "
                     "VALUES (:session_id, :event_id, :sim_ms, :event_type, :visibility, "
                     ":schema_version, CAST(:payload AS jsonb)) "
-                    "RETURNING event_id, recorded_at"
+                    "RETURNING event_id, public_id, recorded_at"
                 ),
                 {
                     "session_id": session_id,
@@ -591,6 +654,7 @@ async def append_event(
     return EventRecord(
         session_id=session_id,
         event_id=int(row["event_id"]),
+        public_id=int(row["public_id"]) if row["public_id"] is not None else None,
         sim_ms=sim_ms,
         recorded_at=row["recorded_at"],
         event_type=spec.event_type,

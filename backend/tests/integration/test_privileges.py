@@ -393,6 +393,71 @@ def test_views_are_security_barrier_views_owned_by_the_owner(db_urls: DatabaseUr
         assert "security_barrier=true" in row["reloptions"], row["reloptions"]
 
 
+EXPECTED_FUNCTION_EXECUTE = {
+    "runner.assign_public_id": {"ota_app"},
+    "runner.is_public_event": {"ota_app"},
+    "runner.public_payload": {"ota_app", "ota_technician"},
+}
+
+
+def test_function_execute_privileges_are_exactly_the_public_numbering_helpers(
+    db_urls: DatabaseUrls,
+) -> None:
+    async def scenario() -> tuple[dict[str, set[str]], set[str], list[tuple[str, int]]]:
+        async with connected(db_urls.admin_dsn) as connection:
+            rows = await connection.fetch(
+                """
+                SELECT n.nspname || '.' || p.proname AS name,
+                       pg_get_userbyid(p.proowner) AS owner,
+                       has_function_privilege('ota_app', p.oid, 'EXECUTE')
+                           AS app_execute,
+                       has_function_privilege('ota_technician', p.oid, 'EXECUTE')
+                           AS technician_execute,
+                       (
+                           SELECT count(*)
+                           FROM aclexplode(
+                               coalesce(p.proacl, acldefault('f', p.proowner))
+                           ) AS a
+                           WHERE a.grantee = 0
+                       ) AS public_execute_grants
+                FROM pg_proc AS p
+                JOIN pg_namespace AS n ON n.oid = p.pronamespace
+                WHERE n.nspname = ANY($1::text[])
+                """,
+                [*SCHEMAS, "public"],
+            )
+        owners: set[str] = set()
+        actual: dict[str, set[str]] = {}
+        public_grants: list[tuple[str, int]] = []
+        for row in rows:
+            owners.add(str(row["owner"]))
+            granted = {
+                role
+                for role, allowed in (
+                    (APP_ROLE, row["app_execute"]),
+                    (TECHNICIAN_ROLE, row["technician_execute"]),
+                )
+                if allowed
+            }
+            actual[str(row["name"])] = granted
+            if row["public_execute_grants"]:
+                public_grants.append((str(row["name"]), int(row["public_execute_grants"])))
+        return actual, owners, public_grants
+
+    actual, owners, public_grants = _run(scenario())
+    assert actual == EXPECTED_FUNCTION_EXECUTE, {
+        "missing": sorted(set(EXPECTED_FUNCTION_EXECUTE) - set(actual)),
+        "extra": sorted(set(actual) - set(EXPECTED_FUNCTION_EXECUTE)),
+        "changed": {
+            name: sorted(actual[name] ^ EXPECTED_FUNCTION_EXECUTE[name])
+            for name in set(actual) & set(EXPECTED_FUNCTION_EXECUTE)
+            if actual[name] != EXPECTED_FUNCTION_EXECUTE[name]
+        },
+    }
+    assert owners == {OWNER_ROLE}, owners
+    assert public_grants == [], f"PUBLIC holds function EXECUTE: {public_grants}"
+
+
 def test_technician_is_refused_on_every_private_runner_observed_table(
     db_urls: DatabaseUrls,
 ) -> None:

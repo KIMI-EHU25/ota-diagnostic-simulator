@@ -1,4 +1,4 @@
-"""Schema, column, key, index and seed assertions for the first migration."""
+"""Schema, column, key, index, trigger, function and seed assertions for the schema."""
 
 from __future__ import annotations
 
@@ -80,6 +80,7 @@ EXPECTED_COLUMNS: dict[str, dict[str, tuple[str, bool]]] = {
         "owner_epoch": ("bigint", False),
         "started_at": ("timestamptz", True),
         "finished_at": ("timestamptz", True),
+        "last_public_id": ("bigint", False),
     },
     "runner.session_events": {
         "session_id": ("uuid", False),
@@ -90,6 +91,7 @@ EXPECTED_COLUMNS: dict[str, dict[str, tuple[str, bool]]] = {
         "visibility": ("text", False),
         "schema_version": ("integer", False),
         "payload": ("jsonb", False),
+        "public_id": ("bigint", True),
     },
     "runner.runner_ownership": {
         "singleton": ("boolean", False),
@@ -215,6 +217,8 @@ EXPECTED_VIEWS: dict[str, list[str]] = {
         "created_at",
         "started_at",
         "finished_at",
+        "synthetic_code",
+        "vehicle_profile",
     ],
     "technician.telemetry_samples": [
         "session_id",
@@ -381,6 +385,15 @@ EXPECTED_INDEXES = {
     "runner.session_events_pkey": (
         "CREATE UNIQUE INDEX session_events_pkey ON runner.session_events "
         "USING btree (session_id, event_id)"
+    ),
+    "runner.uq_session_events_public": (
+        "CREATE UNIQUE INDEX uq_session_events_public ON runner.session_events "
+        "USING btree (session_id, public_id) WHERE (public_id IS NOT NULL)"
+    ),
+    "runner.ix_session_events_assessment": (
+        "CREATE INDEX ix_session_events_assessment ON runner.session_events "
+        "USING btree (session_id, public_id DESC) "
+        "WHERE (event_type = 'ASSESSMENT_CHANGED'::text)"
     ),
     "runner.ix_update_sessions_created_at_id": (
         "CREATE INDEX ix_update_sessions_created_at_id ON runner.update_sessions "
@@ -899,7 +912,7 @@ def test_alembic_version_is_in_runner_at_the_single_script_head(db_urls: Databas
 
     config = Config(str(support.REPO_ROOT / "alembic.ini"))
     heads = ScriptDirectory.from_config(config).get_heads()
-    assert len(heads) == 1 and heads[0] == "0003_runner_recovery", heads
+    assert len(heads) == 1 and heads[0] == "0004_diagnosis_events", heads
 
     async def scenario() -> list[str]:
         async with connected(db_urls.admin_dsn) as connection:
@@ -911,8 +924,20 @@ def test_alembic_version_is_in_runner_at_the_single_script_head(db_urls: Databas
     assert _run(scenario()) == heads
 
 
-def test_no_user_triggers_or_security_definer_functions_exist(db_urls: DatabaseUrls) -> None:
-    async def scenario() -> tuple[list[str], list[str]]:
+EXPECTED_TRIGGERS = {
+    "session_events_public_id on runner.session_events",
+}
+EXPECTED_FUNCTIONS = {
+    "runner.assign_public_id",
+    "runner.is_public_event",
+    "runner.public_payload",
+}
+
+
+def test_user_triggers_and_functions_are_exactly_the_public_numbering_helpers(
+    db_urls: DatabaseUrls,
+) -> None:
+    async def scenario() -> tuple[list[str], list[str], list[str]]:
         async with connected(db_urls.admin_dsn) as connection:
             triggers = await connection.fetch(
                 """
@@ -920,6 +945,15 @@ def test_no_user_triggers_or_security_definer_functions_exist(db_urls: DatabaseU
                 FROM pg_trigger
                 WHERE NOT tgisinternal
                 """
+            )
+            functions = await connection.fetch(
+                """
+                SELECT n.nspname || '.' || p.proname AS function_name
+                FROM pg_proc AS p
+                JOIN pg_namespace AS n ON n.oid = p.pronamespace
+                WHERE n.nspname = ANY($1::text[])
+                """,
+                [*SCHEMAS, "public"],
             )
             definer_functions = await connection.fetch(
                 """
@@ -933,9 +967,11 @@ def test_no_user_triggers_or_security_definer_functions_exist(db_urls: DatabaseU
             )
             return (
                 [row["trigger_name"] for row in triggers],
+                [row["function_name"] for row in functions],
                 [row["function_name"] for row in definer_functions],
             )
 
-    triggers, definer_functions = _run(scenario())
-    assert not triggers, triggers
+    triggers, functions, definer_functions = _run(scenario())
+    assert set(triggers) == EXPECTED_TRIGGERS, triggers
+    assert set(functions) == EXPECTED_FUNCTIONS, functions
     assert not definer_functions, definer_functions

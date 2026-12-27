@@ -246,7 +246,13 @@ def test_event_constraints_reject_every_invalid_row(db_urls: DatabaseUrls) -> No
             results["good"] = await _attempt(connection, sql, *_event(session_id, 1))
             results["duplicate"] = await _attempt(connection, sql, *_event(session_id, 1))
             results["zero_id"] = await _attempt(connection, sql, *_event(session_id, 0))
-            results["foreign_session"] = await _attempt(connection, sql, *_event(uuid.uuid4(), 90))
+            # A non-public event has no public_id to allocate from a foreign session row:
+            # the foreign key is the constraint that must refuse it.
+            results["foreign_session"] = await _attempt(
+                connection,
+                sql,
+                *_event(uuid.uuid4(), 90, event_type="STAGE_CHANGED"),
+            )
             results["bad_visibility"] = await _attempt(
                 connection, sql, *_event(session_id, 91, visibility="OTHER")
             )
@@ -264,6 +270,34 @@ def test_event_constraints_reject_every_invalid_row(db_urls: DatabaseUrls) -> No
                 sql,
                 *_event(session_id, 95, payload=json.dumps({"x": "y" * 17000})),
             )
+            results["assessment_changed"] = await _attempt(
+                connection,
+                sql,
+                *_event(
+                    session_id,
+                    96,
+                    event_type="ASSESSMENT_CHANGED",
+                    visibility="OBSERVED",
+                    payload=json.dumps({"summary": "s"}),
+                ),
+            )
+            results["private_stage_changed"] = await _attempt(
+                connection,
+                sql,
+                *_event(session_id, 97, event_type="STAGE_CHANGED"),
+            )
+            results["public_id_cleared"] = await _attempt(
+                connection,
+                "UPDATE runner.session_events SET public_id = NULL "
+                "WHERE session_id = $1 AND public_id IS NOT NULL",
+                session_id,
+            )
+            results["public_id_on_non_public"] = await _attempt(
+                connection,
+                "UPDATE runner.session_events SET public_id = 99 "
+                "WHERE session_id = $1 AND event_type = 'STAGE_CHANGED'",
+                session_id,
+            )
             return results
 
     results = _run(scenario())
@@ -277,6 +311,10 @@ def test_event_constraints_reject_every_invalid_row(db_urls: DatabaseUrls) -> No
         "negative_sim_ms": "CheckViolationError",
         "array_payload": "CheckViolationError",
         "huge_payload": "CheckViolationError",
+        "assessment_changed": None,
+        "private_stage_changed": None,
+        "public_id_cleared": "CheckViolationError",
+        "public_id_on_non_public": "CheckViolationError",
     }, results
 
 

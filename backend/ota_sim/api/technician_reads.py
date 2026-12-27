@@ -26,7 +26,7 @@ _VEHICLE_COLUMNS = "id, synthetic_code, profile, last_confirmed_version, created
 _SESSION_COLUMNS = (
     "id, vehicle_id, starting_version, target_version, runner_state, pause_reason, speed, "
     "sim_ms, last_event_id, observed_outcome, duplicate_count, late_count, policy_hash, "
-    "engine_version, created_at, started_at, finished_at"
+    "engine_version, created_at, started_at, finished_at, synthetic_code, vehicle_profile"
 )
 
 

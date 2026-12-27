@@ -34,6 +34,7 @@ import httpx
 import pytest
 from sqlalchemy import text
 
+from ota_sim import ENGINE_VERSION
 from ota_sim.api import writes
 from ota_sim.persistence.events import (
     EventType,
@@ -71,8 +72,11 @@ STARTING_VERSION = "SYN-1.4.0"
 TARGET_VERSION = "SYN-1.5.0"
 VEHICLE_PROFILE = "synthetic-sedan-lr-v1"
 EVENT_LIMIT = 10
-# The healthy case writes SESSION_STARTED and one t=0 TELEMETRY_RECEIVED when started.
-START_EVENTS = 2
+# The healthy case writes SESSION_STARTED, the t=0 telemetry and the first assessment.
+START_EVENTS = 3
+# Natural healthy runs write ASSESSMENT_CHANGED events; the tick-boundary tests use a
+# larger budget so the same simulated seconds sit at N-3, N-2 and N-1 as before.
+TICK_LIMIT = 13
 
 ACTION_STORED = (
     "No session is deleted automatically; remove sessions or raise the configured limit."
@@ -96,6 +100,7 @@ ALLOWED_ADMIN_KINDS = frozenset(
 OBSERVED_KINDS = frozenset(
     {
         "TELEMETRY_RECEIVED",
+        "ASSESSMENT_CHANGED",
         "FINDING_OPENED",
         "FINDING_SUSPENDED",
         "FINDING_RESUMED",
@@ -111,6 +116,7 @@ LIMIT_ENV_DEFAULTS = {
     "OTA_MAX_EVENT_ROWS": "100000",
 }
 BUDGET = Limits(max_event_rows=EVENT_LIMIT)
+TICK_BUDGET = Limits(max_event_rows=TICK_LIMIT)
 FAILURE_TEXT = "ota_limits_test injected event failure"
 HIDDEN_ADMIN_EPOCH = 918_273_645
 HIDDEN_PRIVATE_EPOCH = 827_364_519
@@ -517,11 +523,12 @@ def _assert_event(
     sim_ms: int,
     payload: Mapping[str, Any],
     visibility: str = "ADMIN",
+    schema_version: int = 1,
 ) -> None:
     assert event["event_id"] == event_id, event
     assert event["event_type"] == event_type, event
     assert event["visibility"] == visibility, event
-    assert event["schema_version"] == 1, event
+    assert event["schema_version"] == schema_version, event
     assert event["sim_ms"] == sim_ms, event
     assert event["payload"] == dict(payload), event
     _assert_recorded_at_is_utc(event)
@@ -618,12 +625,12 @@ def test_telemetry_limit_one_below_executes_the_sample_and_stays_alive(
             before = await _read_session(pool, session_id)
             assert len(before["telemetry"]) == 3 == limits.max_telemetry_samples - 1
             assert before["runner"]["sim_ms"] == 9_000
-            assert before["runner"]["last_event_id"] == 7
+            assert before["runner"]["last_event_id"] == 10
             assert before["runner"]["runner_state"] == "RUNNING"
 
             written = await commit_next_tick(pool, runtime, limits=limits)
             assert written.finished is False
-            assert written.last_event_id == 8
+            assert written.last_event_id == 11
 
             after = await _read_session(pool, session_id)
             # The tick whose sample is within the budget executed: clock, sample and
@@ -632,7 +639,7 @@ def test_telemetry_limit_one_below_executes_the_sample_and_stays_alive(
             assert after["runner"]["sim_ms"] == 10_000
             assert after["runner"]["runner_state"] == "RUNNING"
             assert after["runner"]["stop_reason"] is None
-            assert after["runner"]["last_event_id"] == 8
+            assert after["runner"]["last_event_id"] == 11
             assert _event_types(after["events"]) == [
                 *_event_types(before["events"]),
                 "TELEMETRY_RECEIVED",
@@ -667,12 +674,12 @@ def test_telemetry_limit_at_the_limit_rejects_the_next_sample_without_running_th
             before = await _read_session(pool, session_id)
             assert len(before["telemetry"]) == 4 == limits.max_telemetry_samples
             assert before["runner"]["sim_ms"] == 14_000
-            assert before["runner"]["last_event_id"] == 8
+            assert before["runner"]["last_event_id"] == 11
             assert before["runner"]["runner_state"] == "RUNNING"
 
             written = await commit_next_tick(pool, runtime, limits=limits)
             assert written.finished is True
-            assert written.last_event_id == 9
+            assert written.last_event_id == 12
 
             after = await _read_session(pool, session_id)
             # The tick that would store sample 5 was not executed at all: no clock, no
@@ -688,17 +695,17 @@ def test_telemetry_limit_at_the_limit_rejects_the_next_sample_without_running_th
             assert after["vehicle"] == before["vehicle"]
             assert after["session"] == before["session"]
             # Exactly one reserved event was appended, at last + 1.
-            assert after["runner"]["last_event_id"] == before["runner"]["last_event_id"] + 1 == 9
+            assert after["runner"]["last_event_id"] == before["runner"]["last_event_id"] + 1 == 12
             assert _event_types(after["events"]) == [
                 *_event_types(before["events"]),
                 "RESOURCE_LIMIT",
             ]
             _assert_prefix_unchanged(before, after)
             _assert_contiguous_event_ids(after["events"])
-            _assert_finished_by_limit(after["runner"], last_event_id=9, sim_ms=14_000)
+            _assert_finished_by_limit(after["runner"], last_event_id=12, sim_ms=14_000)
             _assert_resource_limit_event(
                 after["events"][-1],
-                event_id=9,
+                event_id=12,
                 sim_ms=14_000,
                 resource="telemetry_samples",
                 limit=4,
@@ -747,17 +754,17 @@ def test_telemetry_limit_above_the_stored_count_ends_at_the_next_tick_without_de
             assert after["checkpoint"] == before["checkpoint"]
             assert after["truth"] == before["truth"]
             assert after["vehicle"] == before["vehicle"]
-            assert after["runner"]["last_event_id"] == before["runner"]["last_event_id"] + 1 == 9
+            assert after["runner"]["last_event_id"] == before["runner"]["last_event_id"] + 1 == 12
             assert _event_types(after["events"]) == [
                 *_event_types(before["events"]),
                 "RESOURCE_LIMIT",
             ]
             _assert_prefix_unchanged(before, after)
             _assert_contiguous_event_ids(after["events"])
-            _assert_finished_by_limit(after["runner"], last_event_id=9, sim_ms=14_000)
+            _assert_finished_by_limit(after["runner"], last_event_id=12, sim_ms=14_000)
             _assert_resource_limit_event(
                 after["events"][-1],
-                event_id=9,
+                event_id=12,
                 sim_ms=14_000,
                 resource="telemetry_samples",
                 limit=3,
@@ -821,14 +828,14 @@ def test_telemetry_limit_keeps_a_confirmed_completed_outcome(limits_urls: Databa
             written = await commit_next_tick(pool, runtime, limits=limits)
             assert written.finished is True
             after = await _read_session(pool, session_id)
-            _assert_finished_by_limit(after["runner"], last_event_id=9, sim_ms=14_000)
+            _assert_finished_by_limit(after["runner"], last_event_id=12, sim_ms=14_000)
             assert _event_types(after["events"]) == [
                 *_event_types(before["events"]),
                 "RESOURCE_LIMIT",
             ]
             _assert_resource_limit_event(
                 after["events"][-1],
-                event_id=9,
+                event_id=12,
                 sim_ms=14_000,
                 resource="telemetry_samples",
                 limit=4,
@@ -858,26 +865,26 @@ def test_tick_reads_the_event_budget_at_n_minus_three_and_stays_alive(
 ) -> None:
     async def scenario() -> None:
         async with _app_pool(limits_urls) as pool:
-            session_id, _epoch, runtime = await _started_session(pool, limits=BUDGET)
-            # The natural healthy run is at sim 9,000 with last_event_id 7 = N-3; the
+            session_id, _epoch, runtime = await _started_session(pool, limits=TICK_BUDGET)
+            # The natural healthy run is at sim 9,000 with last_event_id 10 = N-3; the
             # next tick plans one event (the telemetry heartbeat at sim 10,000).
-            await _advance_to_sim(pool, runtime, until_sim=9_000, limits=BUDGET)
+            await _advance_to_sim(pool, runtime, until_sim=9_000, limits=TICK_BUDGET)
             before = await _read_session(pool, session_id)
-            assert before["runner"]["last_event_id"] == EVENT_LIMIT - 3 == 7
-            assert len(before["events"]) == 7
+            assert before["runner"]["last_event_id"] == TICK_LIMIT - 3 == 10
+            assert len(before["events"]) == 10
 
-            written = await commit_next_tick(pool, runtime, limits=BUDGET)
+            written = await commit_next_tick(pool, runtime, limits=TICK_BUDGET)
             assert written.finished is False
-            assert written.last_event_id == EVENT_LIMIT - 2 == 8
+            assert written.last_event_id == TICK_LIMIT - 2 == 11
             after = await _read_session(pool, session_id)
             # L = N-3 with one event stays alive at L = N-2 (at least the next command
             # and the reserved row still fit).
             assert after["runner"]["sim_ms"] == 10_000
             assert after["runner"]["runner_state"] == "RUNNING"
-            assert after["runner"]["last_event_id"] == 8
+            assert after["runner"]["last_event_id"] == 11
             assert after["runner"]["stop_reason"] is None
             # A living session always keeps at least two rows free: L <= N - 2.
-            assert after["runner"]["last_event_id"] <= EVENT_LIMIT - 2
+            assert after["runner"]["last_event_id"] <= TICK_LIMIT - 2
             assert _event_types(after["events"]) == [
                 *_event_types(before["events"]),
                 "TELEMETRY_RECEIVED",
@@ -885,7 +892,7 @@ def test_tick_reads_the_event_budget_at_n_minus_three_and_stays_alive(
             _assert_event(
                 after["events"][-1],
                 event_type="TELEMETRY_RECEIVED",
-                event_id=8,
+                event_id=11,
                 sim_ms=10_000,
                 visibility="OBSERVED",
                 payload={
@@ -911,16 +918,16 @@ def test_tick_at_n_minus_two_executes_and_then_writes_the_reserved_limit(
 ) -> None:
     async def scenario() -> None:
         async with _app_pool(limits_urls) as pool:
-            session_id, _epoch, runtime = await _started_session(pool, limits=BUDGET)
-            await _advance_to_sim(pool, runtime, until_sim=14_000, limits=BUDGET)
+            session_id, _epoch, runtime = await _started_session(pool, limits=TICK_BUDGET)
+            await _advance_to_sim(pool, runtime, until_sim=14_000, limits=TICK_BUDGET)
             before = await _read_session(pool, session_id)
-            assert before["runner"]["last_event_id"] == EVENT_LIMIT - 2 == 8
+            assert before["runner"]["last_event_id"] == TICK_LIMIT - 2 == 11
             assert before["runner"]["sim_ms"] == 14_000
-            assert len(before["events"]) == 8
+            assert len(before["events"]) == 11
 
-            written = await commit_next_tick(pool, runtime, limits=BUDGET)
+            written = await commit_next_tick(pool, runtime, limits=TICK_BUDGET)
             assert written.finished is True
-            assert written.last_event_id == EVENT_LIMIT == 10
+            assert written.last_event_id == TICK_LIMIT == 13
             after = await _read_session(pool, session_id)
             # The tick itself fits and runs: clock, sample, checkpoint and its normal
             # event at N-1 are all committed.
@@ -928,19 +935,19 @@ def test_tick_at_n_minus_two_executes_and_then_writes_the_reserved_limit(
             assert len(after["telemetry"]) == 5
             assert after["telemetry"][-1]["source_sim_ms"] == 15_000
             assert after["checkpoint"]["sim_ms"] == 15_000
-            assert after["checkpoint"]["last_event_id"] == 9
+            assert after["checkpoint"]["last_event_id"] == 12
             # ... and the same transaction uses the reserved row for RESOURCE_LIMIT.
             assert _event_types(after["events"])[-2:] == ["TELEMETRY_RECEIVED", "RESOURCE_LIMIT"]
-            assert after["events"][-2]["event_id"] == 9
+            assert after["events"][-2]["event_id"] == 12
             assert after["events"][-2]["sim_ms"] == 15_000
-            assert after["runner"]["last_event_id"] == 10
-            _assert_finished_by_limit(after["runner"], last_event_id=10, sim_ms=15_000)
+            assert after["runner"]["last_event_id"] == 13
+            _assert_finished_by_limit(after["runner"], last_event_id=13, sim_ms=15_000)
             _assert_resource_limit_event(
                 after["events"][-1],
-                event_id=10,
+                event_id=13,
                 sim_ms=15_000,
                 resource="event_rows",
-                limit=EVENT_LIMIT,
+                limit=TICK_LIMIT,
                 observed_outcome="UNCONFIRMED",
             )
             assert "SESSION_FINISHED" not in _event_types(after["events"])
@@ -958,18 +965,18 @@ def test_tick_at_n_minus_one_is_not_executed_and_only_the_limit_is_written(
 ) -> None:
     async def scenario() -> None:
         async with _app_pool(limits_urls) as pool:
-            session_id, _epoch, runtime = await _started_session(pool, limits=BUDGET)
-            await _fill_events_to(pool, session_id, EVENT_LIMIT - 1)
+            session_id, _epoch, runtime = await _started_session(pool, limits=TICK_BUDGET)
+            await _fill_events_to(pool, session_id, TICK_LIMIT - 1)
             before = await _read_session(pool, session_id)
-            assert before["runner"]["last_event_id"] == EVENT_LIMIT - 1 == 9
-            assert len(before["events"]) == 9
+            assert before["runner"]["last_event_id"] == TICK_LIMIT - 1 == 12
+            assert len(before["events"]) == 12
             assert before["runner"]["sim_ms"] == 0
 
-            # The next tick plans a stage transition and a telemetry event: it cannot
-            # fit below the reserved row, so it must not execute at all.
-            written = await commit_next_tick(pool, runtime, limits=BUDGET)
+            # The next tick plans a stage transition, a telemetry event and an
+            # assessment: it cannot fit below the reserved row, so it must not execute.
+            written = await commit_next_tick(pool, runtime, limits=TICK_BUDGET)
             assert written.finished is True
-            assert written.last_event_id == EVENT_LIMIT == 10
+            assert written.last_event_id == TICK_LIMIT == 13
             after = await _read_session(pool, session_id)
             assert after["runner"]["sim_ms"] == before["runner"]["sim_ms"] == 0
             assert after["telemetry"] == before["telemetry"]
@@ -985,13 +992,13 @@ def test_tick_at_n_minus_one_is_not_executed_and_only_the_limit_is_written(
             ]
             _assert_prefix_unchanged(before, after)
             _assert_contiguous_event_ids(after["events"])
-            _assert_finished_by_limit(after["runner"], last_event_id=10, sim_ms=0)
+            _assert_finished_by_limit(after["runner"], last_event_id=13, sim_ms=0)
             _assert_resource_limit_event(
                 after["events"][-1],
-                event_id=10,
+                event_id=13,
                 sim_ms=0,
                 resource="event_rows",
-                limit=EVENT_LIMIT,
+                limit=TICK_LIMIT,
                 observed_outcome="UNCONFIRMED",
             )
             assert after["summary"] == {**before["summary"], "observed_outcome": "UNCONFIRMED"}
@@ -1000,44 +1007,48 @@ def test_tick_at_n_minus_one_is_not_executed_and_only_the_limit_is_written(
     _run(scenario())
 
 
-def test_two_event_tick_at_n_minus_three_fits_and_then_finishes(
+def test_three_event_tick_at_n_minus_four_fits_and_then_finishes(
     limits_urls: DatabaseUrls,
 ) -> None:
     async def scenario() -> None:
         async with _app_pool(limits_urls) as pool:
-            session_id, _epoch, runtime = await _started_session(pool, limits=BUDGET)
-            await _fill_events_to(pool, session_id, EVENT_LIMIT - 3)
+            session_id, _epoch, runtime = await _started_session(pool, limits=TICK_BUDGET)
+            await _fill_events_to(pool, session_id, TICK_LIMIT - 4)
             before = await _read_session(pool, session_id)
-            assert before["runner"]["last_event_id"] == 7
+            assert before["runner"]["last_event_id"] == 9
             assert before["runner"]["sim_ms"] == 0
 
-            # The tick to sim 1,000 writes STAGE_CHANGED and TELEMETRY: 7 + 2 = N-1.
-            written = await commit_next_tick(pool, runtime, limits=BUDGET)
+            # The tick to sim 1,000 writes STAGE_CHANGED, TELEMETRY and the changed
+            # assessment: 9 + 3 = N-1.
+            written = await commit_next_tick(pool, runtime, limits=TICK_BUDGET)
             assert written.finished is True
             after = await _read_session(pool, session_id)
             assert after["runner"]["sim_ms"] == 1_000
             assert len(after["telemetry"]) == 2
             assert after["checkpoint"]["sim_ms"] == 1_000
-            assert after["checkpoint"]["last_event_id"] == 9
-            assert _event_types(after["events"])[-3:] == [
+            assert after["checkpoint"]["last_event_id"] == 12
+            assert _event_types(after["events"])[-4:] == [
                 "STAGE_CHANGED",
                 "TELEMETRY_RECEIVED",
+                "ASSESSMENT_CHANGED",
                 "RESOURCE_LIMIT",
             ]
-            assert [event["event_id"] for event in after["events"][-3:]] == [8, 9, 10]
+            assert [event["event_id"] for event in after["events"][-4:]] == [10, 11, 12, 13]
+            assert after["events"][-4]["sim_ms"] == 1_000
+            assert after["events"][-4]["visibility"] == "PRIVATE"
             assert after["events"][-3]["sim_ms"] == 1_000
-            assert after["events"][-3]["visibility"] == "PRIVATE"
-            assert after["events"][-2]["sim_ms"] == 1_000
+            assert after["events"][-3]["visibility"] == "OBSERVED"
             assert after["events"][-2]["visibility"] == "OBSERVED"
+            assert after["events"][-2]["schema_version"] == 1
             assert len(after["transitions"]) == 1
-            assert after["transitions"][0]["event_id"] == 8
-            _assert_finished_by_limit(after["runner"], last_event_id=10, sim_ms=1_000)
+            assert after["transitions"][0]["event_id"] == 10
+            _assert_finished_by_limit(after["runner"], last_event_id=13, sim_ms=1_000)
             _assert_resource_limit_event(
                 after["events"][-1],
-                event_id=10,
+                event_id=13,
                 sim_ms=1_000,
                 resource="event_rows",
-                limit=EVENT_LIMIT,
+                limit=TICK_LIMIT,
                 observed_outcome="UNCONFIRMED",
             )
             assert "SESSION_FINISHED" not in _event_types(after["events"])
@@ -1047,21 +1058,21 @@ def test_two_event_tick_at_n_minus_three_fits_and_then_finishes(
     _run(scenario())
 
 
-def test_two_event_tick_that_does_not_fit_below_the_reserved_row_is_not_executed(
+def test_three_event_tick_that_does_not_fit_below_the_reserved_row_is_not_executed(
     limits_urls: DatabaseUrls,
 ) -> None:
     async def scenario() -> None:
         async with _app_pool(limits_urls) as pool:
-            session_id, _epoch, runtime = await _started_session(pool, limits=BUDGET)
-            await _fill_events_to(pool, session_id, EVENT_LIMIT - 2)
+            session_id, _epoch, runtime = await _started_session(pool, limits=TICK_BUDGET)
+            await _fill_events_to(pool, session_id, TICK_LIMIT - 2)
             before = await _read_session(pool, session_id)
-            assert before["runner"]["last_event_id"] == 8
+            assert before["runner"]["last_event_id"] == 11
 
-            # Two events at L = N-2 would occupy N-1 and N: the tick is not executed and
-            # only RESOURCE_LIMIT is written, at L + 1 = N-1 (not at N).
-            written = await commit_next_tick(pool, runtime, limits=BUDGET)
+            # Three events at L = N-2 would occupy N-1, N and N+1: the tick is not
+            # executed and only RESOURCE_LIMIT is written, at L + 1 = N-1 (not at N).
+            written = await commit_next_tick(pool, runtime, limits=TICK_BUDGET)
             assert written.finished is True
-            assert written.last_event_id == 9
+            assert written.last_event_id == 12
             after = await _read_session(pool, session_id)
             assert after["runner"]["sim_ms"] == before["runner"]["sim_ms"] == 0
             assert after["telemetry"] == before["telemetry"]
@@ -1072,16 +1083,16 @@ def test_two_event_tick_that_does_not_fit_below_the_reserved_row_is_not_executed
                 *_event_types(before["events"]),
                 "RESOURCE_LIMIT",
             ]
-            assert after["events"][-1]["event_id"] == 9 == EVENT_LIMIT - 1
+            assert after["events"][-1]["event_id"] == 12 == TICK_LIMIT - 1
             _assert_prefix_unchanged(before, after)
             _assert_contiguous_event_ids(after["events"])
-            _assert_finished_by_limit(after["runner"], last_event_id=9, sim_ms=0)
+            _assert_finished_by_limit(after["runner"], last_event_id=12, sim_ms=0)
             _assert_resource_limit_event(
                 after["events"][-1],
-                event_id=9,
+                event_id=12,
                 sim_ms=0,
                 resource="event_rows",
-                limit=EVENT_LIMIT,
+                limit=TICK_LIMIT,
                 observed_outcome="UNCONFIRMED",
             )
             assert after["summary"] == {**before["summary"], "observed_outcome": "UNCONFIRMED"}
@@ -1232,7 +1243,8 @@ def test_resume_command_event_budget_at_n_minus_three_two_and_one(
                     event_type="SESSION_RESUMED",
                     event_id=8,
                     sim_ms=0,
-                    payload={"speed": "instant"},
+                    payload={"speed": "instant", "engine_version": ENGINE_VERSION},
+                    schema_version=2,
                 )
                 assert state.state is RunnerStatus.RUNNING
                 assert after["runner"]["runner_state"] == "RUNNING"
@@ -1250,7 +1262,8 @@ def test_resume_command_event_budget_at_n_minus_three_two_and_one(
                     event_type="SESSION_RESUMED",
                     event_id=9,
                     sim_ms=0,
-                    payload={"speed": "instant"},
+                    payload={"speed": "instant", "engine_version": ENGINE_VERSION},
+                    schema_version=2,
                 )
                 _assert_resource_limit_event(
                     after["events"][-1],
@@ -1565,8 +1578,17 @@ def test_task_pause_restart_event_budget_at_n_minus_three_two_and_one(
     _run(scenario())
 
 
-@BOUNDARIES
-def test_start_command_event_budget_at_n_minus_three_two_and_one(
+# A start writes three events: SESSION_STARTED, the t=0 telemetry and the first
+# assessment.  The fitting boundary is therefore N-4, not N-3.
+START_BOUNDARIES = pytest.mark.parametrize(
+    "last_event_id",
+    [EVENT_LIMIT - 4, EVENT_LIMIT - 3, EVENT_LIMIT - 2, EVENT_LIMIT - 1],
+    ids=["n_minus_4", "n_minus_3", "n_minus_2", "n_minus_1"],
+)
+
+
+@START_BOUNDARIES
+def test_start_command_event_budget_at_n_minus_four_three_two_and_one(
     limits_urls: DatabaseUrls, last_event_id: int
 ) -> None:
     async def scenario() -> None:
@@ -1588,22 +1610,31 @@ def test_start_command_event_budget_at_n_minus_three_two_and_one(
             assert after["vehicle"] == before["vehicle"]
             assert after["findings"] == before["findings"] == []
 
-            if last_event_id == EVENT_LIMIT - 3:
-                # The start events (SESSION_STARTED + t=0 telemetry) fit exactly up to
-                # N-1, then the same transaction ends the session with RESOURCE_LIMIT.
+            if last_event_id == EVENT_LIMIT - 4:
+                # The three start events fit exactly up to N-1, then the same
+                # transaction ends the session with RESOURCE_LIMIT at N.
                 _assert_event_limit_tail(
                     before,
                     after,
-                    expected_tail=["SESSION_STARTED", "TELEMETRY_RECEIVED", "RESOURCE_LIMIT"],
+                    expected_tail=[
+                        "SESSION_STARTED",
+                        "TELEMETRY_RECEIVED",
+                        "ASSESSMENT_CHANGED",
+                        "RESOURCE_LIMIT",
+                    ],
                 )
                 _assert_event(
-                    after["events"][-3],
+                    after["events"][-4],
                     event_type="SESSION_STARTED",
-                    event_id=8,
+                    event_id=7,
                     sim_ms=0,
-                    payload={"speed": "instant"},
+                    payload={"speed": "instant", "engine_version": ENGINE_VERSION},
+                    schema_version=2,
                 )
+                assert after["events"][-3]["event_id"] == 8
+                assert after["events"][-3]["visibility"] == "OBSERVED"
                 assert after["events"][-2]["event_id"] == 9
+                assert after["events"][-2]["event_type"] == "ASSESSMENT_CHANGED"
                 assert after["events"][-2]["visibility"] == "OBSERVED"
                 _assert_resource_limit_event(
                     after["events"][-1],
@@ -1621,8 +1652,27 @@ def test_start_command_event_budget_at_n_minus_three_two_and_one(
                 assert after["checkpoint"]["sim_ms"] == 0
                 assert len(after["telemetry"]) == 1
                 assert after["summary"]["observed_outcome"] == "UNCONFIRMED"
+            elif last_event_id == EVENT_LIMIT - 3:
+                # The start events do not fit below the reserved row: the start is not
+                # executed and only RESOURCE_LIMIT is written at L + 1 = N-2.
+                _assert_event_limit_tail(before, after, expected_tail=["RESOURCE_LIMIT"])
+                _assert_resource_limit_event(
+                    after["events"][-1],
+                    event_id=8,
+                    sim_ms=0,
+                    resource="event_rows",
+                    limit=EVENT_LIMIT,
+                    observed_outcome="UNCONFIRMED",
+                )
+                assert loaded.runtime is None
+                assert "SESSION_STARTED" not in _event_types(after["events"])
+                _assert_finished_by_limit(after["runner"], last_event_id=8, sim_ms=0)
+                assert after["runner"]["owner_epoch"] == epoch
+                assert after["runner"]["started_at"] is None
+                assert after["checkpoint"] is None
+                assert after["telemetry"] == []
+                assert after["summary"]["observed_outcome"] == "UNCONFIRMED"
             elif last_event_id == EVENT_LIMIT - 2:
-                # Even the start does not fit below the reserved row: it is not executed.
                 _assert_event_limit_tail(before, after, expected_tail=["RESOURCE_LIMIT"])
                 _assert_resource_limit_event(
                     after["events"][-1],
@@ -1931,7 +1981,7 @@ async def _disarm_event_failure(urls: DatabaseUrls) -> None:
 
 @pytest.mark.parametrize(
     "condition",
-    ["NEW.event_type = 'RESOURCE_LIMIT'", "NEW.event_id = 9"],
+    ["NEW.event_type = 'RESOURCE_LIMIT'", "NEW.event_id = 12"],
     ids=["resource_limit_insert", "last_normal_event_insert"],
 )
 def test_a_failed_last_event_rolls_back_the_whole_tick(
@@ -1939,15 +1989,15 @@ def test_a_failed_last_event_rolls_back_the_whole_tick(
 ) -> None:
     async def scenario() -> None:
         async with _app_pool(limits_urls) as pool:
-            session_id, epoch, runtime = await _started_session(pool, limits=BUDGET)
-            await _advance_to_sim(pool, runtime, until_sim=14_000, limits=BUDGET)
+            session_id, epoch, runtime = await _started_session(pool, limits=TICK_BUDGET)
+            await _advance_to_sim(pool, runtime, until_sim=14_000, limits=TICK_BUDGET)
             before = await _read_session(pool, session_id)
-            assert before["runner"]["last_event_id"] == 8
+            assert before["runner"]["last_event_id"] == 11
             before_snapshot = await _database_snapshot(limits_urls)
             await _arm_event_failure(limits_urls, session_id, condition=condition)
             try:
                 with pytest.raises(Exception, match=FAILURE_TEXT):
-                    await commit_next_tick(pool, runtime, limits=BUDGET)
+                    await commit_next_tick(pool, runtime, limits=TICK_BUDGET)
                 after_failure = await _read_session(pool, session_id)
                 assert after_failure == before
                 assert await _database_snapshot(limits_urls) == before_snapshot
@@ -1957,9 +2007,9 @@ def test_a_failed_last_event_rolls_back_the_whole_tick(
             # Retrying with the real last events works and ends the session exactly once.
             loaded = await load_runtime(pool, session_id, expected_epoch=epoch)
             assert loaded.runtime is not None
-            written = await commit_next_tick(pool, loaded.runtime, limits=BUDGET)
+            written = await commit_next_tick(pool, loaded.runtime, limits=TICK_BUDGET)
             assert written.finished is True
-            assert written.last_event_id == 10
+            assert written.last_event_id == 13
             after_retry = await _read_session(pool, session_id)
             _assert_event_limit_tail(
                 before,
@@ -1968,7 +2018,7 @@ def test_a_failed_last_event_rolls_back_the_whole_tick(
             )
             assert after_retry["runner"]["sim_ms"] == 15_000
             assert len(after_retry["telemetry"]) == 5
-            _assert_finished_by_limit(after_retry["runner"], last_event_id=10, sim_ms=15_000)
+            _assert_finished_by_limit(after_retry["runner"], last_event_id=13, sim_ms=15_000)
 
     _run(scenario())
 
@@ -3534,7 +3584,10 @@ def test_the_complete_session_event_log_is_contiguous_typed_ordered_and_visible_
             # wall clock steps back. Only its UTC datetime type is asserted.
             for event in events:
                 _assert_recorded_at_is_utc(event)
-                assert event["schema_version"] == 1, (name, event)
+                expected_version = (
+                    2 if event["event_type"] in {"SESSION_STARTED", "SESSION_RESUMED"} else 1
+                )
+                assert event["schema_version"] == expected_version, (name, event)
                 _assert_typed_payload(event)
                 event_type = event["event_type"]
                 if event_type in ALLOWED_ADMIN_KINDS:
@@ -3553,12 +3606,14 @@ def test_the_complete_session_event_log_is_contiguous_typed_ordered_and_visible_
         # ---- session 1: healthy, one of every lifecycle/speed kind plus hidden probes
         healthy_data = raw["healthy"]
         healthy_events = healthy_data["events"]
-        assert _event_types(healthy_events)[:12] == [
+        assert _event_types(healthy_events)[:16] == [
             "SESSION_CREATED",
             "SESSION_STARTED",
             "TELEMETRY_RECEIVED",
+            "ASSESSMENT_CHANGED",
             "STAGE_CHANGED",
             "TELEMETRY_RECEIVED",
+            "ASSESSMENT_CHANGED",
             "SESSION_PAUSED",
             "OWNER_CHANGED",
             "OWNER_CHANGED",
@@ -3566,9 +3621,16 @@ def test_the_complete_session_event_log_is_contiguous_typed_ordered_and_visible_
             "SPEED_CHANGED",
             "STAGE_CHANGED",
             "TELEMETRY_RECEIVED",
+            "ASSESSMENT_CHANGED",
+            "TELEMETRY_RECEIVED",
         ]
         assert _event_types(healthy_events)[-1] == "SESSION_FINISHED"
-        assert _event_types(healthy_events)[-2] == "TELEMETRY_RECEIVED"
+        assert _event_types(healthy_events)[-4:] == [
+            "STAGE_CHANGED",
+            "TELEMETRY_RECEIVED",
+            "ASSESSMENT_CHANGED",
+            "SESSION_FINISHED",
+        ]
         assert Counter(_event_types(healthy_events)) == {
             "SESSION_CREATED": 1,
             "SESSION_STARTED": 1,
@@ -3576,6 +3638,7 @@ def test_the_complete_session_event_log_is_contiguous_typed_ordered_and_visible_
             "SESSION_RESUMED": 1,
             "SPEED_CHANGED": 1,
             "TELEMETRY_RECEIVED": 221,
+            "ASSESSMENT_CHANGED": 12,
             "STAGE_CHANGED": 9,
             "OWNER_CHANGED": 2,
             "SESSION_FINISHED": 1,
@@ -3611,7 +3674,8 @@ def test_the_complete_session_event_log_is_contiguous_typed_ordered_and_visible_
             event_type="SESSION_STARTED",
             event_id=2,
             sim_ms=0,
-            payload={"speed": 1},
+            payload={"speed": 1, "engine_version": ENGINE_VERSION},
+            schema_version=2,
         )
         _assert_event(
             healthy_events[2],
@@ -3629,17 +3693,17 @@ def test_the_complete_session_event_log_is_contiguous_typed_ordered_and_visible_
             },
         )
         _assert_event(
-            healthy_events[3],
+            healthy_events[4],
             event_type="STAGE_CHANGED",
-            event_id=4,
+            event_id=5,
             sim_ms=1_000,
             visibility="PRIVATE",
             payload={"from_stage": "IDLE", "to_stage": "UPDATE_AVAILABLE"},
         )
         _assert_event(
-            healthy_events[4],
+            healthy_events[5],
             event_type="TELEMETRY_RECEIVED",
-            event_id=5,
+            event_id=6,
             sim_ms=1_000,
             visibility="OBSERVED",
             payload={
@@ -3652,16 +3716,16 @@ def test_the_complete_session_event_log_is_contiguous_typed_ordered_and_visible_
             },
         )
         _assert_event(
-            healthy_events[5],
+            healthy_events[7],
             event_type="SESSION_PAUSED",
-            event_id=6,
+            event_id=8,
             sim_ms=1_000,
             payload={"reason": "OPERATOR"},
         )
         _assert_event(
-            healthy_events[6],
+            healthy_events[8],
             event_type="OWNER_CHANGED",
-            event_id=7,
+            event_id=9,
             sim_ms=1_000,
             visibility="ADMIN",
             payload={
@@ -3670,9 +3734,9 @@ def test_the_complete_session_event_log_is_contiguous_typed_ordered_and_visible_
             },
         )
         _assert_event(
-            healthy_events[7],
+            healthy_events[9],
             event_type="OWNER_CHANGED",
-            event_id=8,
+            event_id=10,
             sim_ms=1_000,
             visibility="PRIVATE",
             payload={
@@ -3681,23 +3745,24 @@ def test_the_complete_session_event_log_is_contiguous_typed_ordered_and_visible_
             },
         )
         _assert_event(
-            healthy_events[8],
+            healthy_events[10],
             event_type="SESSION_RESUMED",
-            event_id=9,
+            event_id=11,
             sim_ms=1_000,
-            payload={"speed": 1},
+            payload={"speed": 1, "engine_version": ENGINE_VERSION},
+            schema_version=2,
         )
         _assert_event(
-            healthy_events[9],
+            healthy_events[11],
             event_type="SPEED_CHANGED",
-            event_id=10,
+            event_id=12,
             sim_ms=1_000,
             payload={"old_speed": 1, "new_speed": 5},
         )
         _assert_event(
-            healthy_events[10],
+            healthy_events[12],
             event_type="STAGE_CHANGED",
-            event_id=11,
+            event_id=13,
             sim_ms=5_000,
             visibility="PRIVATE",
             payload={"from_stage": "UPDATE_AVAILABLE", "to_stage": "PRECHECK"},
@@ -3735,6 +3800,7 @@ def test_the_complete_session_event_log_is_contiguous_typed_ordered_and_visible_
             "SESSION_CREATED": 1,
             "SESSION_STARTED": 1,
             "TELEMETRY_RECEIVED": 221,
+            "ASSESSMENT_CHANGED": 15,
             "STAGE_CHANGED": 9,
             "FINDING_OPENED": 1,
             "FINDING_RECOVERED": 1,
@@ -3772,6 +3838,7 @@ def test_the_complete_session_event_log_is_contiguous_typed_ordered_and_visible_
             "SESSION_CREATED": 1,
             "SESSION_STARTED": 1,
             "TELEMETRY_RECEIVED": 150,
+            "ASSESSMENT_CHANGED": 12,
             "STAGE_CHANGED": 5,
             "FINDING_OPENED": 1,
             "FINDING_ENDED_UNRESOLVED": 1,
@@ -3807,10 +3874,13 @@ def test_the_complete_session_event_log_is_contiguous_typed_ordered_and_visible_
             "SESSION_CREATED",
             "SESSION_STARTED",
             "TELEMETRY_RECEIVED",
+            "ASSESSMENT_CHANGED",
             "STAGE_CHANGED",
             "TELEMETRY_RECEIVED",
+            "ASSESSMENT_CHANGED",
             "STAGE_CHANGED",
             "TELEMETRY_RECEIVED",
+            "ASSESSMENT_CHANGED",
             "RESTART_PAUSED",
             "SESSION_RESUMED",
             "SESSION_CANCELLED",
@@ -3819,8 +3889,11 @@ def test_the_complete_session_event_log_is_contiguous_typed_ordered_and_visible_
             0,
             0,
             0,
+            0,
             1_000,
             1_000,
+            1_000,
+            5_000,
             5_000,
             5_000,
             5_000,
@@ -3828,23 +3901,24 @@ def test_the_complete_session_event_log_is_contiguous_typed_ordered_and_visible_
             8_000,
         ]
         _assert_event(
-            restart_events[7],
+            restart_events[10],
             event_type="RESTART_PAUSED",
-            event_id=8,
+            event_id=11,
             sim_ms=5_000,
             payload={"reason": "BACKEND_RESTART", "previous_state": "RUNNING"},
         )
         _assert_event(
-            restart_events[8],
+            restart_events[11],
             event_type="SESSION_RESUMED",
-            event_id=9,
+            event_id=12,
             sim_ms=5_000,
-            payload={"speed": "instant"},
+            payload={"speed": "instant", "engine_version": ENGINE_VERSION},
+            schema_version=2,
         )
         _assert_event(
-            restart_events[9],
+            restart_events[12],
             event_type="SESSION_CANCELLED",
-            event_id=10,
+            event_id=13,
             sim_ms=8_000,
             payload={},
         )
@@ -3853,7 +3927,7 @@ def test_the_complete_session_event_log_is_contiguous_typed_ordered_and_visible_
         assert restart_data["runner"]["runner_state"] == "CANCELLED"
         assert restart_data["runner"]["stop_reason"] == "CANCELLED"
         assert restart_data["runner"]["sim_ms"] == 8_000
-        assert restart_data["runner"]["last_event_id"] == 10
+        assert restart_data["runner"]["last_event_id"] == 13
         assert restart_data["runner"]["owner_epoch"] == new_epoch
         assert restart_data["summary"]["observed_outcome"] == "PENDING"
         assert restart_data["vehicle"]["last_confirmed_version"] == STARTING_VERSION
@@ -3866,6 +3940,7 @@ def test_the_complete_session_event_log_is_contiguous_typed_ordered_and_visible_
             "SESSION_CREATED": 1,
             "SESSION_STARTED": 1,
             "TELEMETRY_RECEIVED": 4,
+            "ASSESSMENT_CHANGED": 3,
             "STAGE_CHANGED": 2,
             "RESOURCE_LIMIT": 1,
         }
@@ -3873,7 +3948,7 @@ def test_the_complete_session_event_log_is_contiguous_typed_ordered_and_visible_
         assert [event["sim_ms"] for event in limit_events[-1:]] == [14_000]
         _assert_resource_limit_event(
             limit_events[-1],
-            event_id=9,
+            event_id=12,
             sim_ms=14_000,
             resource="telemetry_samples",
             limit=4,
@@ -3882,7 +3957,7 @@ def test_the_complete_session_event_log_is_contiguous_typed_ordered_and_visible_
         assert "SESSION_FINISHED" not in _event_types(limit_events)
         assert limit_data["runner"]["runner_state"] == "FINISHED"
         assert limit_data["runner"]["stop_reason"] == "RESOURCE_LIMIT"
-        assert limit_data["runner"]["last_event_id"] == 9
+        assert limit_data["runner"]["last_event_id"] == 12
         assert limit_data["summary"]["observed_outcome"] == "UNCONFIRMED"
         assert limit_data["truth"]["internal_outcome"] == "PENDING"
         assert limit_data["vehicle"]["last_confirmed_version"] == STARTING_VERSION
@@ -3891,6 +3966,7 @@ def test_the_complete_session_event_log_is_contiguous_typed_ordered_and_visible_
         # ---- the product-written kinds plus the OWNER_CHANGED visibility probe
         product_kinds = ALLOWED_ADMIN_KINDS | {
             "TELEMETRY_RECEIVED",
+            "ASSESSMENT_CHANGED",
             "STAGE_CHANGED",
             "FINDING_OPENED",
             "FINDING_RECOVERED",
@@ -3950,9 +4026,10 @@ def test_the_complete_session_event_log_is_contiguous_typed_ordered_and_visible_
             expected = [event for event in raw_events if _visible_to_technician(event)]
             visible_rows = [row for row in technician_rows if row["session_id"] == session_id]
             visible_rows.sort(key=lambda row: row["event_id"])
-            assert [row["event_id"] for row in visible_rows] == [
-                event["event_id"] for event in expected
-            ], name
+            # 0004: the view's event_id is the public number: 1..n in internal order.
+            assert [row["event_id"] for row in visible_rows] == list(range(1, len(expected) + 1)), (
+                name
+            )
             for row, event in zip(visible_rows, expected, strict=True):
                 assert row["event_type"] == event["event_type"], name
                 assert row["sim_ms"] == event["sim_ms"], name
@@ -3965,14 +4042,13 @@ def test_the_complete_session_event_log_is_contiguous_typed_ordered_and_visible_
                     model.model_validate(row["payload"]).model_dump(mode="json") == (row["payload"])
                 )
             hidden = [event for event in raw_events if not _visible_to_technician(event)]
-            visible_ids = {row["event_id"] for row in visible_rows}
-            assert visible_ids.isdisjoint({event["event_id"] for event in hidden}), name
             assert hidden, f"{name}: the raw log has no hidden row to prove the filter"
 
         tech_types = {row["event_type"] for row in technician_rows}
         assert tech_types >= ALLOWED_ADMIN_KINDS
         assert tech_types - ALLOWED_ADMIN_KINDS == {
             "TELEMETRY_RECEIVED",
+            "ASSESSMENT_CHANGED",
             "FINDING_OPENED",
             "FINDING_RECOVERED",
             "FINDING_ENDED_UNRESOLVED",
@@ -3998,7 +4074,8 @@ def test_the_complete_session_event_log_is_contiguous_typed_ordered_and_visible_
         healthy_visible_ids = {
             row["event_id"] for row in technician_rows if row["session_id"] == healthy
         }
-        assert healthy_visible_ids.isdisjoint({event_id for event_id, _, _ in healthy_hidden})
+        healthy_visible_total = sum(1 for event in healthy_events if _visible_to_technician(event))
+        assert healthy_visible_ids == set(range(1, healthy_visible_total + 1))
         for marker in (HIDDEN_ADMIN_EPOCH, HIDDEN_PRIVATE_EPOCH, HIDDEN_PREVIOUS_EPOCH):
             assert str(marker) not in technician_text
         healthy_json = json.dumps([event["payload"] for event in healthy_events])
@@ -4014,7 +4091,11 @@ def test_the_complete_session_event_log_is_contiguous_typed_ordered_and_visible_
             assert set(row) == set(support.SESSION_VIEW_FIELDS), name
             assert "stop_reason" not in row and "owner_epoch" not in row, name
             assert row["runner_state"] == data["runner"]["runner_state"], name
-            assert row["last_event_id"] == data["runner"]["last_event_id"], name
+            # last_event_id is the public count, not the internal event cursor.
+            assert row["last_event_id"] == data["runner"]["last_public_id"], name
+            assert row["last_event_id"] == sum(
+                1 for event in data["events"] if _visible_to_technician(event)
+            ), name
             assert row["sim_ms"] == data["runner"]["sim_ms"], name
             assert row["observed_outcome"] == data["summary"]["observed_outcome"], name
             assert row["pause_reason"] == data["runner"]["pause_reason"], name
@@ -4036,6 +4117,7 @@ def test_the_complete_session_event_log_is_contiguous_typed_ordered_and_visible_
         "expected_sim",
         "expected_last",
         "expected_telemetry",
+        "expected_public",
     ),
     [
         (
@@ -4044,17 +4126,19 @@ def test_the_complete_session_event_log_is_contiguous_typed_ordered_and_visible_
             "telemetry_samples",
             4,
             14_000,
-            9,
+            12,
             4,
+            10,
         ),
         (
             "OTA_MAX_EVENT_ROWS",
             "10",
             "event_rows",
             10,
-            15_000,
-            10,
-            5,
+            4_000,
+            8,
+            2,
+            7,
         ),
     ],
     ids=["telemetry_samples_override", "event_rows_override"],
@@ -4069,6 +4153,7 @@ def test_a_server_limit_override_ends_a_running_session_with_resource_limit(
     expected_sim: int,
     expected_last: int,
     expected_telemetry: int,
+    expected_public: int,
 ) -> None:
     async def scenario() -> None:
         with _running_api(
@@ -4108,8 +4193,9 @@ def test_a_server_limit_override_ends_a_running_session_with_resource_limit(
                 assert after["runner"]["last_event_id"] == expected_last
                 assert after["runner"]["last_event_id"] == len(after["events"])
                 assert body["sim_ms"] == expected_sim
-                assert body["last_event_id"] == expected_last
+                assert body["last_event_id"] == expected_public
                 assert body["observed_outcome"] == "UNCONFIRMED"
+                assert after["runner"]["last_public_id"] == expected_public
                 assert _event_types(after["events"])[-1] == "RESOURCE_LIMIT"
                 assert "SESSION_FINISHED" not in _event_types(after["events"])
                 _assert_resource_limit_event(

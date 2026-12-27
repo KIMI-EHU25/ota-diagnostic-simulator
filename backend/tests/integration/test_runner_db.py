@@ -289,12 +289,18 @@ def _without_restart_pair(state: Mapping[str, Any]) -> dict[str, Any]:
     copied = json.loads(json.dumps(state, default=str))
     kept: list[dict[str, Any]] = []
     mapping: dict[int, int] = {}
+    public_next = 0
     for event in copied["events"]:
         if event["event_type"] in {"RESTART_PAUSED", "SESSION_RESUMED"}:
             continue
         new_id = len(kept) + 1
         mapping[int(event["event_id"])] = new_id
         event["event_id"] = new_id
+        # Both removed events are public (ADMIN), so the public numbers are
+        # renumbered in the same internal order as the reference run.
+        if event.get("public_id") is not None:
+            public_next += 1
+            event["public_id"] = public_next
         kept.append(event)
     copied["events"] = kept
     for transition in copied["transitions"]:
@@ -302,6 +308,7 @@ def _without_restart_pair(state: Mapping[str, Any]) -> dict[str, Any]:
     for table in ("runner", "checkpoint"):
         rows = copied[table]
         rows[0]["last_event_id"] = len(kept)
+    copied["runner"][0]["last_public_id"] = public_next
     return copied
 
 
