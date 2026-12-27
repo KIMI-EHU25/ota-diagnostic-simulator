@@ -62,14 +62,14 @@ def _free_port() -> int:
 
 
 def _start_comparison_server(
-    db_urls: support.DatabaseUrls, log_path: Path, *, port: int | None = None
+    comparison_urls: support.DatabaseUrls, log_path: Path, *, port: int | None = None
 ) -> support.ApiServer:
     """Start the production app in a uvicorn subprocess with the test limits."""
 
     port = port or _free_port()
-    server = support.ApiServer(urls=db_urls, port=port, log_path=log_path)
+    server = support.ApiServer(urls=comparison_urls, port=port, log_path=log_path)
     env = support.manage_env(
-        db_urls,
+        comparison_urls,
         {
             "OTA_EVALUATOR_TOKEN": TOKEN,
             "OTA_MAX_SESSIONS": str(MAX_SESSIONS),
@@ -122,13 +122,35 @@ def _start_comparison_server(
 
 
 @pytest.fixture(scope="session")
+def comparison_urls(
+    db_urls: support.DatabaseUrls, database_ready: support.DatabaseUrls
+) -> Iterator[support.DatabaseUrls]:
+    """A database of its own so no other module's API server can own its sessions."""
+
+    database = support.derived_database_name(db_urls, "comparison_report")
+    urls = db_urls.with_database(database)
+    support.drop_database(db_urls, database)
+    try:
+        support.bootstrap_session_database(urls)
+        yield urls
+    finally:
+        support.drop_database(db_urls, database)
+
+
+@pytest.fixture(autouse=True)
+def comparison_database(comparison_urls: support.DatabaseUrls) -> Iterator[support.DatabaseUrls]:
+    support.reset_database(comparison_urls)
+    yield comparison_urls
+
+
+@pytest.fixture(scope="session")
 def comparison_server(
-    db_urls: support.DatabaseUrls,
+    comparison_urls: support.DatabaseUrls,
     database_ready: support.DatabaseUrls,
     tmp_path_factory: pytest.TempPathFactory,
 ) -> Iterator[support.ApiServer]:
     log_path = tmp_path_factory.mktemp("comparison-api-server") / "server.log"
-    server = _start_comparison_server(db_urls, log_path)
+    server = _start_comparison_server(comparison_urls, log_path)
     yield server
     server.stop()
 
@@ -419,10 +441,10 @@ def test_compare_marks_different_virtual_times_when_one_started(client: httpx.Cl
 
 
 def test_bundle_stores_three_unlabelled_sessions_and_replays_idempotently(
-    client: httpx.Client, db_urls: support.DatabaseUrls
+    client: httpx.Client, comparison_urls: support.DatabaseUrls
 ) -> None:
     key = "bundle-idem-key-0001"
-    before = _counts(db_urls)
+    before = _counts(comparison_urls)
     response = client.post("/comparisons/50", json={}, headers={"Idempotency-Key": key})
     assert response.status_code == 201, response.text
     assert response.headers["idempotency-replayed"] == "false"
@@ -436,7 +458,7 @@ def test_bundle_stores_three_unlabelled_sessions_and_replays_idempotently(
     for slug in PRESETS:
         assert slug not in response.text
 
-    after = _counts(db_urls)
+    after = _counts(comparison_urls)
     assert after == {
         "sessions": before["sessions"] + 3,
         "comparisons": before["comparisons"] + 1,
@@ -454,7 +476,7 @@ def test_bundle_stores_three_unlabelled_sessions_and_replays_idempotently(
             assert slug not in json.dumps(item)
 
     # The random assignment is stored by position and every preset is used once.
-    stored = _bundle_rows(db_urls, bundle["comparison_id"])
+    stored = _bundle_rows(comparison_urls, bundle["comparison_id"])
     assert [row["position"] for row in stored] == [1, 2, 3]
     assert {row["slug"] for row in stored} == set(PRESETS)
     assert [str(row["session_id"]) for row in stored] == bundle["session_ids"]
@@ -464,7 +486,7 @@ def test_bundle_stores_three_unlabelled_sessions_and_replays_idempotently(
     assert replay.status_code == 200, replay.text
     assert replay.headers["idempotency-replayed"] == "true"
     assert replay.json() == bundle
-    assert _counts(db_urls) == after
+    assert _counts(comparison_urls) == after
 
     # Same key with another body: 409 and nothing new.
     conflict = client.post("/comparisons/50", json={"speed": 30}, headers={"Idempotency-Key": key})
@@ -475,7 +497,7 @@ def test_bundle_stores_three_unlabelled_sessions_and_replays_idempotently(
         headers={"Idempotency-Key": key},
     )
     assert _error(conflict, 409, "CONFLICT")
-    assert _counts(db_urls) == after
+    assert _counts(comparison_urls) == after
 
     # Another key with the same body makes another, independent bundle.
     other = client.post(
@@ -485,13 +507,13 @@ def test_bundle_stores_three_unlabelled_sessions_and_replays_idempotently(
     second = other.json()
     assert second["comparison_id"] != bundle["comparison_id"]
     assert not set(second["session_ids"]) & set(bundle["session_ids"])
-    assert _counts(db_urls)["sessions"] == before["sessions"] + 6
+    assert _counts(comparison_urls)["sessions"] == before["sessions"] + 6
 
 
 def test_bundle_refuses_target_equal_to_starting_and_bad_idempotency_keys(
-    client: httpx.Client, db_urls: support.DatabaseUrls
+    client: httpx.Client, comparison_urls: support.DatabaseUrls
 ) -> None:
-    before = _counts(db_urls)
+    before = _counts(comparison_urls)
     same = client.post(
         "/comparisons/50",
         json={"target_version": "SYN-1.4.0"},
@@ -500,7 +522,7 @@ def test_bundle_refuses_target_equal_to_starting_and_bad_idempotency_keys(
     body = _error(same, 422, "VALIDATION_ERROR")
     assert body["details"]["errors"][0]["location"] == "body.target_version"
     assert "SYN-1.4.0" not in same.text
-    assert _counts(db_urls) == before
+    assert _counts(comparison_urls) == before
 
     for headers in (
         {},
@@ -510,15 +532,15 @@ def test_bundle_refuses_target_equal_to_starting_and_bad_idempotency_keys(
     ):
         response = client.post("/comparisons/50", json={}, headers=headers)
         assert _error(response, 422, "VALIDATION_ERROR")
-    assert _counts(db_urls) == before
+    assert _counts(comparison_urls) == before
 
 
 def test_bundle_needs_three_free_stored_places_and_stores_nothing_at_two(
-    client: httpx.Client, db_urls: support.DatabaseUrls
+    client: httpx.Client, comparison_urls: support.DatabaseUrls
 ) -> None:
     for index in range(MAX_SESSIONS - 2):
         _new_session(client, scenario="healthy", seed=index + 1)
-    before = _counts(db_urls)
+    before = _counts(comparison_urls)
     assert before["sessions"] == MAX_SESSIONS - 2
 
     response = client.post(
@@ -528,7 +550,7 @@ def test_bundle_needs_three_free_stored_places_and_stores_nothing_at_two(
     assert body["details"]["limit"] == "stored_sessions"
     assert body["details"]["limit_value"] == MAX_SESSIONS
     assert body["details"]["current"] == MAX_SESSIONS - 2
-    assert _counts(db_urls) == before
+    assert _counts(comparison_urls) == before
     # The refused key was not stored: a later request with it is not a replay.
     replay = client.post(
         "/comparisons/50", json={}, headers={"Idempotency-Key": "bundle-too-full-01"}
@@ -537,24 +559,24 @@ def test_bundle_needs_three_free_stored_places_and_stores_nothing_at_two(
 
 
 def test_bundle_needs_exactly_three_free_places_and_makes_them(
-    client: httpx.Client, db_urls: support.DatabaseUrls
+    client: httpx.Client, comparison_urls: support.DatabaseUrls
 ) -> None:
     for index in range(MAX_SESSIONS - 3):
         _new_session(client, scenario="healthy", seed=index + 1)
-    before = _counts(db_urls)
+    before = _counts(comparison_urls)
     assert before["sessions"] == MAX_SESSIONS - 3
 
     response = client.post(
         "/comparisons/50", json={}, headers={"Idempotency-Key": "bundle-exact-fit-1"}
     )
     assert response.status_code == 201, response.text
-    after = _counts(db_urls)
+    after = _counts(comparison_urls)
     assert after["sessions"] == MAX_SESSIONS
     assert after["comparisons"] == before["comparisons"] + 1
 
 
 def test_twenty_equal_bundle_requests_create_exactly_one_bundle(
-    client: httpx.Client, db_urls: support.DatabaseUrls
+    client: httpx.Client, comparison_urls: support.DatabaseUrls
 ) -> None:
     key = "bundle-race-key-0001"
     base = str(client.base_url)
@@ -578,12 +600,12 @@ def test_twenty_equal_bundle_requests_create_exactly_one_bundle(
     assert all(body == bodies[0] for body in bodies)
     assert len(bodies[0]["session_ids"]) == 3
 
-    counts = _counts(db_urls)
+    counts = _counts(comparison_urls)
     assert counts["comparisons"] == 1
     assert counts["sessions"] == 3
     assert counts["vehicles"] == 4  # the seeded vehicle and three new ones
     rows = _db(
-        db_urls.owner_dsn,
+        comparison_urls.owner_dsn,
         "SELECT count(*) AS n FROM runner.comparisons WHERE idempotency_key = $1",
         key,
     )
@@ -591,12 +613,12 @@ def test_twenty_equal_bundle_requests_create_exactly_one_bundle(
 
 
 def test_bundle_rolls_back_everything_when_a_preset_is_missing(
-    client: httpx.Client, db_urls: support.DatabaseUrls
+    client: httpx.Client, comparison_urls: support.DatabaseUrls
 ) -> None:
-    before = _counts(db_urls)
+    before = _counts(comparison_urls)
 
     async def drop_preset() -> None:
-        async with support.connected(db_urls.owner_dsn) as owner:
+        async with support.connected(comparison_urls.owner_dsn) as owner:
             await owner.execute(
                 "DELETE FROM private.scenario_presets WHERE slug = 'missing_telemetry'"
             )
@@ -608,9 +630,9 @@ def test_bundle_rolls_back_everything_when_a_preset_is_missing(
     _error(response, 500, "INTERNAL_ERROR")
     # The comparison row, any new vehicle and any session already inserted in the
     # same transaction are all gone; the refused idempotency key is not stored.
-    assert _counts(db_urls) == before
+    assert _counts(comparison_urls) == before
     rows = _db(
-        db_urls.owner_dsn,
+        comparison_urls.owner_dsn,
         "SELECT 1 FROM runner.comparisons WHERE idempotency_key = $1",
         "bundle-rollback-key-1",
     )
@@ -618,13 +640,13 @@ def test_bundle_rolls_back_everything_when_a_preset_is_missing(
 
 
 def test_bundle_running_limit_lets_only_created_sessions_start_later(
-    client: httpx.Client, db_urls: support.DatabaseUrls
+    client: httpx.Client, comparison_urls: support.DatabaseUrls
 ) -> None:
     # One slow single session owns one live place; the three bundle sessions need
     # the other two first and get 429 for the third, then start once a place frees.
     single = _new_session(client, scenario="healthy", speed=1)
     _start(client, single["id"])
-    bundle = _start_bundle(client, db_urls, speed=60)
+    bundle = _start_bundle(client, comparison_urls, speed=60)
     first, second, third = bundle["session_ids"]
 
     _start(client, first)
@@ -652,9 +674,9 @@ def test_bundle_running_limit_lets_only_created_sessions_start_later(
 
 
 def test_bundle_barrier_pauses_each_session_once_and_resume_continues(
-    client: httpx.Client, db_urls: support.DatabaseUrls
+    client: httpx.Client, comparison_urls: support.DatabaseUrls
 ) -> None:
-    bundle = _start_bundle(client, db_urls, speed=120)
+    bundle = _start_bundle(client, comparison_urls, speed=120)
     ids = bundle["session_ids"]
     for session_id in ids:
         _start(client, session_id)
@@ -1004,7 +1026,7 @@ def test_report_timeline_is_complete_and_matches_every_public_event(
 
 
 def test_report_verification_refuses_changes_that_the_models_accept(
-    client: httpx.Client, db_urls: support.DatabaseUrls
+    client: httpx.Client, comparison_urls: support.DatabaseUrls
 ) -> None:
     session = _new_session(client, scenario="actual_stall", speed="instant")
     _start(client, session["id"])
@@ -1017,7 +1039,7 @@ def test_report_verification_refuses_changes_that_the_models_accept(
     )
     body = client.get(f"/sessions/{session['id']}/report").json()
     content = body["content"]
-    stored = _stored_report_rows(db_urls, session["id"], content["cutoff_event_id"])
+    stored = _stored_report_rows(comparison_urls, session["id"], content["cutoff_event_id"])
 
     original = contract.ReportContent.model_validate(content)
     report_routes.verify_report_content(original, stored)  # the unchanged report passes
@@ -1078,9 +1100,9 @@ def test_report_verification_refuses_changes_that_the_models_accept(
 
 
 def test_report_html_is_one_escaped_page_with_csp_dark_and_print_order(
-    client: httpx.Client, db_urls: support.DatabaseUrls
+    client: httpx.Client, comparison_urls: support.DatabaseUrls
 ) -> None:
-    bundle = _start_bundle(client, db_urls, speed=120)
+    bundle = _start_bundle(client, comparison_urls, speed=120)
     ids = bundle["session_ids"]
     for session_id in ids:
         _start(client, session_id)
@@ -1094,7 +1116,7 @@ def test_report_html_is_one_escaped_page_with_csp_dark_and_print_order(
         )
 
     hostile = '<script>alert("pwn")</script><img src=x onerror=alert(1)> & \' "'
-    _inject_hostile_text(db_urls, ids[0], hostile)
+    _inject_hostile_text(comparison_urls, ids[0], hostile)
     response = client.get(f"/sessions/{ids[0]}/report", params={"format": "html"})
     assert response.status_code == 200, response.text[:500]
     assert response.headers["content-type"].startswith("text/html")
@@ -1376,9 +1398,11 @@ def test_ground_truth_is_always_403_when_the_setting_is_absent(
 
 
 def test_restart_at_the_barrier_changes_nothing_and_resume_goes_on(
-    client: httpx.Client, comparison_server: support.ApiServer, db_urls: support.DatabaseUrls
+    client: httpx.Client,
+    comparison_server: support.ApiServer,
+    comparison_urls: support.DatabaseUrls,
 ) -> None:
-    bundle = _start_bundle(client, db_urls, speed=120)
+    bundle = _start_bundle(client, comparison_urls, speed=120)
     ids = bundle["session_ids"]
     for session_id in ids:
         _start(client, session_id)
@@ -1406,7 +1430,7 @@ def test_restart_at_the_barrier_changes_nothing_and_resume_goes_on(
     # Restart the server on the same port: the paused sessions must not change.
     comparison_server.stop()
     fresh = _start_comparison_server(
-        db_urls, comparison_server.log_path, port=comparison_server.port
+        comparison_urls, comparison_server.log_path, port=comparison_server.port
     )
     comparison_server.process = fresh.process
     comparison_server.log_handle = fresh.log_handle

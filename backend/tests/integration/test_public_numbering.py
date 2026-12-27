@@ -47,7 +47,7 @@ from .test_events import _assessment_body
 
 pytestmark = pytest.mark.integration
 
-ALEMBIC_HEAD = "0004_diagnosis_events"
+ALEMBIC_HEAD = "0005_comparisons"
 
 # The public rule of CONTRACTS 2: OBSERVED diagnosis/telemetry and ADMIN lifecycle.
 OBSERVED_PUBLIC = {
@@ -802,6 +802,7 @@ def test_0004_backfills_a_beta1_database_in_internal_order_and_preserves_old_row
             if name in changed:
                 continue
             assert after_tables[name] == digest, f"{name} changed during the backfill"
+        assert "runner.comparisons" in after_tables
 
         async def read_numbering() -> dict[str, Any]:
             async with connected(urls.owner_dsn) as owner:

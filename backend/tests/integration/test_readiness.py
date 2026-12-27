@@ -101,7 +101,7 @@ def test_schema_mismatch_is_503_and_recovers_without_restart(
             await connection.execute("UPDATE runner.alembic_version SET version_num = $1", value)
 
     original = _run(read_revision())
-    assert original == "0004_diagnosis_events"
+    assert original == "0005_comparisons"
     _run(write_revision("000000000000"))
     try:
         mismatch = wait_for_ready(

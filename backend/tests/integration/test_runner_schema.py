@@ -27,7 +27,7 @@ from .support import DatabaseUrls, connected
 
 pytestmark = pytest.mark.integration
 
-HEAD = "0004_diagnosis_events"
+HEAD = "0005_comparisons"
 RUNNER_RECOVERY = "0003_runner_recovery"
 PREVIOUS = "0002_function_defaults"
 
@@ -286,7 +286,7 @@ def test_upgrade_seeds_epoch_zero_and_downgrade_restores_the_previous_schema(
         assert result.returncode == 0, (result.stdout + result.stderr)[-1200:]
         assert _run(_schema_metadata(urls)) == before
 
-        # The full upgrade reaches 0004 and leaves the 0003 properties untouched.
+        # The full upgrade reaches 0005 and leaves the 0003 properties untouched.
         result = support.run_manage("migrate", urls)
         assert result.returncode == 0, (result.stdout + result.stderr)[-1200:]
         after = _run(_schema_metadata(urls))
