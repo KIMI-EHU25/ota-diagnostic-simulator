@@ -54,14 +54,15 @@ profile to show that stale opens at 3,000 ms rather than silently borrowing the 
 | `PROGRESS_REPORTING_MISMATCH` | OBSERVED_SYMPTOM | MEDIUM | STRONG | Retained progress minus displayed progress >10 points for ≥30 s with continuing progress (rising retained bytes) and fresh reports | Absolute gap ≤2 points for ≥15 s or synchronized successful terminal report |
 | `TELEMETRY_STALE` | OBSERVABILITY_GAP | MEDIUM | STRONG | Age since the last accepted heartbeat's source time (or expected stream start) ≥3 heartbeat intervals | Two consecutive fresh heartbeat reports 5 s apart, or a delivered COMPLETED report; a FAILED or CANCELLED report ends it as ENDED_UNRESOLVED; no cooldown is applied to telemetry loss |
 | `EXCESSIVE_RETRIES` | OBSERVED_SYMPTOM | MEDIUM | STRONG | More than 5 counted retry increments in the trailing 10 minutes | 10 minutes without retries plus resumed progress; retry window spans stages |
+| `VERIFICATION_FAILED` (policy 1.1.0) | OBSERVED_SYMPTOM | CRITICAL | STRONG | A delivered final report says FAILED with `failure_code` `VERIFICATION_FAILED` | Never closed; a terminal finding |
 
 The policy only classifies the observations it can support. It does not claim a root cause.
 `POSSIBLE_CONTRIBUTOR` and evidence grade `MODERATE` belong to controlled group association
 diagnostics in later milestones; this M1 policy never emits them or a confidence percentage.
 Every emitted finding has evidence grade `STRONG` because each requires the complete measured
 rule. `LIMITED` is reserved for explicit hypothesis-only outputs that M1 does not produce.
-`CRITICAL` is reserved for an explicit verification-failure finding in a later milestone; no
-M1 rule emits that severity.
+`CRITICAL` is used only by the explicit `VERIFICATION_FAILED` rule in policy 1.1.0;
+policy 1.0.0 has no `CRITICAL` rule.
 
 ## Evaluate every virtual second
 

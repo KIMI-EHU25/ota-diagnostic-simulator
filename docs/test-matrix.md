@@ -97,7 +97,7 @@ but contradicts none.
 
 | Area | Tests and purpose |
 |---|---|
-| COMPARISON-REPORT | `test_comparison_report.py` (compare order/notices, three-session bundle idempotency/limits/rollback, barrier once and resume, report snapshots/hash/timeline/independent verification, HTML/CSP escaping/print, CSV columns/formula guard, ground-truth token order, restart at barrier) ; `test_report_of_hidden_completion_and_hidden_failure_is_unconfirmed_and_equal` — secret COMPLETED vs secret FAILED both UNCONFIRMED, JSON/HTML equal after ids, clocks, end and silence) |
+| COMPARISON-REPORT | `test_comparison_report.py` (compare order/notices, three-session bundle idempotency/limits/rollback, barrier once and resume, report snapshots/hash/timeline/independent verification, HTML/CSP escaping/print, CSV columns/formula guard, ground-truth token order, restart at barrier) ; `test_report_of_hidden_completion_and_hidden_failure_is_unconfirmed_and_equal` — secret COMPLETED vs secret FAILED both UNCONFIRMED, JSON/HTML equal after ids, clocks, end and silence |
 
 | Area | Tests and purpose |
 |---|---|

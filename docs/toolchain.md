@@ -139,8 +139,8 @@ once. The non-process tests run in four disjoint parts; the file lists are the t
 | Job | Tests | Files | Local wall time (previous 767-test tree; load-inflated upper bound) |
 |---|---|---|---|
 | `backend-unit` (no database) | 534 | 29 | 12:07 |
-| `backend-integration-1` | 97 | 11 | 13:51 |
-| `backend-integration-2` | 172 | 12 | 7:21 |
+| `backend-integration-1` | 97 | 12 | 13:51 |
+| `backend-integration-2` | 172 | 17 | 7:21 |
 | `backend-integration-3` | 108 | 3 | 26:36 |
 
 The sum is 534 + 97 + 172 + 108 = 911 non-process tests; the 6 `runner_process` tests run

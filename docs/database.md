@@ -541,10 +541,10 @@ fields; STAGE_CHANGED and OWNER_CHANGED are never public. A partial unique index
 number and the public count. Existing rows are backfilled by internal order; the
 technician views expose the public number, the session's public cursor, and the
 vehicle code/profile. ASSESSMENT_CHANGED joins the event vocabulary and is written
-only when the stored assessment body changes. Migration 0004 cannot be downgraded:
-the public numbers are the stable reference; restore a backup. `0005_comparisons` does have a downgrade: it
-drops the comparison view and the two comparison tables; run it before downgrading 0004,
-which refuses because public numbers cannot be renumbered.
+only when the stored assessment body changes. Migration 0005 can be taken back:
+its downgrade drops the comparison view and both comparison tables, returning to 0004.
+Migration 0004 cannot be taken back because public numbers are the stable reference;
+the way back past it is a backup.
 
 
 ## Comparison bundles (0005)
@@ -555,5 +555,4 @@ session in at most one bundle. `technician.comparison_sessions` exposes only the
 comparison id, position, session id, barrier second and created time; no case or label.
 The app role may select and insert these rows; the technician sees only the view.
 The bundle is written in one transaction with the idempotency lookup, the three
-sessions, vehicles and presets; a failure leaves nothing. Its downgrade drops the view
-and both tables; downgrading past 0004 is refused.
+sessions, vehicles and presets; a failure leaves nothing.

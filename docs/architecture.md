@@ -439,8 +439,11 @@ body is 409; fewer than three free stored places is 429 and stores nothing. Ever
 bundle session stops once at its barrier second with an operator pause reason `BARRIER`;
 a resume continues from the same second and never stops there again. `GET .../report`
 returns the hashed report JSON or one escaped self-contained HTML page, built from
-public events and stored reports and independently checked against storage;
-`GET .../telemetry?format=csv` is the whole delivered history as UTF-8 CSV with formula
+public events and stored reports and independently checked against storage. The
+`content_sha256` is the SHA-256 hex digest of the UTF-8 JSON of `content` with sorted
+keys, separators `,` and `:` and no escaping of non-ASCII characters
+(`ensure_ascii=False`). `GET .../telemetry?format=csv` is the whole delivered history as
+UTF-8 CSV with formula
 and control-character guards; `GET .../ground-truth` requires the evaluator token
 (constant-time comparison, 403 first, 404/409/200, absent or empty `OTA_EVALUATOR_TOKEN`
 always 403; visible ASCII only, a malformed token refuses to start) and is the one answer
