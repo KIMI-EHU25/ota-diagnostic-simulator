@@ -651,29 +651,21 @@ def test_event_pages_read_only_their_own_range(
     _append_filler_events(db_urls, session_id, 20000)
     total = real_head + 20000
 
-    # The first page has 20,000 rows after it. A query that reads all later rows
-    # pays for them (about 0.7 s here); the bounded query does not.
-    started = time.monotonic()
+    # The first page has 20,000 rows after it; it must still answer only its range.
     first_response = api_client.get(f"/sessions/{session_id}/events", params={"limit": 200})
-    first_elapsed = time.monotonic() - started
     assert first_response.status_code == 200
     first = contract.EventPage.model_validate(first_response.json())
     assert [event.event_id for event in first.items] == list(range(1, 201))
     assert first.up_to_event_id == total
     assert first.next_cursor is not None
 
-    # The same page next to the bound is the reference: it never had later rows.
-    started = time.monotonic()
     last_response = api_client.get(
         f"/sessions/{session_id}/events",
         params={"after_event_id": total - 200, "limit": 200},
     )
-    near_elapsed = time.monotonic() - started
     assert last_response.status_code == 200
     last = contract.EventPage.model_validate(last_response.json())
     assert [event.event_id for event in last.items] == list(range(total - 199, total + 1))
-    assert first_elapsed < 0.35, f"the first page took {first_elapsed:.3f} s"
-    assert first_elapsed < 3.0 * near_elapsed + 0.15, (first_elapsed, near_elapsed)
 
     # "limit + 1" tells a full page apart from the last one without reading on.
     partial = api_client.get(
@@ -683,6 +675,48 @@ def test_event_pages_read_only_their_own_range(
     page = contract.EventPage.model_validate(partial.json())
     assert [event.event_id for event in page.items] == list(range(total - 4, total + 1))
     assert page.next_cursor is None
+
+
+def test_event_page_sql_upper_bound_is_the_page_end(
+    api_client: httpx.Client, db_urls: DatabaseUrls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The SQL itself, not a wall-clock threshold, carries the page's upper bound."""
+
+    created = _new_session(api_client, speed="instant")
+    session_id = created["id"]
+    _start(api_client, session_id)
+    ended = _finished_snapshot(api_client, session_id)
+    _append_filler_events(db_urls, session_id, 300)
+    total = ended.last_event_id + 300
+    assert total > 200
+
+    from ota_sim.persistence.pools import TechnicianPool
+    from ota_sim.persistence.settings import load_settings
+
+    original = views._all
+    seen: list[dict[str, Any]] = []
+
+    async def capture(conn: Any, sql: str, params: Any = None) -> list[dict[str, Any]]:
+        seen.append(dict(params or {}))
+        return await original(conn, sql, params)
+
+    monkeypatch.setattr(views, "_all", capture)
+
+    async def scenario() -> int:
+        pool = TechnicianPool(load_settings().technician_database_url)
+        try:
+            async with pool.connect() as conn:
+                rows = await views.select_events(
+                    conn, UUID(session_id), after=0, up_to=total, limit=200
+                )
+                return len(rows)
+        finally:
+            await pool.dispose()
+
+    assert asyncio.run(scenario()) == 200
+    assert seen, "the page query was not observed"
+    # Without the cut this is `total` (320+) and PostgreSQL reads every later row.
+    assert seen[0]["up_to"] == 200, seen[0]
 
 
 # --------------------------------------------------------------------------------------
