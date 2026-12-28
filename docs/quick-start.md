@@ -124,9 +124,17 @@ curl -s -X POST "$API/comparisons/50" -H 'content-type: application/json' -H "Id
 python3 -c 'import json; print("\n".join(json.load(open("bundle.json"))["session_ids"]))' > ids.txt
 while read -r ID; do curl -s -o /dev/null -X POST "$API/sessions/$ID/start"; done < ids.txt
 ```
-All three stop by themselves at the same simulated second, 640 s, 600 s after the start of the download. At 60x that takes about 11 seconds. Wait for it, then compare:
+All three stop by themselves at the same simulated second, 640 s, 600 s after the start of the download. At 60x that takes about 11 seconds, longer on a busy computer. Wait until all three have arrived:
 ```bash
-sleep 15
+for i in $(seq 1 120); do
+  N=$(curl -s "$API/sessions/compare?ids=$(paste -sd, ids.txt)" | python3 -c 'import json,sys; print(sum(x["session"]["pause_reason"]=="BARRIER" for x in json.load(sys.stdin)["items"]))')
+  echo "$N of 3 have arrived"
+  if [ "$N" = 3 ]; then break; fi
+  sleep 1
+done
+```
+Then compare:
+```bash
 curl -s "$API/sessions/compare?ids=$(paste -sd, ids.txt)" > compare.json
 python3 - <<'PY'
 import json
@@ -139,7 +147,12 @@ PY
 The order of the three is mixed on purpose and no answer names a case. Let them run to the end and save a report of each:
 ```bash
 while read -r ID; do curl -s -o /dev/null -X POST "$API/sessions/$ID/resume"; done < ids.txt
-sleep 15
+for i in $(seq 1 120); do
+  N=$(curl -s "$API/sessions/compare?ids=$(paste -sd, ids.txt)" | python3 -c 'import json,sys; print(sum(x["session"]["runner_state"]=="FINISHED" for x in json.load(sys.stdin)["items"]))')
+  echo "$N of 3 have ended"
+  if [ "$N" = 3 ]; then break; fi
+  sleep 1
+done
 while read -r ID; do curl -s "$API/sessions/$ID/report?format=html" -o "report-$ID.html"; done < ids.txt
 ```
 Open the three files in a browser. One update failed, one completed, and one stays `UNCONFIRMED`, because its vehicle never reported a result.

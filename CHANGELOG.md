@@ -2,7 +2,7 @@
 
 All notable changes. Versions with "beta" are prereleases.
 
-## 0.2.0-beta.2, unreleased
+## 0.2.0-beta.2, 2026-12-29
 
 ### Added
 - Pause, resume and cancel a session; seven speeds; requested and achieved speed.

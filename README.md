@@ -108,7 +108,7 @@ Executed 200 deterministic regression sessions across four predefined OTA scenar
 - Legitimate local processing may satisfy the transfer-stall rule when the reported stage and telemetry do not distinguish it from a stalled download.
 - Evaluation costs grow during very long uninterrupted downloads.
 - After an update, a forgotten `seed` step is not noticed by the readiness check; creating a session then answers 500.
-- No hardware has been used. Automated page tests use Chromium only.
+- This release needs no hardware and has not been tested with any. Automated page tests use Chromium only.
 
 ## Next steps
 
