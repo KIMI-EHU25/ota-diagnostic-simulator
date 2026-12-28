@@ -41,6 +41,7 @@ from ota_sim.api.errors import (
     install_exception_handlers,
 )
 from ota_sim.api.pagination import InvalidCursor, ScenarioCursor, SessionCursor, VehicleCursor
+from ota_sim.api.shutdown import ConnectionAbortMiddleware, ConnectionRegistry
 from ota_sim.persistence.pools import ApplicationPool, TechnicianPool, create_pools
 from ota_sim.persistence.settings import Settings, load_settings
 from ota_sim.runner.config import COMMAND_ANSWER_TIMEOUT_SECONDS
@@ -190,6 +191,7 @@ def create_app(
 
     settings = settings or load_settings()
     runner = RunnerSupervisor(app_pool, technician_pool, limits=settings.limits)
+    connections = ConnectionRegistry()
     technician_views.set_achieved_speed_provider(runner.achieved_speed)
     streams = technician_routes.StreamRegistry(technician_pool)
 
@@ -270,7 +272,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         await runner.start()
-        restore_signals = technician_routes.install_signal_stop(streams)
+        restore_signals = technician_routes.install_signal_stop(streams, connections)
         try:
             yield
         finally:
@@ -297,6 +299,7 @@ def create_app(
     install_exception_handlers(app)
     # Added first, so SafeApiMiddleware wraps it: the request ID and the envelope are
     # owned by SafeApiMiddleware, and the body limit covers every HTTP route.
+    app.add_middleware(ConnectionAbortMiddleware, connections=connections)
     app.add_middleware(RequestBodyLimitMiddleware)
     app.add_middleware(SafeApiMiddleware)
 

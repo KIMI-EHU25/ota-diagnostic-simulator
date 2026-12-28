@@ -32,6 +32,7 @@ from sqlalchemy import text
 from ota_sim.api import contract_models as contract
 from ota_sim.api import technician_views as views
 from ota_sim.api.errors import ApiError
+from ota_sim.api.shutdown import ConnectionRegistry
 from ota_sim.api.telemetry_csv import render_telemetry_csv
 from ota_sim.persistence.pools import TechnicianPool
 
@@ -70,13 +71,6 @@ def _stopping_error() -> ApiError:
         "DATABASE_UNAVAILABLE",
         message="The server is shutting down; no new stream is opened.",
     )
-
-
-def _consume_page_exception(task: asyncio.Task[Any]) -> None:
-    """Read a shared page's exception so an abandoned page leaves no warning behind."""
-
-    if not task.cancelled():
-        task.exception()
 
 
 def _event_message(event: contract.Event) -> str:
@@ -171,7 +165,7 @@ class StreamRegistry:
                 self._read_page(session_id, after, up_to),
                 name=f"technician-stream-page-{session_id}-{after}",
             )
-            task.add_done_callback(_consume_page_exception)
+            task.add_done_callback(lambda finished: self._page_done(key, finished))
             self._pages[key] = task
             while len(self._pages) > PAGE_CACHE_SIZE:
                 self._pages.popitem(last=False)
@@ -182,6 +176,15 @@ class StreamRegistry:
     def drop_page(self, key: tuple[Any, int, int], task: asyncio.Task[Any]) -> None:
         if self._pages.get(key) is task:
             self._pages.pop(key, None)
+
+    def _page_done(self, key: tuple[Any, int, int], task: asyncio.Task[Any]) -> None:
+        """Consume the page's result; a failed/cancelled page must not stay cached."""
+
+        if task.cancelled():
+            self.drop_page(key, task)
+            return
+        if task.exception() is not None:
+            self.drop_page(key, task)
 
     async def _read_page(self, session_id: Any, after: int, up_to: int) -> tuple[str, int]:
         async with self.pool.connect() as conn:
@@ -635,7 +638,9 @@ async def _stream_generator(
         return
 
 
-def install_signal_stop(streams: StreamRegistry) -> Callable[[], None]:
+def install_signal_stop(
+    streams: StreamRegistry, connections: ConnectionRegistry | None = None
+) -> Callable[[], None]:
     """End open streams on SIGTERM (and SIGINT) before Uvicorn waits on them.
 
     Uvicorn installed its own handlers before the lifespan started; this wraps
@@ -647,9 +652,14 @@ def install_signal_stop(streams: StreamRegistry) -> Callable[[], None]:
     if threading.current_thread() is not threading.main_thread():
         return lambda: None
     previous: dict[int, Any] = {}
+    loop: asyncio.AbstractEventLoop | None = None
+    with contextlib.suppress(RuntimeError):
+        loop = asyncio.get_running_loop()
 
     def handler(signum: int, frame: Any) -> None:
         streams.stop_all()
+        if connections is not None:
+            connections.schedule_abort(loop)
         prior = previous.get(signum)
         if callable(prior):
             with contextlib.suppress(Exception):

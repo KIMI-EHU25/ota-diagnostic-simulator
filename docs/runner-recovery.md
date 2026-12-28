@@ -347,3 +347,12 @@ A restart at the barrier leaves the paused session paused; a resume continues fr
 same second and never stops at the barrier again. The barrier is stored with the
 comparison, not in the session, so the tick asks the comparison membership under the
 session row lock.
+
+
+## Connections at shutdown
+
+The signal handler stops the stream readers and arms one ten-second timer for every
+connection still open. When it fires, the remaining transports are aborted rather
+than politely closed; a client that stops reading a queued large report therefore
+cannot hold up shutdown past the limit. A slow client that completes inside the ten
+seconds still gets the whole answer.

@@ -443,3 +443,13 @@ always 403; visible ASCII only, a malformed token refuses to start) and is the o
 that may carry private fields; it is sent with `Cache-Control: no-store`. Migration 0005
 adds `runner.comparisons`,
 `runner.comparison_sessions` and the read-only `technician.comparison_sessions` view.
+
+
+## The ten-second connection abort on SIGTERM
+
+On SIGTERM (and SIGINT) open streams end at once, and a timer armed by the same
+signal aborts every HTTP connection still open ten seconds later. This covers a
+large report or any other answer whose bytes are still queued in a socket after its
+route returned and whose client does not read. The normal graceful shutdown then
+finishes and running sessions are handled as at every other normal end. A client
+that reads slowly but finishes within the ten seconds receives its complete answer.
