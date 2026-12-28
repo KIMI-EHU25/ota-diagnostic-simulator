@@ -1210,7 +1210,10 @@ def test_report_of_hidden_completion_and_hidden_failure_is_unconfirmed_and_equal
 
         page = client.get(f"/sessions/{session_id}/report", params={"format": "html"})
         assert page.status_code == 200, page.text[:500]
-        assert "UNCONFIRMED" in page.text
+        # Check the readable row, not the embedded JSON that always contains the word.
+        readable = re.search(r"<tr><td>observed outcome</td><td>([^<]*)</td></tr>", page.text)
+        assert readable is not None, "the HTML has no readable observed outcome row"
+        assert html_lib.unescape(readable.group(1)) == "UNCONFIRMED", readable.group(1)
         assert "observed_outcome&quot;:&quot;COMPLETED" not in page.text
         assert "observed_outcome&quot;:&quot;FAILED" not in page.text
         assert "VERIFICATION_FAILED" not in page.text

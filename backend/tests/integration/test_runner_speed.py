@@ -559,10 +559,12 @@ def test_four_core_cases_in_real_time_at_30x_120x_and_instant_match_the_referenc
 ) -> None:
     """Real SystemClock and real DB: 30x, 120x and instant produce the same four cases.
 
-    The instant run is the uninterrupted reference.  Each session's own
-    ``started_at``/``finished_at`` must also cover at least its scheduled real time
-    (1095 or 740 intervals), so a speed cannot silently run faster than requested; the
-    30x run of the longest cases therefore takes about 36.5 s.
+    The instant run is the uninterrupted reference.  The test measures each session
+    with ``time.monotonic()`` from its start command until it is first seen as FINISHED;
+    that monotonic duration must cover at least its scheduled real time (1095 or 740
+    intervals), so a speed cannot silently run faster than requested and a calendar
+    clock correction cannot change the result; the 30x run of the longest cases
+    therefore takes about 36.5 s.
     """
 
     async def scenario() -> None:
@@ -578,14 +580,28 @@ def test_four_core_cases_in_real_time_at_30x_120x_and_instant_match_the_referenc
                         ids[(case, speed)] = await _create_session(
                             app_pool, owner, case, speed=speed
                         )
+                started_monotonic: dict[UUID, float] = {}
+                finished_monotonic: dict[UUID, float] = {}
                 for session_id in ids.values():
+                    started_monotonic[session_id] = time.monotonic()
                     await supervisor.start_session(session_id)
-                await _wait_until(
-                    lambda: _all_in_state(owner, list(ids.values())),
-                    timeout=600.0,
-                    what="the real-time 30x, 120x and instant runs to finish",
-                )
-                rows = await _runner_rows(owner, list(ids.values()))
+                deadline = time.monotonic() + 600.0
+                while len(finished_monotonic) < len(ids):
+                    rows = await _runner_rows(owner, list(ids.values()))
+                    for session_id, row in rows.items():
+                        if (
+                            session_id not in finished_monotonic
+                            and row["runner_state"] == "FINISHED"
+                        ):
+                            finished_monotonic[session_id] = time.monotonic()
+                    if len(finished_monotonic) == len(ids):
+                        break
+                    if time.monotonic() >= deadline:
+                        raise AssertionError(
+                            "timed out after 600s waiting for the real-time 30x, 120x "
+                            "and instant runs to finish"
+                        )
+                    await asyncio.sleep(0.002)
                 states = {key: await semantic_state(owner, sid) for key, sid in ids.items()}
 
             for case in CASES:
@@ -601,18 +617,16 @@ def test_four_core_cases_in_real_time_at_30x_120x_and_instant_match_the_referenc
                     assert _normalise_state(state, drop_speed_setting=True) == _normalise_state(
                         reference, drop_speed_setting=True
                     ), f"{context}: normalised rows differ from the instant reference"
-                    row = rows[ids[(case, speed)]]
-                    duration = (row["finished_at"] - row["started_at"]).total_seconds()
+                    session_id = ids[(case, speed)]
+                    duration = finished_monotonic[session_id] - started_monotonic[session_id]
                     scheduled = tick_count / speed
                     assert duration >= scheduled - 0.5, (
                         f"{context}: {duration:.2f}s for {tick_count} ticks is faster than "
                         f"the requested cadence ({scheduled:.2f}s)"
                     )
                     assert duration < 300.0, f"{context}: took {duration:.2f}s"
-                instant_row = rows[ids[(case, "instant")]]
-                instant_duration = (
-                    instant_row["finished_at"] - instant_row["started_at"]
-                ).total_seconds()
+                instant_id = ids[(case, "instant")]
+                instant_duration = finished_monotonic[instant_id] - started_monotonic[instant_id]
                 assert instant_duration > 0.0, case
         finally:
             await supervisor.stop()
