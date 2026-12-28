@@ -368,13 +368,15 @@ Six numbers describe different things and do not have to be equal.
 | Release of the repository | `v0.2.0-beta.1` | a state is published |
 | Python distribution, frontend package | `0.2.0b1`, `0.2.0-beta.1` | with each release |
 | Diagnostic engine (`ENGINE_VERSION`) | `0.2.0` | equal reports could lead to another conclusion |
-| Diagnostic policy | `1.0.0` | a rule or a threshold changes |
-| Recording format | `ota-recording/1` | the structure of the recorded files changes |
-| Database schema | `0003_runner_recovery` | a migration is added |
+| Diagnostic policy | `1.1.0` for new sessions; stored sessions keep `1.0.0` | a rule or a threshold changes |
+| Recording format | `ota-recording/2` | the structure of the recorded files changes |
+| Database schema | `0005_comparisons` | a migration is added |
 
 Sessions and recordings store the engine version to say which rules judged them. Storing and
-restoring the state for recovery changed no conclusion: the batch run and the recording are
-byte for byte the same as before. So the engine keeps its number and the recording stays valid.
+restoring the state for recovery changed no conclusion, so the engine keeps its number. The
+recording format changed to `ota-recording/2` when the present assessment, checks, check
+reasons and suspended ids were added; both recorded parts are regenerated and checked byte
+for byte. New sessions use policy 1.1.0; a stored session keeps its own policy row by hash.
 
 
 ## Present assessment and policy versions
@@ -384,10 +386,12 @@ OBSERVING, UNKNOWN) beside the unchanged summary, with the fixed-order `checks` 
 rules, then FINAL_REPORT or COVERAGE) and `suspended` finding ids. It uses what the rules
 calculated in this second; the remembered window starts (including the low-rate pattern
 start) are rule state, restored from the diagnostic checkpoint and kept independent of the
-age of a session. `assessment` is calculated and used on the recorded page; it is not
-stored in a database yet. New sessions use policy 1.1.0, with the new stall wording and
-the VERIFICATION_FAILED finding for a delivered FAILED report; a stored session keeps its
-own policy row by hash. The summary, findings, thresholds and rule events are unchanged.
+age of a session. `assessment` is calculated and used on the recorded page; its body is
+also stored as the payload of `ASSESSMENT_CHANGED` when it changes, and the runtime
+restores the last one after a restart. New sessions use policy 1.1.0, with the new stall
+wording and the VERIFICATION_FAILED finding for a delivered FAILED report; a stored
+session keeps its own policy row by hash. The summary, findings, thresholds and rule
+events are unchanged.
 
 
 ## Public event numbers and technician history

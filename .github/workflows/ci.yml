@@ -422,7 +422,7 @@ jobs:
                   kept = await connection.fetchval(
                       "select count(*) from observed.vehicles where synthetic_code = 'SYN-MIGRATE-KEEP'"
                   )
-                  assert revision == "0003_runner_recovery", revision
+                  assert revision == "0005_comparisons", revision
                   assert presets == 5, presets
                   assert vehicles == 2, vehicles
                   assert kept == 1, kept
