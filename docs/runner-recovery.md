@@ -134,6 +134,15 @@ therefore does not cancel the check or close the lock connection; the advisory l
 stays held and the other sessions keep running. Only a real connection failure makes
 the check fail, and the watcher notices that within a second.
 
+## Upgrading an older database
+
+Stop the server, run `migrate`, then `seed`, then start the server. A database made by
+`v0.2.0-beta.1` gets migration 0004/0005 plus the new default policy 1.1.0 row from
+`seed`; creating a session between `migrate` and `seed` would lack that policy row and
+answer 500. `seed` is idempotent and leaves existing rows as they are. `0004` refuses
+to downgrade (public numbers are a stable reference); `0005` can be downgraded to 0004,
+dropping the comparison view and tables.
+
 ## Database died (restart, failover, cut connection)
 
 1. The process stays alive. The lock connection notices the loss (checked at least every

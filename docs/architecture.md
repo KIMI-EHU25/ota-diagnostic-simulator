@@ -438,6 +438,8 @@ returns the hashed report JSON or one escaped self-contained HTML page, built fr
 public events and stored reports and independently checked against storage;
 `GET .../telemetry?format=csv` is the whole delivered history as UTF-8 CSV with formula
 and control-character guards; `GET .../ground-truth` requires the evaluator token
-(constant-time comparison, 403 first, 404/409/200, absent setting always 403) and is the
-one answer that may carry private fields. Migration 0005 adds `runner.comparisons`,
+(constant-time comparison, 403 first, 404/409/200, absent or empty `OTA_EVALUATOR_TOKEN`
+always 403; visible ASCII only, a malformed token refuses to start) and is the one answer
+that may carry private fields; it is sent with `Cache-Control: no-store`. Migration 0005
+adds `runner.comparisons`,
 `runner.comparison_sessions` and the read-only `technician.comparison_sessions` view.

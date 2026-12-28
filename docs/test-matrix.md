@@ -98,4 +98,9 @@ but contradicts none.
 | Area | Tests and purpose |
 |---|---|
 | COMPARISON-REPORT | `test_comparison_report.py` (compare order/notices, three-session bundle idempotency/limits/rollback, barrier once and resume, report snapshots/hash/timeline/independent verification, HTML/CSP escaping/print, CSV columns/formula guard, ground-truth token order, restart at barrier) |
+
+| Area | Tests and purpose |
 |---|---|
+| STREAM-EDGES | `test_technician_stream_edges.py` (no false resync from a lagging shared view; stuck reader aborted at the send limit and SIGTERM ends; SIGTERM ends a long replay; new stream 503 while stopping; event page reads only its own range; one public-number bound and 422; blocked refresh ends the stream without keepalive; state without an event; real resync when ahead; every stream ends at SIGTERM; 15 s keepalive; slow reader place back; two joining clients both 503 on DB failure) |
+| EQUIVALENCE | `test_technician_equivalence.py` (paired equal-report sessions with different hidden event count and different hidden times, commands during silence, every public answer equal; internal-number control differs by value) |
+| STREAM-CONSISTENCY | `test_technician_stream_consistency.py` (stream `state` equals GET diagnostics at every quiet open-finding second; a clock-only control would leave a stale body) |

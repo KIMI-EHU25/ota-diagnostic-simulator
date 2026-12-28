@@ -167,6 +167,13 @@ The application reads `OTA_DATABASE_URL` (role `ota_app`) and
 `postgresql+asyncpg://role:password@host:port/database`; passwords come only from the
 environment and are never printed, stored or included in an error.
 
+`OTA_EVALUATOR_TOKEN` is optional and enables `GET /api/v1/sessions/{id}/ground-truth`.
+It must be visible ASCII only: no space, line break, control character or non-ASCII
+letter. A malformed token — including bytes that are not UTF-8 — refuses to start; the
+startup error names the variable and never the value. An absent or empty token keeps the
+ground truth closed: every request answers 403. A successful truth answer carries
+`Cache-Control: no-store`.
+
 ```bash
 export OTA_BOOTSTRAP_DATABASE_URL=postgresql+asyncpg://postgres:ADMIN_PW@127.0.0.1:PORT/postgres
 export OTA_MIGRATION_DATABASE_URL=postgresql+asyncpg://ota_owner:OWNER_PW@127.0.0.1:PORT/ota_dev_test
@@ -174,7 +181,7 @@ export OTA_DATABASE_URL=postgresql+asyncpg://ota_app:APP_PW@127.0.0.1:PORT/ota_d
 export OTA_TECHNICIAN_DATABASE_URL=postgresql+asyncpg://ota_technician:TECH_PW@127.0.0.1:PORT/ota_dev_test
 
 python -m ota_sim.manage bootstrap   # create the three roles and database if missing
-python -m ota_sim.manage migrate     # Alembic head, revision 0003_runner_recovery
+python -m ota_sim.manage migrate     # Alembic head, revision 0005_comparisons
 python -m ota_sim.manage seed        # default policy, five presets, SYN-VEH-001 (idempotent)
 uvicorn ota_sim.api.app:app          # docs at /docs, routes under /api/v1
 ```
@@ -187,8 +194,13 @@ PostgreSQL accepts works: quotes, spaces, colons, percent signs, backslashes, do
 signs, double quotes and non-ASCII letters. `migrate` uses the asynchronous Alembic
 environment; the version table is `runner.alembic_version`; `alembic_version` is
 readable by `ota_app` but not writable. It applies `0001_initial`, then `0002_function_defaults` (the database-wide default-function revoke
-described above) and `0003_runner_recovery` (the ownership row and checkpoint/finding
-storage); `0001_initial` is never edited. `seed` inserts the default policy
+described above), `0003_runner_recovery` (the ownership row and checkpoint/finding
+storage), `0004_diagnosis_events` (public event numbers and assessment events) and
+`0005_comparisons` (comparison bundles and the comparison view); `0001_initial` is never edited.
+An upgrade of a database made by `v0.2.0-beta.1` or earlier must run **stop, `migrate`,
+`seed`, start** in that order: the new default policy 1.1.0 row is added by `seed`, and a
+session created before `seed` has run would lack its policy row and answer 500. `migrate`
+alone does not add policies; `seed` is idempotent and preserves existing rows. `seed` inserts the default policy
 hash/version/canonical JSON, the five version-1 presets (`healthy`, `actual_stall`,
 `stale_display`, `missing_telemetry`, `missing_telemetry_recovery`) with the engine's own
 `core_config` JSON, and `SYN-VEH-001`. It uses `ON CONFLICT DO NOTHING` and never updates
@@ -530,7 +542,9 @@ number and the public count. Existing rows are backfilled by internal order; the
 technician views expose the public number, the session's public cursor, and the
 vehicle code/profile. ASSESSMENT_CHANGED joins the event vocabulary and is written
 only when the stored assessment body changes. Migration 0004 cannot be downgraded:
-the public numbers are the stable reference; restore a backup.
+the public numbers are the stable reference; restore a backup. `0005_comparisons` does have a downgrade: it
+drops the comparison view and the two comparison tables; run it before downgrading 0004,
+which refuses because public numbers cannot be renumbered.
 
 
 ## Comparison bundles (0005)
@@ -541,4 +555,5 @@ session in at most one bundle. `technician.comparison_sessions` exposes only the
 comparison id, position, session id, barrier second and created time; no case or label.
 The app role may select and insert these rows; the technician sees only the view.
 The bundle is written in one transaction with the idempotency lookup, the three
-sessions, vehicles and presets; a failure leaves nothing. Downgrade is not supported.
+sessions, vehicles and presets; a failure leaves nothing. Its downgrade drops the view
+and both tables; downgrading past 0004 is refused.
