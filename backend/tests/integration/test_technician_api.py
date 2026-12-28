@@ -954,3 +954,49 @@ def test_live_client_replays_an_ended_session_to_completion(
     with pytest.raises(RuntimeError):
         stranger.show(wrong)
     assert stranger.view is None
+
+
+def test_page_sizes_default_fifty_and_limits_are_shared_by_sessions_telemetry_and_events(
+    api_client: httpx.Client,
+) -> None:
+    """Without a limit 50 rows; 200 accepted; 201 and 0 refused for all three lists."""
+
+    scenario_id = support.scenario_id_by_slug(api_client, "healthy")
+    for _ in range(60):
+        vehicle = support.create_vehicle(api_client)
+        created = support.create_session(api_client, vehicle["id"], scenario_id, speed=1)
+        assert created["id"]
+
+    default_sessions = api_client.get("/sessions")
+    assert default_sessions.status_code == 200, default_sessions.text[:400]
+    assert len(default_sessions.json()["items"]) == 50
+    assert default_sessions.json()["next_cursor"] is not None
+    wide_sessions = api_client.get("/sessions", params={"limit": 200})
+    assert wide_sessions.status_code == 200, wide_sessions.text[:400]
+    assert len(wide_sessions.json()["items"]) == 60
+    assert wide_sessions.json()["next_cursor"] is None
+    for bad in (0, 201):
+        assert api_client.get("/sessions", params={"limit": bad}).status_code == 422, bad
+
+    session = _new_session(api_client, speed="instant")
+    session_id = session["id"]
+    _start(api_client, session_id)
+    ended = _finished_snapshot(api_client, session_id)
+    assert ended.last_event_id > 50
+
+    for resource in ("telemetry", "events"):
+        default = api_client.get(f"/sessions/{session_id}/{resource}")
+        assert default.status_code == 200, default.text[:400]
+        assert len(default.json()["items"]) == 50, resource
+        assert default.json()["next_cursor"] is not None, resource
+        wide = api_client.get(f"/sessions/{session_id}/{resource}", params={"limit": 200})
+        assert wide.status_code == 200, wide.text[:400]
+        assert len(wide.json()["items"]) > 50, resource
+        assert len(wide.json()["items"]) <= 200, resource
+        for bad in (0, 201):
+            assert (
+                api_client.get(
+                    f"/sessions/{session_id}/{resource}", params={"limit": bad}
+                ).status_code
+                == 422
+            ), (resource, bad)

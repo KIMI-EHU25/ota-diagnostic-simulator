@@ -1083,6 +1083,158 @@ def test_report_of_a_final_report_has_no_missing_text_and_a_stable_hash(
     assert other.software_version == "another-program-version"
 
 
+def _report_without_ids_times_end_and_silence(
+    report: dict[str, Any], *, end_sim_ms: int, silence_ms: int
+) -> dict[str, Any]:
+    """Make two reports comparable when ids, wall clocks and the visible end differ.
+
+    The end of the simulation and the silence that follows the last report may be seen
+    (CONTRACTS.md); everything else a technician reads must be the same.
+    """
+
+    uuid_pattern = re.compile(
+        r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE
+    )
+    time_pattern = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z")
+
+    def clean(value: Any, key: str | None = None) -> Any:
+        if isinstance(value, dict):
+            return {
+                k: ("<code>" if k == "synthetic_code" else clean(v, k))
+                for k, v in value.items()
+                if k != "content_sha256"
+            }
+        if isinstance(value, list):
+            return [clean(v, key) for v in value]
+        if isinstance(value, str):
+            text = uuid_pattern.sub("<id>", value)
+            return time_pattern.sub("<time>", text)
+        if isinstance(value, int) and not isinstance(value, bool):
+            if key == "cutoff_sim_ms" or value == end_sim_ms:
+                return "<end>"
+            if key in {"age_ms", "duration_ms"} and value == silence_ms:
+                return "<silence>"
+            if value == silence_ms:
+                return "<silence>"
+        return value
+
+    return clean(report)
+
+
+def test_report_of_hidden_completion_and_hidden_failure_is_unconfirmed_and_equal(
+    client: httpx.Client, comparison_urls: support.DatabaseUrls
+) -> None:
+    """A secret COMPLETED and a secret FAILED look the same: both UNCONFIRMED, JSON and HTML."""
+
+    session_ids: list[str] = []
+    for failing in (False, True):
+        vehicle = support.create_vehicle(client)
+        scenario_id = support.scenario_id_by_slug(client, "healthy")
+        created = support.create_session(
+            client, vehicle["id"], scenario_id, speed=120, target_version="SYN-1.5.0"
+        )
+        session_id = created["id"]
+        fault: dict[str, Any] = {"telemetry_suppression": {"after_download_ms": 400_000}}
+        if failing:
+            fault["verification_failure"] = True
+        extra = json.dumps({"faults": fault})
+
+        async def configure(sid: str = session_id, payload: str = extra) -> None:
+            async with support.connected(comparison_urls.owner_dsn) as owner:
+                await owner.execute(
+                    "UPDATE private.simulation_configs SET config = config || $2::jsonb "
+                    "WHERE session_id = $1",
+                    UUID(sid),
+                    payload,
+                )
+
+        asyncio.run(configure())
+        started = client.post(f"/sessions/{session_id}/start")
+        assert started.status_code == 200, started.text[:400]
+        session_ids.append(session_id)
+
+    for session_id in session_ids:
+        _wait_for(
+            client,
+            session_id,
+            lambda s: s["runner_state"] == "FINISHED",
+            timeout=120,
+            what="a hidden completion",
+        )
+
+    async def hidden_rows() -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        async with support.connected(comparison_urls.owner_dsn) as owner:
+            for session_id in session_ids:
+                stage = await owner.fetchval(
+                    "SELECT to_stage FROM private.state_transitions "
+                    "WHERE session_id = $1 ORDER BY event_id DESC LIMIT 1",
+                    UUID(session_id),
+                )
+                truth = await owner.fetchrow(
+                    "SELECT internal_outcome, failure_reason FROM private.session_truth "
+                    "WHERE session_id = $1",
+                    UUID(session_id),
+                )
+                rows.append(
+                    {
+                        "last_hidden_stage": stage,
+                        "internal_outcome": truth["internal_outcome"],
+                        "failure_reason": truth["failure_reason"],
+                    }
+                )
+        return rows
+
+    hidden = asyncio.run(hidden_rows())
+    assert [row["last_hidden_stage"] for row in hidden] == ["COMPLETED", "FAILED"], hidden
+    assert [row["internal_outcome"] for row in hidden] == ["COMPLETED", "FAILED"], hidden
+    assert hidden[0]["failure_reason"] is None and hidden[1]["failure_reason"], hidden
+
+    reports: list[dict[str, Any]] = []
+    contents: list[dict[str, Any]] = []
+    for index, session_id in enumerate(session_ids):
+        response = client.get(f"/sessions/{session_id}/report")
+        assert response.status_code == 200, response.text[:500]
+        validated = contract.Report.model_validate(response.json())
+        content = validated.content
+        assert content.session.observed_outcome == "UNCONFIRMED", content.session.observed_outcome
+        assert '"observed_outcome":"UNCONFIRMED"' in response.text
+        assert '"observed_outcome":"COMPLETED"' not in response.text
+        assert '"observed_outcome":"FAILED"' not in response.text
+        # A hidden failure/reason never appears as an outcome or a reason text.
+        assert "VERIFICATION_FAILED" not in response.text
+        if hidden[index]["failure_reason"]:
+            assert hidden[index]["failure_reason"] not in response.text
+        contents.append(response.json()["content"])
+        reports.append(response.json())
+
+        page = client.get(f"/sessions/{session_id}/report", params={"format": "html"})
+        assert page.status_code == 200, page.text[:500]
+        assert "UNCONFIRMED" in page.text
+        assert "observed_outcome&quot;:&quot;COMPLETED" not in page.text
+        assert "observed_outcome&quot;:&quot;FAILED" not in page.text
+        assert "VERIFICATION_FAILED" not in page.text
+
+    first, second = reports
+    assert first["content"]["session"]["observed_outcome"] == "UNCONFIRMED"
+    assert second["content"]["session"]["observed_outcome"] == "UNCONFIRMED"
+    ends = [content["cutoff_sim_ms"] for content in contents]
+    assert ends == [1_095_000, 900_000], ends
+    silences = [content["evidence"]["age_ms"] for content in contents]
+    assert silences[0] != silences[1], silences
+    normalized = [
+        _report_without_ids_times_end_and_silence(
+            report,
+            end_sim_ms=content["cutoff_sim_ms"],
+            silence_ms=content["evidence"]["age_ms"],
+        )
+        for report, content in zip(reports, contents, strict=True)
+    ]
+    assert normalized[0] == normalized[1], (
+        "the hidden-completion reports differ beyond ids, clocks, end and silence"
+    )
+
+
 def test_report_timeline_is_complete_and_matches_every_public_event(
     client: httpx.Client,
 ) -> None:
