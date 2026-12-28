@@ -1080,6 +1080,9 @@ def test_unread_large_report_is_aborted_and_sigterm_ends_the_server(
             _start(client, running["id"])
         # The report is many megabytes; the client reads only the response headers.
         stuck = _stuck_connection(server, f"/api/v1/sessions/{session_id}/report?format=html")
+        # One other request must not prune a connection whose bytes are still queued.
+        with httpx.Client(base_url=server.api_url, timeout=30.0) as other:
+            assert other.get("/health/live").status_code == 200
         time.sleep(1.0)
         process = server.process
         assert process is not None and process.poll() is None
@@ -1123,7 +1126,8 @@ def test_a_slow_reader_that_finishes_within_ten_seconds_gets_the_whole_report(
     try:
         session_id, _ = _big_paused_report_session(server, stream_urls)
         reader = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        reader.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        # A larger buffer than the stuck clients: this reader really drains 14.6 MB.
+        reader.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
         reader.settimeout(20.0)
         reader.connect(("127.0.0.1", server.port))
         reader.sendall(
