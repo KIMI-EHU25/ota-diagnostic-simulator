@@ -33,6 +33,7 @@ import pytest
 
 from ota_sim.api import contract_models as contract
 from ota_sim.api import technician_views as views
+from ota_sim.api.technician_routes import StreamRegistry
 
 from . import support
 from .support import DatabaseUrls, assert_error, connected
@@ -448,29 +449,60 @@ def test_stream_does_not_resync_when_only_the_shared_view_lags(
 
 
 def _big_ended_session(server: support.ApiServer, urls: DatabaseUrls) -> tuple[str, int]:
-    """An ended session with 5,000 repeated events: enough to fill the send buffers."""
+    """An ended session whose replay/report is larger than Linux's grown send buffer."""
 
     with httpx.Client(base_url=server.api_url, timeout=120.0) as client:
         created = _new_session(client, speed="instant")
         session_id = created["id"]
         _start(client, session_id)
         ended = _finished_snapshot(client, session_id)
-        _append_filler_events(urls, session_id, 5000)
-        total = ended.last_event_id + 5000
+        _append_filler_events(urls, session_id, 40000)
+        total = ended.last_event_id + 40000
         assert _snapshot(client, session_id).last_event_id == total
     return session_id, total
+
+
+def _big_paused_report_session(server: support.ApiServer, urls: DatabaseUrls) -> tuple[str, int]:
+    """A paused session with 40,000 valid repeated pause events for a large report.
+
+    Pausing first stops the runner from writing rows while the report is requested.
+    The filler copies the real SESSION_PAUSED event, so the timeline still matches
+    the session state (a repeated SESSION_FINISHED filler would not be a report).
+    """
+
+    with httpx.Client(base_url=server.api_url, timeout=120.0) as client:
+        created = _new_session(client, speed=1)
+        session_id = created["id"]
+        _start(client, session_id)
+        paused = client.post(f"/sessions/{session_id}/pause")
+        assert paused.status_code == 200, paused.text[:500]
+        _append_filler_events(urls, session_id, 40000)
+        total = _snapshot(client, session_id).last_event_id
+    return session_id, total
+
+
+def _stuck_connection(server: support.ApiServer, target: str) -> socket.socket:
+    """Open a GET with a 4096-byte receive buffer, read headers, then stop reading.
+
+    Set before connect: the small buffer must exist for the handshake, otherwise the
+    kernel auto-tunes the receive window and several Linux megabytes fit in the socket.
+    """
+
+    stuck = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    stuck.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    stuck.settimeout(20.0)
+    stuck.connect(("127.0.0.1", server.port))
+    stuck.sendall(
+        f"GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".encode("ascii")
+    )
+    assert stuck.recv(4096).startswith(b"HTTP/1.1 200")
+    return stuck
 
 
 def _stuck_stream(server: support.ApiServer, session_id: str) -> socket.socket:
     """Open a stream, read its headers once, then stop reading."""
 
-    stuck = socket.create_connection(("127.0.0.1", server.port), timeout=20.0)
-    stuck.sendall(
-        f"GET /api/v1/sessions/{session_id}/stream?after=0 HTTP/1.1\r\n"
-        "Host: 127.0.0.1\r\nConnection: close\r\n\r\n".encode("ascii")
-    )
-    assert stuck.recv(4096).startswith(b"HTTP/1.1 200")
-    return stuck
+    return _stuck_connection(server, f"/api/v1/sessions/{session_id}/stream?after=0")
 
 
 def test_a_stuck_reader_is_aborted_at_the_send_limit_so_sigterm_ends_the_server(
@@ -1010,3 +1042,144 @@ def test_two_clients_joining_while_the_database_fails_both_get_503(
 
     assert_error(first_response, 503, "DATABASE_UNAVAILABLE")
     assert_error(second_response, 503, "DATABASE_UNAVAILABLE")
+
+
+# --------------------------------------------------------------------------------------
+# Shutdown with a large answer nobody reads (every route, not only the stream)
+# --------------------------------------------------------------------------------------
+
+
+def _read_until_close(sock: socket.socket, first: bytes, *, pause: float) -> tuple[bytes, float]:
+    """Read an HTTP response slowly but steadily to EOF; return header/body and time."""
+
+    chunks = [first]
+    started = time.monotonic()
+    with contextlib.suppress(socket.timeout):
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            if pause:
+                time.sleep(pause)
+    return b"".join(chunks), time.monotonic() - started
+
+
+def test_unread_large_report_is_aborted_and_sigterm_ends_the_server(
+    stream_urls: DatabaseUrls, tmp_path: Any
+) -> None:
+    """A report nobody reads is not allowed to hold shutdown past 10 s."""
+
+    support.reset_database(stream_urls)
+    server = support.start_api_server(stream_urls, tmp_path / "report-unread.log")
+    stuck: socket.socket | None = None
+    try:
+        session_id, _ = _big_paused_report_session(server, stream_urls)
+        with httpx.Client(base_url=server.api_url, timeout=30.0) as client:
+            running = _new_session(client, speed=1)
+            _start(client, running["id"])
+        # The report is many megabytes; the client reads only the response headers.
+        stuck = _stuck_connection(server, f"/api/v1/sessions/{session_id}/report?format=html")
+        time.sleep(1.0)
+        process = server.process
+        assert process is not None and process.poll() is None
+        started = time.monotonic()
+        process.send_signal(signal.SIGTERM)
+        try:
+            process.wait(timeout=15.0)
+        except Exception:
+            process.kill()
+            process.wait(timeout=5.0)
+            raise AssertionError("SIGTERM did not end the server within 15 s") from None
+        assert time.monotonic() - started < 15.0
+
+        async def running_row() -> dict[str, Any]:
+            async with connected(stream_urls.owner_dsn) as owner:
+                row = await owner.fetchrow(
+                    "SELECT runner_state, sim_ms FROM runner.runner_states WHERE session_id = $1",
+                    UUID(running["id"]),
+                )
+                assert row is not None
+                return dict(row)
+
+        row = asyncio.run(running_row())
+        # A normal graceful end never cancels the running session; the next takeover
+        # pauses it. It is still a live session here, not a failed or finished one.
+        assert row["runner_state"] in ("RUNNING", "RESTART_PAUSED"), row
+    finally:
+        if stuck is not None:
+            stuck.close()
+        server.stop()
+
+
+def test_a_slow_reader_that_finishes_within_ten_seconds_gets_the_whole_report(
+    stream_urls: DatabaseUrls, tmp_path: Any
+) -> None:
+    """The ten-second abort is for a connection still open at the limit, not a slow one."""
+
+    support.reset_database(stream_urls)
+    server = support.start_api_server(stream_urls, tmp_path / "report-slow-reader.log")
+    reader: socket.socket | None = None
+    try:
+        session_id, _ = _big_paused_report_session(server, stream_urls)
+        reader = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        reader.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        reader.settimeout(20.0)
+        reader.connect(("127.0.0.1", server.port))
+        reader.sendall(
+            f"GET /api/v1/sessions/{session_id}/report?format=html HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\nConnection: close\r\n\r\n".encode("ascii")
+        )
+        first = reader.recv(4096)
+        assert first.startswith(b"HTTP/1.1 200"), first[:80]
+        process = server.process
+        assert process is not None and process.poll() is None
+        process.send_signal(signal.SIGTERM)
+        data, elapsed = _read_until_close(reader, first, pause=0.01)
+        assert elapsed < 10.0, elapsed
+        header, body = data.split(b"\r\n\r\n", 1)
+        content_length = next(
+            int(line.split(b":", 1)[1].strip())
+            for line in header.split(b"\r\n")
+            if line.lower().startswith(b"content-length:")
+        )
+        assert len(body) == content_length, (len(body), content_length)
+        assert len(body) > 8_000_000, len(body)
+        assert b"<!doctype html>" in body[:200]
+        process.wait(timeout=15.0)
+    finally:
+        if reader is not None:
+            reader.close()
+        server.stop()
+
+
+# --------------------------------------------------------------------------------------
+# A failed page task must not stay in the shared cache after its last client left
+# --------------------------------------------------------------------------------------
+
+
+def test_a_failed_page_task_is_removed_from_the_shared_cache() -> None:
+    async def scenario() -> None:
+        registry = StreamRegistry(None)  # type: ignore[arg-type]
+        session_id = UUID(int=1)
+        key = (session_id, 0, 2)
+
+        async def failing(*_: Any) -> tuple[str, int]:
+            raise views.ContractRefused("page failed for the test")
+
+        registry._read_page = failing  # type: ignore[method-assign]
+        task = registry.page_task(*key)
+        with pytest.raises(views.ContractRefused):
+            await task
+        await asyncio.sleep(0)
+        assert key not in registry._pages, "a failed page task stayed cached"
+
+        async def succeeding(*_: Any) -> tuple[str, int]:
+            return "ok", 2
+
+        registry._read_page = succeeding  # type: ignore[method-assign]
+        again = registry.page_task(*key)
+        assert await again == ("ok", 2)
+        assert key in registry._pages
+
+    asyncio.run(scenario())
