@@ -1,4 +1,4 @@
-"""technician reads technician routes: diagnostics, events, telemetry and the live stream.
+"""Technician routes: diagnostics, events, telemetry and the live stream.
 
 One shared reader per watched session polls the technician view at most ten times
 per second and builds a Snapshot only when a value that is not part of ``clock``
@@ -40,8 +40,12 @@ logger = logging.getLogger("ota_sim.api.technician")
 PAGE = 200
 PAGE_CACHE_SIZE = 32
 POLL_SECONDS = 0.1
+PAGE_WAIT_STEP_SECONDS = 0.2
 KEEPALIVE_SECONDS = 15.0
 SEND_TIMEOUT_SECONDS = 10.0
+# A refresh that has not finished after this many seconds means the database is
+# blocked; the stream then ends instead of sending keepalives from a frozen picture.
+REFRESH_TIMEOUT_SECONDS = 4.0
 CURSOR_PATTERN = re.compile(r"^[0-9]{1,10}$")
 
 STREAM_HEADERS = {"Cache-Control": "no-store", "X-Accel-Buffering": "no"}
@@ -50,6 +54,29 @@ STREAM_MEDIA_TYPE = "text/event-stream; charset=utf-8"
 
 def _sse(name: str, data: str) -> str:
     return f"event: {name}\ndata: {data}\n\n"
+
+
+class ServerStopping(Exception):
+    """A new stream was asked for while the server is stopping."""
+
+
+class _Stopped(Exception):
+    """The stream was stopped while it waited for a shared event page."""
+
+
+def _stopping_error() -> ApiError:
+    return ApiError(
+        503,
+        "DATABASE_UNAVAILABLE",
+        message="The server is shutting down; no new stream is opened.",
+    )
+
+
+def _consume_page_exception(task: asyncio.Task[Any]) -> None:
+    """Read a shared page's exception so an abandoned page leaves no warning behind."""
+
+    if not task.cancelled():
+        task.exception()
 
 
 def _event_message(event: contract.Event) -> str:
@@ -102,6 +129,8 @@ class StreamRegistry:
             self._heads.pop(head.sid, None)
 
     async def join(self, session_id: Any) -> _Head:
+        if self.stopping:
+            raise ServerStopping()
         head = self._heads.get(session_id)
         if head is None or head.stopped:
             head = _Head(self, session_id)
@@ -109,15 +138,26 @@ class StreamRegistry:
         head.users += 1
         try:
             if head.view is None:
-                await head.refresh()
+                try:
+                    await asyncio.wait_for(head.refresh(), REFRESH_TIMEOUT_SECONDS)
+                except TimeoutError:
+                    error = TimeoutError("stream initial state timed out")
+                    head.fail(error)
+                    raise error from None
+            if self.stopping:
+                raise ServerStopping()
             if head.stopped or head.view is None:
+                # The reader may have failed for another caller waiting on the same
+                # lock; give that caller the same answer instead of a second 500.
+                if head.error is not None:
+                    raise head.error
                 raise views.ContractRefused("stream initial state")
             if head.task is None:
                 head.task = asyncio.create_task(
                     head.loop(), name=f"technician-stream-reader-{session_id}"
                 )
-        except BaseException:
-            head.fail()
+        except BaseException as exc:
+            head.fail(exc)
             head.release()
             raise
         return head
@@ -131,6 +171,7 @@ class StreamRegistry:
                 self._read_page(session_id, after, up_to),
                 name=f"technician-stream-page-{session_id}-{after}",
             )
+            task.add_done_callback(_consume_page_exception)
             self._pages[key] = task
             while len(self._pages) > PAGE_CACHE_SIZE:
                 self._pages.popitem(last=False)
@@ -178,6 +219,8 @@ class _Head:
         self.lock = asyncio.Lock()
         self.changed = asyncio.Event()
         self.stopped = False
+        self.error: BaseException | None = None
+        self.last_ok = time.monotonic()
         self.task: asyncio.Task[None] | None = None
 
     # -- key of the values outside ``clock`` --------------------------------
@@ -223,6 +266,14 @@ class _Head:
             row = (await conn.execute(query, {"session_id": self.sid})).mappings().first()
         return dict(row) if row is not None else None
 
+    async def read_head(self) -> int | None:
+        """The public position in the database now, or None when the session is gone."""
+
+        query = text("SELECT last_event_id FROM technician.sessions WHERE id = :session_id")
+        async with self.registry.pool.connect() as conn:
+            row = (await conn.execute(query, {"session_id": self.sid})).mappings().first()
+        return None if row is None else int(row["last_event_id"])
+
     # -- refresh -----------------------------------------------------------
     async def refresh(self) -> None:
         async with self.lock:
@@ -233,6 +284,7 @@ class _Head:
                 raise views.SessionAbsent(str(self.sid))
             key = self._key_from_row(row)
             if self.view is not None and key == self.key:
+                self.last_ok = time.monotonic()
                 return
             async with views.read_moment(self.registry.pool) as conn:
                 snapshot = await views.build_snapshot(conn, self.sid)
@@ -270,6 +322,7 @@ class _Head:
                     over=over,
                 )
             self.key = key
+            self.last_ok = time.monotonic()
             self.changed.set()
 
     async def loop(self) -> None:
@@ -279,7 +332,11 @@ class _Head:
                 if self.stopped:
                     return
                 try:
-                    await self.refresh()
+                    await asyncio.wait_for(self.refresh(), REFRESH_TIMEOUT_SECONDS)
+                except TimeoutError:
+                    logger.error("technician stream reader timed out session=%s", self.sid)
+                    self.fail()
+                    return
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -294,9 +351,15 @@ class _Head:
             return
 
     # -- life cycle --------------------------------------------------------
-    def fail(self) -> None:
+    def fail(self, error: BaseException | None = None) -> None:
         """End every stream of this session and stop the reader."""
 
+        if (
+            error is not None
+            and not isinstance(error, asyncio.CancelledError)
+            and self.error is None
+        ):
+            self.error = error
         self.stopped = True
         self.changed.set()
         self.registry.forget(self)
@@ -328,6 +391,53 @@ def _max_streams_error(limit: int, current: int) -> ApiError:
     )
 
 
+def _transport_of(send: Any) -> Any | None:
+    """The asyncio transport under an ASGI ``send`` callable, when it can be found.
+
+    ASGI has no "abort this connection" message. Uvicorn's HTTP cycle owns the
+    connection transport, and this application's middleware wraps ``send`` in
+    closures; walking the closure chain finds that cycle so a client that stops
+    reading can be aborted. A polite close would wait for the unsent bytes and
+    hold the end of the server until the client reads or leaves.
+    """
+
+    seen: set[int] = set()
+    pending: list[Any] = [send]
+    while pending:
+        candidate = pending.pop()
+        if id(candidate) in seen:
+            continue
+        seen.add(id(candidate))
+        owner = getattr(candidate, "__self__", None)
+        transport = getattr(owner, "transport", None)
+        if transport is not None and callable(getattr(transport, "abort", None)):
+            return transport
+        try:
+            closure = getattr(candidate, "__closure__", None)
+        except Exception:  # pragma: no cover - defensive only
+            closure = None
+        for cell in closure or ():
+            try:
+                value = cell.cell_contents
+            except ValueError:
+                continue
+            if callable(value):
+                pending.append(value)
+        func = getattr(candidate, "func", None)
+        if callable(func):
+            pending.append(func)
+    return None
+
+
+def _abort_transport(transport: Any | None) -> None:
+    """Drop a connection without waiting for the bytes still queued for its client."""
+
+    if transport is None:  # pragma: no cover - a server that exposes no transport
+        return
+    with contextlib.suppress(Exception):
+        transport.abort()
+
+
 class _TechnicianStreamResponse(StreamingResponse):
     """Streams SSE with a 10 s send bound, always giving the stream place back."""
 
@@ -349,10 +459,15 @@ class _TechnicianStreamResponse(StreamingResponse):
         self.head = head
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        transport = _transport_of(send)
+
         async def limited_send(message: Any) -> None:
             try:
                 await asyncio.wait_for(send(message), SEND_TIMEOUT_SECONDS)
             except TimeoutError:
+                # The reader stopped taking bytes. Abort the connection: a polite
+                # close waits for the unsent bytes and would hold SIGTERM.
+                _abort_transport(transport)
                 raise ConnectionResetError("slow client") from None
 
         try:
@@ -372,6 +487,17 @@ class _TechnicianStreamResponse(StreamingResponse):
             self.head.release()
 
 
+async def _wait_for_page(task: asyncio.Task[tuple[str, int]], head: _Head) -> tuple[str, int]:
+    """Await one shared page, but end the wait when the stream is stopped."""
+
+    while True:
+        done, _ = await asyncio.wait({task}, timeout=PAGE_WAIT_STEP_SECONDS)
+        if task in done:
+            return task.result()
+        if head.stopped:
+            raise _Stopped
+
+
 async def _stream_generator(
     registry: StreamRegistry, head: _Head, position: int
 ) -> AsyncIterator[str]:
@@ -382,29 +508,54 @@ async def _stream_generator(
     sent_clock: str | None = None
     try:
         yield "retry: 2000\n\n"
-        view = head.view
-        if view is None or head.stopped:
-            return
-        if position > view.last_event_id:
-            resync = contract.Resync(reason="CURSOR_AHEAD", last_event_id=view.last_event_id)
-            yield _sse("resync", resync.model_dump_json())
-            return
 
         while True:
             view = head.view
             if head.stopped or view is None:
                 return
             if position > view.last_event_id:
-                resync = contract.Resync(reason="CURSOR_AHEAD", last_event_id=view.last_event_id)
-                yield _sse("resync", resync.model_dump_json())
-                return
+                # Another viewer shares this reader, so the shared view can be one
+                # poll behind the snapshot the client has just read. The database,
+                # not the shared view, decides whether the cursor is really ahead.
+                try:
+                    ahead_of = await asyncio.wait_for(head.read_head(), REFRESH_TIMEOUT_SECONDS)
+                except TimeoutError:
+                    head.fail()
+                    logger.error("technician stream head read timed out session=%s", head.sid)
+                    return
+                if ahead_of is None or head.stopped:
+                    return
+                if position > ahead_of:
+                    resync = contract.Resync(reason="CURSOR_AHEAD", last_event_id=ahead_of)
+                    yield _sse("resync", resync.model_dump_json())
+                    return
+                # Only the shared view was behind. Bring it to the database moment
+                # and go on: the client's number is not ahead.
+                try:
+                    await asyncio.wait_for(head.refresh(), REFRESH_TIMEOUT_SECONDS)
+                except TimeoutError:
+                    head.fail()
+                    logger.error("technician stream refresh timed out session=%s", head.sid)
+                    return
+                view = head.view
+                if head.stopped or view is None:
+                    return
+                if position > view.last_event_id:
+                    # The fresh head said otherwise; wait a poll instead of spinning.
+                    await asyncio.sleep(POLL_SECONDS)
+                continue
 
             # All numbered events up to the position of this state, never joined.
             while position < view.last_event_id:
+                if head.stopped:
+                    return
                 key = (head.sid, position, view.last_event_id)
                 task = registry.page_task(head.sid, position, view.last_event_id)
                 try:
-                    text_out, new_position = await asyncio.shield(task)
+                    text_out, new_position = await _wait_for_page(task, head)
+                except _Stopped:
+                    registry.drop_page(key, task)
+                    return
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -416,6 +567,8 @@ async def _stream_generator(
                         type(exc).__name__,
                     )
                     return
+                if head.stopped:
+                    return
                 if new_position <= position:
                     head.fail()
                     logger.error("technician stream page did not advance session=%s", head.sid)
@@ -424,6 +577,8 @@ async def _stream_generator(
                 yield text_out
                 beat = time.monotonic()
 
+            if head.stopped:
+                return
             messaged = False
             if view.version != version:
                 yield _sse("state", view.state_json)
@@ -453,6 +608,10 @@ async def _stream_generator(
                     break
                 remaining = beat + KEEPALIVE_SECONDS - time.monotonic()
                 if remaining <= 0:
+                    if time.monotonic() - head.last_ok > REFRESH_TIMEOUT_SECONDS:
+                        # The reader has not completed a refresh for longer than its
+                        # limit: the picture is frozen. End instead of keeping it alive.
+                        return
                     keepalive = contract.Keepalive(server_time_at=datetime.now(UTC))
                     yield _sse("keepalive", keepalive.model_dump_json())
                     beat = time.monotonic()
@@ -467,7 +626,7 @@ async def _stream_generator(
     except asyncio.CancelledError:
         raise
     except Exception as exc:
-        head.fail()
+        head.fail(exc)
         logger.error(
             "technician stream failed session=%s exception_type=%s",
             head.sid,
@@ -528,7 +687,7 @@ def _check_query(request: Request, allowed: frozenset[str]) -> None:
         seen.add(key)
 
 
-# The new routes document the batch-A Problem shape and the contract descriptions.
+# The new routes document the published Problem shape and the contract descriptions.
 _CONTRACT_ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
     408: {
         "model": contract.Problem,
@@ -733,11 +892,16 @@ def build_router(technician_pool: TechnicianPool, streams: StreamRegistry) -> AP
         last_event_id: Annotated[str | None, Header()] = None,
     ) -> Response:
         _check_query(request, frozenset({"after", "numbering"}))
+        if streams.stopping:
+            # A stream opened after stop_all() would never be ended by that stop.
+            raise _stopping_error()
         raw: str | None = last_event_id
         if raw is not None:
             if not CURSOR_PATTERN.fullmatch(raw):
                 raise ApiError.validation("header.last_event_id", "invalid_cursor")
         elif after is not None:
+            if after > views.MAX_PUBLIC_NUMBER:
+                raise ApiError.validation("query.after", "out_of_range")
             raw = str(after)
         position = int(raw) if raw is not None else 0
 
@@ -772,6 +936,12 @@ def build_router(technician_pool: TechnicianPool, streams: StreamRegistry) -> AP
         except views.ContractRefused:
             streams.open -= 1
             raise ApiError(500, "INTERNAL_ERROR") from None
+        except ServerStopping:
+            streams.open -= 1
+            raise _stopping_error() from None
+        except TimeoutError:
+            streams.open -= 1
+            raise ApiError(503, "DATABASE_UNAVAILABLE") from None
         except BaseException:
             streams.open -= 1
             raise

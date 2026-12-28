@@ -71,7 +71,7 @@ STORED_SESSION_LIMIT = "The stored-session limit is reached; nothing is stored."
 LIVE_SESSION_LIMIT = "The live-session limit is reached; the state is unchanged."
 PAYLOAD_TOO_LARGE = "The request body exceeds the 65536-byte limit."
 REQUEST_TIMEOUT = "The request body was not received within 10 seconds."
-# The batch-A routes document the contract Problem shape and its wording; the earlier
+# The new routes document the contract Problem shape and its wording; the earlier
 # routes keep the wording they had.
 UNKNOWN_ID = "Unknown id."
 STATE_CONFLICT = "The state or an earlier request does not allow this; details say why."

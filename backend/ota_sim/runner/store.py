@@ -37,7 +37,7 @@ from ota_sim.persistence.events import (
     TelemetryReceivedPayload,
 )
 from ota_sim.persistence.pools import ApplicationPool
-from ota_sim.runner.barrier import pause_at_barrier
+from ota_sim.runner.barrier import barrier_second, pause_at_barrier
 from ota_sim.runner.config import (
     CHECKPOINT_SCHEMA_VERSION,
     CONFIG_SCHEMA_VERSION,
@@ -122,6 +122,10 @@ class SessionRuntime:
     # The last stored ASSESSMENT_CHANGED payload, compared on every tick and read
     # back from the event log on restart so a change is written once, never twice.
     last_assessment: dict[str, Any] | None = None
+    # The bundle barrier second, read once when the session was started or loaded.
+    # A tick never asks for it again; only the barrier second checks for an earlier
+    # barrier pause.
+    barrier_sim_ms: int | None = None
 
     @property
     def sim_ms(self) -> int:
@@ -204,6 +208,7 @@ def new_runtime(
     owner_epoch: int,
     speed: int | str,
     started_at: datetime | None,
+    barrier_sim_ms: int | None = None,
 ) -> SessionRuntime:
     """Build the in-memory engines for a busily starting CREATED session."""
 
@@ -237,6 +242,7 @@ def new_runtime(
         last_accepted_sequence=0,
         last_accepted_source_sim_ms=-1,
         last_assessment=None,
+        barrier_sim_ms=barrier_sim_ms,
     )
 
 
@@ -770,6 +776,8 @@ async def start_session_transaction(
         if session is None or config_row is None:
             raise StateUnreadable("session config is missing")
         policy = await _load_session_policy(conn, str(session["policy_hash"]))
+        # Read the bundle barrier once, here; the runtime keeps it for every tick.
+        barrier_sim_ms = await barrier_second(conn, session_id)
         if int(config_row["config_schema_version"]) != CONFIG_SCHEMA_VERSION:
             raise StateUnreadable("policy or config version does not match")
         try:
@@ -788,6 +796,7 @@ async def start_session_transaction(
                 owner_epoch=owner_epoch,
                 speed=state.speed,
                 started_at=datetime.now(UTC),
+                barrier_sim_ms=barrier_sim_ms,
             )
         except StateUnreadable:
             raise
@@ -1469,6 +1478,8 @@ async def load_runtime(
                 raise StateUnreadable("stored finding is invalid") from error
             finding_map[finding.occurrence_id] = finding
 
+        # Read the bundle barrier once, here; the runtime keeps it for every tick.
+        barrier_sim_ms = await barrier_second(conn, session_id)
         runtime = SessionRuntime(
             session_id=session_id,
             vehicle_id=session["vehicle_id"],
@@ -1494,6 +1505,7 @@ async def load_runtime(
                 accepted_reports[-1].source_sim_ms if accepted_reports else -1
             ),
             last_assessment=last_assessment,
+            barrier_sim_ms=barrier_sim_ms,
         )
         return LoadedRuntime(runner=runner, runtime=runtime)
 

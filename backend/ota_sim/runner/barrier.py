@@ -13,6 +13,13 @@ runs inside that transaction and returns the new internal event cursor when it
 paused the session, or ``None`` when this tick is not the barrier stop. The caller
 must then stop ticking the task instead of committing the planned tick.
 
+The barrier second is read once, when the runtime is started or loaded, and kept in
+``SessionRuntime.barrier_sim_ms``; a tick never queries it again. The event budget is
+the same as for every other non-cancel event: the last row stays reserved for
+``RESOURCE_LIMIT``. A barrier pause that reaches N-1 also writes ``RESOURCE_LIMIT``
+at N and finishes the session; a pause that does not fit below the reserved row is
+not written and the normal tick path ends the session at the limit.
+
 The module deliberately imports ``SessionRuntime`` only for type checking: the
 runner store imports this module, and the barrier must not import the store back.
 """
@@ -20,6 +27,7 @@ runner store imports this module, and the barrier must not import the store back
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import text
@@ -27,6 +35,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 
 from ota_sim.persistence.events import SessionPausedPayload, append_event
 from ota_sim.runner.limits import Limits
+from ota_sim.runner.state import RunnerStatus
 
 if TYPE_CHECKING:
     from ota_sim.runner.store import SessionRuntime
@@ -65,11 +74,13 @@ async def pause_at_barrier(
     checked as RUNNING for this owner epoch, second and speed. ``row["sim_ms"]``
     is the stored second to compare with the barrier: the in-memory ``runtime``
     may already have been advanced by the tick plan and is never used for the
-    barrier decision or the event time.
+    barrier decision or the event time. The barrier second itself comes from
+    ``runtime.barrier_sim_ms`` (read when the runtime was started or loaded).
 
-    Returns the new internal ``last_event_id`` when the session was paused, else
-    None. Nothing is written unless the row is updated and the pause event is
-    appended in the same transaction.
+    Returns the new internal ``last_event_id`` when the session was paused or ended
+    at the event limit, else None. Nothing is written unless the row is updated and
+    the pause event is appended in the same transaction. The event budget is
+    respected: the last row is always reserved for RESOURCE_LIMIT.
     """
 
     limits = limits or Limits()
@@ -77,7 +88,9 @@ async def pause_at_barrier(
         return None
     sim_ms = int(row["sim_ms"])
     last_event_id = int(row["last_event_id"])
-    barrier = await barrier_second(conn, runtime.session_id)
+    # The barrier second was read once when the runtime was started or loaded; a
+    # tick never asks the database for it again.
+    barrier = runtime.barrier_sim_ms
     if barrier is None or sim_ms != barrier:
         return None
     # A resumed session visits the barrier second again and must not stop there
@@ -86,9 +99,15 @@ async def pause_at_barrier(
         await conn.execute(_BARRIER_PAUSED_SQL, {"session_id": runtime.session_id})
     ).scalar_one_or_none() is not None:
         return None
-    # The last event row is reserved for RESOURCE_LIMIT. A barrier stop that would
-    # take it is not written; the normal tick path ends the session at the limit.
-    if last_event_id >= limits.max_event_rows - 1:
+    # The event budget is the same rule as for every other non-cancel event: the
+    # last row is reserved for RESOURCE_LIMIT. When the pause event would be the
+    # row before it, the reserved row ends the session in this same transaction;
+    # when even the pause event does not fit, the normal tick path writes only
+    # RESOURCE_LIMIT instead.
+    from ota_sim.runner.store import event_budget, read_observed_outcome, write_resource_limit
+
+    budget = event_budget(last_event_id, 1, limits.max_event_rows)
+    if budget == "finish_instead":
         return None
 
     stopped = (
@@ -114,4 +133,28 @@ async def pause_at_barrier(
         SessionPausedPayload(reason="BARRIER"),
         sim_ms=sim_ms,
     )
+    if budget == "finish_after":
+        # The pause event reached row N-1 while the session is still alive: the
+        # reserved last row ends it as RESOURCE_LIMIT, exactly as a command would.
+        current = await read_observed_outcome(conn, runtime.session_id)
+        limit_id, outcome = await write_resource_limit(
+            conn,
+            session_id=runtime.session_id,
+            sim_ms=sim_ms,
+            last_event_id=record.event_id,
+            resource="event_rows",
+            limit=limits.max_event_rows,
+            current_outcome=current,
+        )
+        runtime.runner = runtime.runner.model_copy(
+            update={
+                "state": RunnerStatus.FINISHED,
+                "stop_reason": "RESOURCE_LIMIT",
+                "pause_reason": None,
+                "finished_at": datetime.now(UTC),
+                "last_event_id": limit_id,
+            }
+        )
+        runtime.observed_outcome = outcome
+        return limit_id
     return int(record.event_id)

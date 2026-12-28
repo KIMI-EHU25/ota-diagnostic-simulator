@@ -57,7 +57,13 @@ def register_comparison_report_routes(
     """Read the comparison routers into the route table before the dynamic session route."""
 
     router = build_comparison_router(technician_pool, app_pool, settings)
-    router.routes.extend(build_report_router(technician_pool, app_pool).routes)
+    router.routes.extend(
+        build_report_router(
+            technician_pool,
+            app_pool,
+            evaluator_token=settings.evaluator_token if settings is not None else None,
+        ).routes
+    )
     position = _dynamic_session_index(app)
     for route in reversed(router.routes):
         app.router.routes.insert(position, route)

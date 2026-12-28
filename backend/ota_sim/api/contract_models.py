@@ -1,4 +1,4 @@
-"""Published batch-A contract models for technician answers.
+"""Published contract models for technician answers.
 
 This module is the product copy of the contract models: the
 published snapshot, telemetry page, event, stream, comparison, report and ground-truth

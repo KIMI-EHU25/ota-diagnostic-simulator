@@ -12,16 +12,20 @@ from __future__ import annotations
 import asyncio
 import csv
 import hashlib
+import html as html_lib
 import io
 import json
+import os
 import re
 import socket
 import subprocess
 import sys
+import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -29,9 +33,20 @@ from uuid import UUID
 
 import httpx
 import pytest
+from fastapi import FastAPI
+from sqlalchemy import event as sqlalchemy_event
 
+from ota_sim.api import comparison_routes, report_routes, telemetry_csv
 from ota_sim.api import contract_models as contract
-from ota_sim.api import report_routes
+from ota_sim.persistence.pools import ApplicationPool, TechnicianPool
+from ota_sim.persistence.settings import Settings, SettingsError, load_settings
+from ota_sim.runner.limits import Limits
+from ota_sim.runner.store import (
+    commit_next_tick,
+    load_runtime,
+    resume_session_transaction,
+    start_session_transaction,
+)
 
 from . import support
 
@@ -128,6 +143,22 @@ def comparison_urls(
     """A database of its own so no other module's API server can own its sessions."""
 
     database = support.derived_database_name(db_urls, "comparison_report")
+    urls = db_urls.with_database(database)
+    support.drop_database(db_urls, database)
+    try:
+        support.bootstrap_session_database(urls)
+        yield urls
+    finally:
+        support.drop_database(db_urls, database)
+
+
+@pytest.fixture(scope="module")
+def rules_urls(
+    db_urls: support.DatabaseUrls, database_ready: support.DatabaseUrls
+) -> Iterator[support.DatabaseUrls]:
+    """A separate database for in-process store tests; no API server owns it."""
+
+    database = support.derived_database_name(db_urls, "comparison_rules")
     urls = db_urls.with_database(database)
     support.drop_database(db_urls, database)
     try:
@@ -320,17 +351,24 @@ def _stored_report_rows(
 ) -> list[dict[str, Any]]:
     """The verification query, written here independently of the route's SQL."""
 
-    return _db(
+    rows = _db(
         urls.technician_dsn,
         "SELECT event_id, event_type, sim_ms, recorded_at, "
         "payload->>'occurrence_id' AS occurrence_id, "
         "payload->>'reported_stage' AS reported_stage, "
-        "payload->>'reason' AS pause_reason "
+        "payload->>'reason' AS pause_reason, "
+        "payload->>'assessment' AS assessment, "
+        "payload->>'code' AS code, "
+        "CASE WHEN event_type = 'ASSESSMENT_CHANGED' THEN payload END AS assessment_payload "
         "FROM technician.session_events "
         "WHERE session_id = $1 AND event_id <= $2 ORDER BY event_id",
         UUID(session_id),
         cutoff,
     )
+    for row in rows:
+        if isinstance(row["assessment_payload"], str):
+            row["assessment_payload"] = json.loads(row["assessment_payload"])
+    return rows
 
 
 def _bundle_rows(urls: support.DatabaseUrls, comparison_id: str) -> list[dict[str, Any]]:
@@ -343,6 +381,107 @@ def _bundle_rows(urls: support.DatabaseUrls, comparison_id: str) -> list[dict[st
         "WHERE cs.comparison_id = $1 ORDER BY cs.position",
         UUID(comparison_id),
     )
+
+
+@asynccontextmanager
+async def _application_pool(urls: support.DatabaseUrls) -> AsyncIterator[ApplicationPool]:
+    pool = ApplicationPool(urls.app.render_as_string(hide_password=False))
+    try:
+        yield pool
+    finally:
+        await pool.dispose()
+
+
+@asynccontextmanager
+async def _report_only_app(
+    urls: support.DatabaseUrls, *, evaluator_token: str | None = TOKEN
+) -> AsyncIterator[FastAPI]:
+    """The production application in-process, with its lifespan never started.
+
+    No runner task runs and no ownership is taken: the requests only read through
+    the two pools. The comparison subprocess keeps owning the same database.
+    """
+
+    from ota_sim.api.app import create_app
+
+    app_pool = ApplicationPool(urls.app.render_as_string(hide_password=False))
+    technician_pool = TechnicianPool(urls.technician.render_as_string(hide_password=False))
+    settings = Settings(
+        app_database_url=urls.app.render_as_string(hide_password=False),
+        technician_database_url=urls.technician.render_as_string(hide_password=False),
+        evaluator_token=evaluator_token,
+    )
+    app = create_app(app_pool, technician_pool, settings)
+    try:
+        yield app
+    finally:
+        await app_pool.dispose()
+        await technician_pool.dispose()
+
+
+async def _ownership_epoch(urls: support.DatabaseUrls) -> int:
+    async with support.connected(urls.owner_dsn) as owner:
+        return int(await owner.fetchval("SELECT epoch FROM runner.runner_ownership"))
+
+
+async def _make_bundle(pool: ApplicationPool, *, speed: int | str = 60) -> contract.BundleOut:
+    bundle, replayed = await comparison_routes.create_bundle(
+        pool,
+        body=contract.BundleIn(speed=speed),
+        idempotency_key=f"rules-{uuid.uuid4().hex[:20]}",
+        settings=None,
+    )
+    assert replayed is False
+    return bundle
+
+
+async def _set_barrier(urls: support.DatabaseUrls, comparison_id: str, barrier_sim_ms: int) -> None:
+    async with support.connected(urls.owner_dsn) as owner:
+        await owner.execute(
+            "UPDATE runner.comparisons SET barrier_sim_ms = $2 WHERE id = $1",
+            UUID(comparison_id),
+            barrier_sim_ms,
+        )
+
+
+async def _bundle_order(urls: support.DatabaseUrls, comparison_id: str) -> list[str]:
+    async with support.connected(urls.owner_dsn) as owner:
+        rows = await owner.fetch(
+            "SELECT p.slug FROM runner.comparison_sessions AS cs "
+            "JOIN private.simulation_configs AS sc ON sc.session_id = cs.session_id "
+            "JOIN private.scenario_presets AS p ON p.id = sc.scenario_preset_id "
+            "WHERE cs.comparison_id = $1 ORDER BY cs.position",
+            UUID(comparison_id),
+        )
+    return [str(row["slug"]) for row in rows]
+
+
+async def _public_events(urls: support.DatabaseUrls, session_id: str) -> list[dict[str, Any]]:
+    async with support.connected(urls.owner_dsn) as owner:
+        rows = await owner.fetch(
+            "SELECT public_id AS event_id, sim_ms, event_type, payload "
+            "FROM runner.session_events WHERE session_id = $1 AND public_id IS NOT NULL "
+            "ORDER BY public_id",
+            UUID(session_id),
+        )
+    events: list[dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        payload = item["payload"]
+        item["payload"] = json.loads(payload) if isinstance(payload, str) else payload
+        events.append(item)
+    return events
+
+
+async def _runner_state(urls: support.DatabaseUrls, session_id: str) -> dict[str, Any]:
+    async with support.connected(urls.owner_dsn) as owner:
+        row = await owner.fetchrow(
+            "SELECT runner_state, stop_reason, pause_reason, sim_ms, last_event_id, "
+            "last_public_id FROM runner.runner_states WHERE session_id = $1",
+            UUID(session_id),
+        )
+    assert row is not None
+    return dict(row)
 
 
 def _inject_hostile_text(urls: support.DatabaseUrls, session_id: str, text: str) -> None:
@@ -1093,10 +1232,53 @@ def test_report_verification_refuses_changes_that_the_models_accept(
 
     mutate_and_expect_refusal(change_utc_time)
 
-    # A plain text change of an assessment line is not caught by the field
-    # comparison (the text is derived); every stored field that decides the line
-    # is compared. This documents the boundary of the check.
-    assert content["timeline"][assessment_index]["kind"] == "ASSESSMENT_CHANGED"
+    # A line's assessment and finding code are compared with the stored payload too.
+    def change_assessment_text(entries: list[dict[str, Any]]) -> None:
+        entries[assessment_index]["text"] = "Assessment NORMAL_SUPPORTED: all checks passed"
+
+    mutate_and_expect_refusal(change_assessment_text)
+
+    finding_indices = [
+        index for index, entry in enumerate(timeline) if entry["kind"].startswith("FINDING_")
+    ]
+    assert finding_indices, "the stall scenario must record a finding"
+    finding_index = finding_indices[0]
+
+    def change_finding_code(entries: list[dict[str, Any]]) -> None:
+        text = entries[finding_index]["text"]
+        entries[finding_index]["text"] = "NOT_A_POLICY_CODE" + text[text.index(":") :]
+
+    mutate_and_expect_refusal(change_finding_code)
+
+    # Damaged stored rows: the assessment of a stored ASSESSMENT_CHANGED row must
+    # follow from its own stored checks, and a finding line is built from the
+    # stored code. In both cases the report content itself is still model-valid.
+    assessment_row = next(
+        row
+        for row in stored
+        if row["event_type"] == "ASSESSMENT_CHANGED"
+        and row["event_id"] == timeline[assessment_index]["event_id"]
+    )
+    damaged_assessment = [dict(row) for row in stored]
+    target = next(
+        row for row in damaged_assessment if row["event_id"] == assessment_row["event_id"]
+    )
+    payload = json.loads(json.dumps(target["assessment_payload"]))
+    original_assessment = payload["assessment"]
+    replacement = "NORMAL_SUPPORTED" if original_assessment != "NORMAL_SUPPORTED" else "ABNORMAL"
+    payload["assessment"] = replacement
+    target["assessment"] = replacement
+    target["assessment_payload"] = payload
+    with pytest.raises(report_routes.ReportIncomplete):
+        report_routes.verify_report_content(original, damaged_assessment)
+
+    damaged_code = [dict(row) for row in stored]
+    finding_row = next(
+        row for row in damaged_code if row["event_id"] == timeline[finding_index]["event_id"]
+    )
+    finding_row["code"] = "NOT_A_POLICY_CODE"
+    with pytest.raises(report_routes.ReportIncomplete):
+        report_routes.verify_report_content(original, damaged_code)
 
 
 def test_report_html_is_one_escaped_page_with_csp_dark_and_print_order(
@@ -1160,6 +1342,14 @@ def test_report_html_is_one_escaped_page_with_csp_dark_and_print_order(
     assert json_body["content"]["timeline"][-1]["text"] in page
     for slug in PRESETS:
         assert slug not in page
+
+    # The content is embedded once: the canonical JSON whose hash the page names.
+    assert "<details" not in page
+    assert "Complete content data" not in page
+    canonical = json.dumps(
+        json_body["content"], sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+    assert html_lib.unescape(page).count(canonical) == 1
 
     # An unsupported format is a 422 with the safe envelope, and the JSON report
     # has the same content as the HTML page structure.
@@ -1253,7 +1443,7 @@ def test_csv_text_cells_guard_formulas_wide_forms_and_control_characters() -> No
         "\u0085abc": "\ufffdabc",
     }
     for raw, expected in cases.items():
-        assert report_routes.csv_text_cell(raw) == expected, raw
+        assert telemetry_csv.csv_text_cell(raw) == expected, raw
 
     # The same guard holds for the leading text columns of the rendered export.
     row = {
@@ -1275,7 +1465,7 @@ def test_csv_text_cells_guard_formulas_wide_forms_and_control_characters() -> No
         "target_version": "SYN-1.5.0",
         "failure_code": None,
     }
-    text = report_routes.render_telemetry_csv(
+    text = telemetry_csv.render_telemetry_csv(
         session_id=UUID(int=1),
         synthetic_code='=HYPERLINK("http://evil")',
         policy_version="+1+1",
@@ -1327,6 +1517,7 @@ def test_ground_truth_orders_forbidden_not_found_conflict_and_ok(
     )
     answer = client.get(f"/sessions/{session['id']}/ground-truth", headers=auth)
     assert answer.status_code == 200, answer.text
+    assert answer.headers["cache-control"] == "no-store"
     body = answer.json()
     assert set(body) == {
         "session_id",
@@ -1373,18 +1564,18 @@ def test_ground_truth_orders_forbidden_not_found_conflict_and_ok(
 
 
 def test_ground_truth_is_always_403_when_the_setting_is_absent(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, comparison_urls: support.DatabaseUrls
 ) -> None:
     monkeypatch.delenv("OTA_EVALUATOR_TOKEN", raising=False)
-    from tests.integration import comparison_app
 
     async def call() -> httpx.Response:
-        transport = httpx.ASGITransport(app=comparison_app.app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
-            return await http.get(
-                f"/api/v1/sessions/{uuid.uuid4()}/ground-truth",
-                headers={"X-Evaluator-Token": TOKEN},
-            )
+        async with _report_only_app(comparison_urls, evaluator_token=None) as app:
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+                return await http.get(
+                    f"/api/v1/sessions/{uuid.uuid4()}/ground-truth",
+                    headers={"X-Evaluator-Token": TOKEN},
+                )
 
     response = asyncio.run(call())
     assert response.status_code == 403, response.text
@@ -1488,3 +1679,481 @@ def test_restart_at_the_barrier_changes_nothing_and_resume_goes_on(
         final = client.get(f"/sessions/{session_id}/report").json()["content"]
         assert final["cutoff_sim_ms"] > 640_000
         assert final["at_barrier"] == before_barrier[session_id]
+
+
+# ---------------------------------------------------------------------------
+# Report worker, evaluator settings, bundle order and barrier rules
+# ---------------------------------------------------------------------------
+
+
+def test_truth_is_closed_for_absent_and_empty_evaluator_settings(
+    comparison_urls: support.DatabaseUrls,
+) -> None:
+    """No header, an empty header or any value: always 403 without a configured token."""
+
+    async def scenario(expected: str | None) -> list[httpx.Response]:
+        async with _report_only_app(comparison_urls, evaluator_token=expected) as app:
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://in-process") as http:
+                answers = []
+                for headers in (
+                    {},
+                    {"X-Evaluator-Token": ""},
+                    {"X-Evaluator-Token": "any-value"},
+                    {"X-Evaluator-Token": TOKEN},
+                    {"X-Evaluator-Token": "x" * 200},
+                ):
+                    answers.append(
+                        await http.get(
+                            f"/api/v1/sessions/{uuid.uuid4()}/ground-truth", headers=headers
+                        )
+                    )
+                return answers
+
+    for expected in (None, ""):
+        for response in asyncio.run(scenario(expected)):
+            assert response.status_code == 403, response.text
+            assert response.json()["code"] == "FORBIDDEN"
+
+
+def test_load_settings_reads_and_validates_the_evaluator_token(
+    comparison_urls: support.DatabaseUrls,
+) -> None:
+    base = comparison_urls.raw_env()
+    assert load_settings(base).evaluator_token is None
+    assert load_settings({**base, "OTA_EVALUATOR_TOKEN": ""}).evaluator_token is None
+    assert load_settings({**base, "OTA_EVALUATOR_TOKEN": "Visible-ASCII_9"}).evaluator_token == (
+        "Visible-ASCII_9"
+    )
+    for bad in ("token\n", " token", "token ", "tok\u00e9n", "tok\x00en", "tok\t", "\udcfftoken"):
+        with pytest.raises(SettingsError) as caught:
+            load_settings({**base, "OTA_EVALUATOR_TOKEN": bad})
+        message = str(caught.value)
+        assert "OTA_EVALUATOR_TOKEN" in message
+        assert bad not in message
+    with pytest.raises(SettingsError):
+        Settings(
+            app_database_url=base["OTA_DATABASE_URL"],
+            technician_database_url=base["OTA_TECHNICIAN_DATABASE_URL"],
+            evaluator_token="bad\ntoken",
+        )
+
+
+def test_an_invalid_evaluator_token_refuses_startup_not_a_500(
+    comparison_urls: support.DatabaseUrls,
+) -> None:
+    secret = "secret-token\nvalue"
+    env = support.manage_env(comparison_urls, {"OTA_EVALUATOR_TOKEN": secret})
+    result = subprocess.run(
+        [sys.executable, "-c", "import ota_sim.api.app"],
+        cwd=support.REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode != 0, "a token with a line break must refuse to start"
+    assert "OTA_EVALUATOR_TOKEN" in output
+    assert "secret-token" not in output
+
+
+def test_a_non_utf8_evaluator_token_refuses_startup_not_a_500(
+    comparison_urls: support.DatabaseUrls,
+) -> None:
+    env = support.manage_env(comparison_urls)
+    bytes_env = {os.fsencode(key): os.fsencode(value) for key, value in env.items()}
+    bytes_env[b"OTA_EVALUATOR_TOKEN"] = b"secret-\xff-value"
+    result = subprocess.run(
+        [sys.executable, "-c", "import ota_sim.api.app"],
+        cwd=support.REPO_ROOT,
+        env=bytes_env,
+        capture_output=True,
+        timeout=60,
+    )
+    output = (result.stdout + result.stderr).decode("utf-8", "replace")
+    assert result.returncode != 0, "a token that is not UTF-8 must refuse to start"
+    assert "OTA_EVALUATOR_TOKEN" in output
+    assert "secret-" not in output
+
+
+def test_report_route_refuses_stored_rows_the_models_accept(
+    client: httpx.Client,
+    comparison_urls: support.DatabaseUrls,
+    comparison_server: support.ApiServer,
+) -> None:
+    """A damaged stored assessment: the report models accept it, the route answers 500."""
+
+    session = _new_session(client, scenario="actual_stall", speed="instant")
+    _start(client, session["id"])
+    _wait_for(
+        client,
+        session["id"],
+        lambda s: s["runner_state"] == "FINISHED",
+        timeout=120,
+        what="the stall session to end",
+    )
+    report = client.get(f"/sessions/{session['id']}/report")
+    assert report.status_code == 200, report.text
+    content = report.json()["content"]
+
+    assessments = _db(
+        comparison_urls.owner_dsn,
+        "SELECT public_id, payload->>'assessment' AS assessment "
+        "FROM runner.session_events WHERE session_id = $1 "
+        "AND event_type = 'ASSESSMENT_CHANGED' ORDER BY public_id",
+        UUID(session["id"]),
+    )
+    assert len(assessments) >= 2
+    target = next(row for row in assessments[:-1] if row["assessment"] != "NORMAL_SUPPORTED")
+
+    # The report the route would build from the damaged row is still model-valid.
+    tampered = json.loads(json.dumps(content))
+    entry = next(item for item in tampered["timeline"] if item["event_id"] == target["public_id"])
+    old_text = entry["text"]
+    entry["text"] = old_text.replace(
+        f"Assessment {target['assessment']}:", "Assessment NORMAL_SUPPORTED:", 1
+    )
+    assert entry["text"] != old_text
+    contract.ReportContent.model_validate(tampered)
+
+    async def damage() -> None:
+        async with support.connected(comparison_urls.owner_dsn) as owner:
+            await owner.execute(
+                "UPDATE runner.session_events "
+                "SET payload = jsonb_set(payload, '{assessment}', "
+                "to_jsonb('NORMAL_SUPPORTED'::text)) "
+                "WHERE session_id = $1 AND public_id = $2",
+                UUID(session["id"]),
+                target["public_id"],
+            )
+
+    asyncio.run(damage())
+    before = comparison_server.read_log()
+    response = client.get(f"/sessions/{session['id']}/report")
+    body = _error(response, 500, "INTERNAL_ERROR")
+    assert set(body) == {"code", "message", "request_id", "details"}
+    assert "content_sha256" not in response.text
+    assert content["notice"] not in response.text
+    assert content["session"]["synthetic_code"] not in response.text
+    assert "timeline" not in response.text
+    new_log = comparison_server.read_log()[len(before) :]
+    assert (
+        "report verification refused: timeline: the stored assessment does not follow "
+        "from its checks"
+    ) in new_log
+
+
+def test_several_bundles_show_the_three_cases_in_more_than_one_order(
+    rules_urls: support.DatabaseUrls,
+) -> None:
+    support.reset_database(rules_urls)
+
+    async def scenario() -> list[tuple[str, ...]]:
+        orders = []
+        async with _application_pool(rules_urls) as pool:
+            for _ in range(10):
+                bundle = await _make_bundle(pool, speed=60)
+                orders.append(tuple(await _bundle_order(rules_urls, str(bundle.comparison_id))))
+        return orders
+
+    orders = asyncio.run(scenario())
+    assert all(sorted(order) == sorted(PRESETS) for order in orders)
+    assert len(set(orders)) > 1, "the three cases always came in the same order"
+
+
+def test_compare_marks_different_policies_between_1_0_0_and_1_1_0(
+    client: httpx.Client, comparison_urls: support.DatabaseUrls
+) -> None:
+    first = _new_session(client, scenario="healthy", seed=1)
+    second = _new_session(client, scenario="healthy", seed=2)
+    old_hash = _db(
+        comparison_urls.owner_dsn,
+        "SELECT hash FROM observed.diagnostic_policies WHERE version = '1.0.0'",
+    )[0]["hash"]
+
+    async def use_old_policy() -> None:
+        async with support.connected(comparison_urls.owner_dsn) as owner:
+            await owner.execute(
+                "UPDATE runner.update_sessions SET policy_hash = $2 WHERE id = $1",
+                UUID(first["id"]),
+                old_hash,
+            )
+
+    asyncio.run(use_old_policy())
+    response = _compare(client, [first["id"], second["id"]])
+    assert response.status_code == 200, response.text
+    answer = response.json()
+    assert [item["policy"]["version"] for item in answer["items"]] == ["1.0.0", "1.1.0"]
+    assert answer["items"][0]["policy"]["hash"] == old_hash
+    assert "DIFFERENT_POLICIES" in answer["notices"]
+    assert "DIFFERENT_VIRTUAL_TIMES" not in answer["notices"]
+
+
+def test_report_work_is_one_worker_thread_and_keeps_the_event_loop_responsive(
+    client: httpx.Client,
+    comparison_urls: support.DatabaseUrls,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A report's models, check, hash and HTML run off the loop; only one runs at once."""
+
+    sessions = [_new_session(client, scenario="healthy", seed=index + 1) for index in range(2)]
+    ids = [str(session["id"]) for session in sessions]
+    entered = threading.Event()
+    release = threading.Event()
+    main_thread = threading.get_ident()
+    state: dict[str, Any] = {"active": 0, "max": 0, "threads": [], "html_threads": []}
+    guard = threading.Lock()
+    original_build = report_routes._build_report
+    original_html = report_routes.render_report_html
+
+    def gated_build(material: Any, *, as_html: bool = False) -> Any:
+        with guard:
+            state["active"] += 1
+            state["max"] = max(state["max"], state["active"])
+            state["threads"].append(threading.get_ident())
+            first = len(state["threads"]) == 1
+        if first:
+            entered.set()
+            if not release.wait(5.0):
+                raise AssertionError("the report worker was never released")
+        try:
+            return original_build(material, as_html=as_html)
+        finally:
+            with guard:
+                state["active"] -= 1
+
+    def watched_html(report: Any) -> str:
+        with guard:
+            state["html_threads"].append(threading.get_ident())
+        return original_html(report)
+
+    monkeypatch.setattr(report_routes, "_build_report", gated_build)
+    monkeypatch.setattr(report_routes, "render_report_html", watched_html)
+
+    async def scenario() -> None:
+        async with _report_only_app(comparison_urls) as app:
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://in-process") as http:
+                first = asyncio.create_task(
+                    http.get(f"/api/v1/sessions/{ids[0]}/report", params={"format": "html"})
+                )
+                assert await asyncio.to_thread(entered.wait, 5.0), "the worker never started"
+                live_started = time.monotonic()
+                live = await asyncio.wait_for(http.get("/api/v1/health/live"), timeout=2.0)
+                assert live.status_code == 200
+                assert time.monotonic() - live_started < 1.0, "the event loop was held up"
+                second = asyncio.create_task(http.get(f"/api/v1/sessions/{ids[1]}/report"))
+                await asyncio.sleep(0.25)
+                with guard:
+                    assert state["active"] == 1, "a second report entered the worker at once"
+                    assert state["max"] == 1
+                    assert len(state["threads"]) == 1
+                release.set()
+                first_response, second_response = await asyncio.wait_for(
+                    asyncio.gather(first, second), timeout=20.0
+                )
+                assert first_response.status_code == 200, first_response.text[:300]
+                assert second_response.status_code == 200, second_response.text[:300]
+                assert first_response.text.startswith("<!doctype html>")
+                with guard:
+                    assert state["max"] == 1
+                    assert len(state["threads"]) == 2
+                    assert main_thread not in state["threads"]
+                    assert state["html_threads"] and main_thread not in state["html_threads"]
+                second_body = second_response.json()
+                assert second_body["content_sha256"] == _digest(second_body["content"])
+                fresh_html = (await http.get(f"/api/v1/sessions/{ids[0]}/report")).json()
+                fresh_json = (await http.get(f"/api/v1/sessions/{ids[1]}/report")).json()
+                assert fresh_html["content_sha256"] in first_response.text
+                assert fresh_json["content_sha256"] == second_body["content_sha256"]
+                assert fresh_html["content_sha256"] != second_body["content_sha256"]
+                with guard:
+                    assert state["max"] == 1
+
+    asyncio.run(scenario())
+
+
+def test_barrier_respects_the_event_budget_and_reserves_the_last_row(
+    rules_urls: support.DatabaseUrls,
+) -> None:
+    support.reset_database(rules_urls)
+    barrier = 5_000
+
+    async def scenario() -> None:
+        async with _application_pool(rules_urls) as pool:
+            epoch = await _ownership_epoch(rules_urls)
+
+            # In unlimited room the barrier pause is row P and the tick ends there.
+            first = await _make_bundle(pool, speed=60)
+            await _set_barrier(rules_urls, str(first.comparison_id), barrier)
+            first_slug = (await _bundle_order(rules_urls, str(first.comparison_id)))[0]
+            loaded = await start_session_transaction(
+                pool, session_id=first.session_ids[0], owner_epoch=epoch, limits=Limits()
+            )
+            runtime = loaded.runtime
+            assert runtime is not None
+            for _ in range(20):
+                if (await commit_next_tick(pool, runtime, limits=Limits())).finished:
+                    break
+            else:
+                raise AssertionError("the barrier was never reached")
+            at_barrier = await _runner_state(rules_urls, str(first.session_ids[0]))
+            assert at_barrier["runner_state"] == "OPERATOR_PAUSED"
+            assert at_barrier["pause_reason"] == "BARRIER"
+            assert at_barrier["sim_ms"] == barrier
+            pause_row = int(at_barrier["last_event_id"])
+            events = await _public_events(rules_urls, str(first.session_ids[0]))
+            assert events[-1]["event_type"] == "SESSION_PAUSED"
+            assert events[-1]["payload"]["reason"] == "BARRIER"
+
+            # N = P + 1: the barrier pause takes N-1; RESOURCE_LIMIT takes the reserved row N.
+            second = await _make_bundle(pool, speed=60)
+            await _set_barrier(rules_urls, str(second.comparison_id), barrier)
+            second_order = await _bundle_order(rules_urls, str(second.comparison_id))
+            sid = second.session_ids[second_order.index(first_slug)]
+            limits = Limits(max_event_rows=pause_row + 1)
+            loaded = await start_session_transaction(
+                pool, session_id=sid, owner_epoch=epoch, limits=limits
+            )
+            runtime = loaded.runtime
+            assert runtime is not None
+            for _ in range(20):
+                if (await commit_next_tick(pool, runtime, limits=limits)).finished:
+                    break
+            else:
+                raise AssertionError("the barrier was never reached")
+            events = await _public_events(rules_urls, str(sid))
+            assert [event["event_type"] for event in events[-2:]] == [
+                "SESSION_PAUSED",
+                "RESOURCE_LIMIT",
+            ]
+            assert events[-2]["payload"]["reason"] == "BARRIER"
+            assert [event["sim_ms"] for event in events[-2:]] == [barrier, barrier]
+            state = await _runner_state(rules_urls, str(sid))
+            assert state["runner_state"] == "FINISHED"
+            assert state["stop_reason"] == "RESOURCE_LIMIT"
+            assert state["pause_reason"] is None
+            assert state["last_event_id"] == pause_row + 1
+            assert state["last_event_id"] == limits.max_event_rows
+            assert sum(event["event_type"] == "SESSION_FINISHED" for event in events) == 0
+
+            # N = P at the barrier second: the only free row is the reserved one, so
+            # the barrier pause is not written and RESOURCE_LIMIT takes that row.
+            third = await _make_bundle(pool, speed=60)
+            await _set_barrier(rules_urls, str(third.comparison_id), barrier)
+            third_order = await _bundle_order(rules_urls, str(third.comparison_id))
+            sid = third.session_ids[third_order.index(first_slug)]
+            loaded = await start_session_transaction(
+                pool, session_id=sid, owner_epoch=epoch, limits=Limits()
+            )
+            runtime = loaded.runtime
+            assert runtime is not None
+            for _ in range(barrier // 1000):
+                assert (await commit_next_tick(pool, runtime, limits=Limits())).finished is False
+            state = await _runner_state(rules_urls, str(sid))
+            assert state["last_event_id"] == pause_row - 1
+            written = await commit_next_tick(pool, runtime, limits=Limits(max_event_rows=pause_row))
+            assert written.finished is True
+            events = await _public_events(rules_urls, str(sid))
+            assert not [event for event in events if event["event_type"] == "SESSION_PAUSED"]
+            assert events[-1]["event_type"] == "RESOURCE_LIMIT"
+            assert events[-1]["sim_ms"] == barrier
+            state = await _runner_state(rules_urls, str(sid))
+            assert state["runner_state"] == "FINISHED"
+            assert state["stop_reason"] == "RESOURCE_LIMIT"
+            assert state["last_event_id"] == pause_row
+            assert state["last_event_id"] == pause_row  # the reserved row is RESOURCE_LIMIT
+            assert state["sim_ms"] == barrier
+            assert sum(event["event_type"] == "SESSION_FINISHED" for event in events) == 0
+
+    asyncio.run(scenario())
+
+
+def test_barrier_second_is_read_once_at_start_or_load_not_on_every_tick(
+    rules_urls: support.DatabaseUrls,
+) -> None:
+    support.reset_database(rules_urls)
+    barrier = 5_000
+
+    async def scenario() -> None:
+        async with _application_pool(rules_urls) as pool:
+            epoch = await _ownership_epoch(rules_urls)
+            bundle = await _make_bundle(pool, speed=60)
+            await _set_barrier(rules_urls, str(bundle.comparison_id), barrier)
+            sid = bundle.session_ids[0]
+            loaded = await start_session_transaction(
+                pool, session_id=sid, owner_epoch=epoch, limits=Limits()
+            )
+            runtime = loaded.runtime
+            assert runtime is not None
+            assert runtime.barrier_sim_ms == barrier
+            statements: list[str] = []
+
+            def record(
+                conn: Any,
+                cursor: Any,
+                statement: str,
+                parameters: Any,
+                context: Any,
+                executemany: Any,
+            ) -> None:
+                statements.append(statement)
+
+            engine = pool.engine.sync_engine
+            sqlalchemy_event.listen(engine, "before_cursor_execute", record)
+            try:
+                for _ in range(barrier // 1000):
+                    assert (
+                        await commit_next_tick(pool, runtime, limits=Limits())
+                    ).finished is False
+                assert runtime.runner.sim_ms == barrier
+                # Not one barrier query and no earlier-stop question before that second.
+                assert not [s for s in statements if "comparison_sessions" in s]
+                assert not [s for s in statements if "payload->>'reason' = 'BARRIER'" in s]
+                assert (await commit_next_tick(pool, runtime, limits=Limits())).finished is True
+            finally:
+                sqlalchemy_event.remove(engine, "before_cursor_execute", record)
+            assert not [s for s in statements if "comparison_sessions" in s]
+            assert sum("payload->>'reason' = 'BARRIER'" in s for s in statements) == 1
+            state = await _runner_state(rules_urls, str(sid))
+            assert state["runner_state"] == "OPERATOR_PAUSED"
+            assert state["pause_reason"] == "BARRIER"
+            assert state["sim_ms"] == barrier
+
+            # After a resume the runtime is loaded again: the barrier comes with the
+            # load, and the ticks past the barrier query neither it nor the pause.
+            resumed = await resume_session_transaction(
+                pool, session_id=sid, owner_epoch=epoch, limits=Limits()
+            )
+            assert resumed.state.value == "RUNNING"
+            loaded = await load_runtime(pool, sid, expected_epoch=epoch)
+            assert loaded.runtime is not None
+            runtime = loaded.runtime
+            assert runtime.barrier_sim_ms == barrier
+            statements.clear()
+            sqlalchemy_event.listen(engine, "before_cursor_execute", record)
+            try:
+                # The first resumed tick is still in the barrier second: it asks the
+                # earlier-stop question once, sees the stored pause and goes on.
+                assert (await commit_next_tick(pool, runtime, limits=Limits())).finished is False
+                after_barrier_second = len(statements)
+                for _ in range(2):
+                    assert (
+                        await commit_next_tick(pool, runtime, limits=Limits())
+                    ).finished is False
+            finally:
+                sqlalchemy_event.remove(engine, "before_cursor_execute", record)
+            assert runtime.runner.sim_ms == barrier + 3000
+            assert not [s for s in statements if "comparison_sessions" in s]
+            earlier_stop = [s for s in statements if "payload->>'reason' = 'BARRIER'" in s]
+            assert len(earlier_stop) == 1
+            assert not [
+                s
+                for s in statements[after_barrier_second:]
+                if "payload->>'reason' = 'BARRIER'" in s
+            ]
+            events = await _public_events(rules_urls, str(sid))
+            assert sum(event["event_type"] == "SESSION_PAUSED" for event in events) == 1
+
+    asyncio.run(scenario())

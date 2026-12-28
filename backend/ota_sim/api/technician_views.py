@@ -1,4 +1,4 @@
-"""Technician reads for the technician reads diagnosis, history and live answers.
+"""Technician reads: diagnostics, history and live answers.
 
 Only the technician pool and the technician views are used. A snapshot is read in
 one ``REPEATABLE READ READ ONLY`` transaction. Every answer is validated by the
@@ -31,6 +31,9 @@ logger = logging.getLogger("ota_sim.api.technician")
 MAX_CURSOR_LENGTH = 512
 DEFAULT_LIMIT = 50
 MAX_LIMIT = 200
+# One bound for every number a caller may submit as a cursor, bound or page start:
+# at most ten digits and far below 2**63, so no stored number comparison can overflow.
+MAX_PUBLIC_NUMBER = 9_999_999_999
 
 SESSION_COLUMNS = (
     "id, vehicle_id, starting_version, target_version, runner_state, pause_reason, "
@@ -704,16 +707,25 @@ async def select_events(
     up_to: int | None = None,
     limit: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Public event rows of one session, by public number, with report samples."""
+    """Public event rows of one session, by public number, with report samples.
+
+    Public numbers have no gaps, so a page that starts after ``after`` can only hold
+    numbers up to ``after + limit``. The SQL upper bound is cut there as well as at
+    ``up_to``: a page never scans the rows that lie after it, and the caller asks
+    for ``limit + 1`` rows when it needs to know whether another page follows.
+    """
 
     sql = EVENT_SELECT
-    params: dict[str, Any] = {"session_id": session_id, "after": after, "up_to": up_to}
+    params: dict[str, Any] = {"session_id": session_id, "after": after}
+    head_sql = "(SELECT last_event_id FROM technician.sessions WHERE id = :session_id)"
     if up_to is None:
-        sql = sql.replace(
-            "e.event_id <= :up_to",
-            "e.event_id <= (SELECT last_event_id FROM technician.sessions WHERE id = :session_id)",
-        )
-        params.pop("up_to")
+        if limit is None:
+            sql = sql.replace("e.event_id <= :up_to", f"e.event_id <= {head_sql}")
+        else:
+            sql = sql.replace("e.event_id <= :up_to", f"e.event_id <= LEAST({head_sql}, :page_end)")
+            params["page_end"] = after + limit
+    else:
+        params["up_to"] = up_to if limit is None else min(up_to, after + limit)
     if limit is not None:
         sql += " LIMIT :limit"
         params["limit"] = limit
@@ -738,9 +750,13 @@ def _decode_cursor(raw: str) -> dict[str, Any]:
     return data
 
 
-def _cursor_int(data: Mapping[str, Any], key: str, *, minimum: int = 0) -> int:
+def _cursor_int(
+    data: Mapping[str, Any], key: str, *, minimum: int = 0, maximum: int | None = None
+) -> int:
     value = data.get(key)
     if type(value) is not int or value < minimum:
+        raise BadQuery("query.cursor", "invalid_cursor")
+    if maximum is not None and value > maximum:
         raise BadQuery("query.cursor", "invalid_cursor")
     return value
 
@@ -755,8 +771,8 @@ def decode_event_cursor(raw: str, session_id: UUID) -> tuple[int, int]:
         raise BadQuery("query.cursor", "invalid_cursor")
     if data.get("k") != "events" or data.get("s") != str(session_id):
         raise BadQuery("query.cursor", "invalid_cursor")
-    after = _cursor_int(data, "e")
-    bound = _cursor_int(data, "u")
+    after = _cursor_int(data, "e", maximum=MAX_PUBLIC_NUMBER)
+    bound = _cursor_int(data, "u", maximum=MAX_PUBLIC_NUMBER)
     if after > bound:
         raise BadQuery("query.cursor", "invalid_cursor")
     return after, bound
@@ -776,8 +792,8 @@ def decode_telemetry_cursor(raw: str, session_id: UUID) -> tuple[int, int]:
         raise BadQuery("query.cursor", "invalid_cursor")
     if data.get("k") != "telemetry" or data.get("s") != str(session_id):
         raise BadQuery("query.cursor", "invalid_cursor")
-    after = _cursor_int(data, "q")
-    bound = _cursor_int(data, "u")
+    after = _cursor_int(data, "q", maximum=MAX_PUBLIC_NUMBER)
+    bound = _cursor_int(data, "u", maximum=MAX_PUBLIC_NUMBER)
     return after, bound
 
 
@@ -820,11 +836,11 @@ async def read_events(
     if bound is not None and up_to_event_id is not None and up_to_event_id != bound:
         raise BadQuery("query.up_to_event_id", "differs_from_cursor")
     if after_event_id is not None:
-        if after_event_id < 0:
+        if after_event_id < 0 or after_event_id > MAX_PUBLIC_NUMBER:
             raise BadQuery("query.after_event_id", "out_of_range")
         after = after_event_id
     requested = bound if bound is not None else up_to_event_id
-    if requested is not None and requested < 0:
+    if requested is not None and not 0 <= requested <= MAX_PUBLIC_NUMBER:
         raise BadQuery("query.up_to_event_id", "out_of_range")
 
     async with read_moment(pool) as conn:
@@ -899,7 +915,7 @@ def _telemetry_position(
         after, bound = decode_telemetry_cursor(cursor, session_id)
     if bound is not None and up_to_sim_ms is not None and up_to_sim_ms != bound:
         raise BadQuery("query.up_to_sim_ms", "differs_from_cursor")
-    if up_to_sim_ms is not None and up_to_sim_ms < 0:
+    if up_to_sim_ms is not None and not 0 <= up_to_sim_ms <= MAX_PUBLIC_NUMBER:
         raise BadQuery("query.up_to_sim_ms", "out_of_range")
     return after, bound if bound is not None else up_to_sim_ms
 

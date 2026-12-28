@@ -1,0 +1,978 @@
+"""Stream and page edges: a shared view one poll old, slow readers, SIGTERM, blocked DB.
+
+The rules here are the ones a calm run can hide: a cursor that is not ahead only in
+the shared memory, a client that stops reading while the server is asked to stop, a
+replay that must look at the stop flag between pages, a stream asked for while the
+server is stopping, a page query that must not read every later event, one numeric
+bound for every cursor, and refresh() bounded in time so keepalives cannot outlive a
+blocked database. Two joins racing a database failure, the five rules no test
+protected before (state without an event, a real resync, all streams at SIGTERM, the
+10 s slow-reader limit, keepalive) and a page limited to its own range are checked
+the same way. Each test cleans up the sessions it leaves alive.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import concurrent.futures
+import contextlib
+import http.client
+import itertools
+import json
+import signal
+import socket
+import threading
+import time
+from collections.abc import Callable, Iterator
+from typing import Any
+from uuid import UUID
+
+import httpx
+import pytest
+
+from ota_sim.api import contract_models as contract
+from ota_sim.api import technician_views as views
+
+from . import support
+from .support import DatabaseUrls, assert_error, connected
+
+pytestmark = pytest.mark.integration
+
+TERMINAL = ("FINISHED", "CANCELLED")
+
+
+# --------------------------------------------------------------------------------------
+# Small helpers
+# --------------------------------------------------------------------------------------
+
+
+def _new_session(
+    client: httpx.Client, *, speed: int | str = "instant", scenario: str = "healthy"
+) -> dict:
+    vehicle = support.create_vehicle(client)
+    scenario_id = support.scenario_id_by_slug(client, scenario)
+    return support.create_session(client, vehicle["id"], scenario_id, speed=speed)
+
+
+def _start(client: httpx.Client, session_id: str) -> None:
+    response = client.post(f"/sessions/{session_id}/start")
+    assert response.status_code == 200, response.text[:500]
+
+
+def _snapshot(client: httpx.Client, session_id: str) -> contract.Snapshot:
+    response = client.get(f"/sessions/{session_id}/diagnostics")
+    assert response.status_code == 200, response.text[:500]
+    return contract.Snapshot.model_validate(response.json())
+
+
+def _wait_for(
+    predicate: Callable[[], Any], *, timeout: float = 20.0, what: str = "condition"
+) -> Any:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = predicate()
+        if value:
+            return value
+        time.sleep(0.05)
+    raise AssertionError(f"timed out waiting for {what}")
+
+
+def _finished_snapshot(client: httpx.Client, session_id: str) -> contract.Snapshot:
+    def done() -> contract.Snapshot | None:
+        snapshot = _snapshot(client, session_id)
+        if snapshot.session.runner_state in TERMINAL:
+            return snapshot
+        return None
+
+    return _wait_for(done, timeout=90.0, what="the session to end")
+
+
+def _paused_session(client: httpx.Client, *, minimum_events: int = 4) -> tuple[str, int]:
+    """A paused session whose public head stands still; returns (id, head)."""
+
+    created = _new_session(client, speed=60)
+    session_id = created["id"]
+    _start(client, session_id)
+    _wait_for(
+        lambda: _snapshot(client, session_id).last_event_id >= minimum_events,
+        what="a running session with events",
+    )
+    assert client.post(f"/sessions/{session_id}/pause").status_code == 200
+
+    def paused() -> contract.Snapshot | None:
+        snapshot = _snapshot(client, session_id)
+        if snapshot.session.runner_state == "OPERATOR_PAUSED":
+            return snapshot
+        return None
+
+    standing = _wait_for(paused, what="the session to pause")
+    # The paused head must stand still before its number is used as a cursor.
+    _wait_for(
+        lambda: _snapshot(client, session_id).last_event_id == standing.last_event_id,
+        timeout=5.0,
+        what="the paused head to stand still",
+    )
+    return session_id, standing.last_event_id
+
+
+def _append_filler_events(urls: DatabaseUrls, session_id: str, count: int) -> None:
+    """Repeat the last stored event ``count`` times, with the next public numbers.
+
+    This is test data for size and timing: every repeated row is a valid event of
+    the session's last type (an ended run ends with SESSION_FINISHED) and the
+    public-id trigger numbers it in order. The simulation is over, so nothing else
+    writes to the session.
+    """
+
+    async def scenario() -> None:
+        async with connected(urls.owner_dsn) as connection:
+            await connection.execute(
+                """
+                INSERT INTO runner.session_events
+                  (session_id, event_id, sim_ms, recorded_at, event_type, visibility,
+                   schema_version, payload)
+                SELECT $1, e.event_id + gs, e.sim_ms, e.recorded_at, e.event_type,
+                       e.visibility, e.schema_version, e.payload
+                FROM (
+                    SELECT * FROM runner.session_events
+                    WHERE session_id = $1 ORDER BY event_id DESC LIMIT 1
+                ) AS e,
+                generate_series(1, $2::int) AS gs
+                """,
+                UUID(session_id),
+                count,
+            )
+
+    asyncio.run(scenario())
+
+
+class _TableLock:
+    """Hold ``ACCESS EXCLUSIVE`` on one table from a background thread."""
+
+    def __init__(self, dsn: str, table: str) -> None:
+        self._dsn = dsn
+        self._table = table
+        self._ready = threading.Event()
+        self._release = threading.Event()
+        self._error: BaseException | None = None
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def __enter__(self) -> _TableLock:
+        self._thread.start()
+        assert self._ready.wait(20.0), f"the lock on {self._table} was not taken"
+        if self._error is not None:
+            raise self._error
+        return self
+
+    def _run(self) -> None:
+        async def scenario() -> None:
+            async with connected(self._dsn) as connection:
+                try:
+                    await connection.execute("BEGIN")
+                    await connection.execute(f"LOCK TABLE {self._table} IN ACCESS EXCLUSIVE MODE")
+                    self._ready.set()
+                    await asyncio.to_thread(self._release.wait, 40.0)
+                    await connection.execute("ROLLBACK")
+                except BaseException as exc:
+                    self._error = exc
+                    self._ready.set()
+
+        asyncio.run(scenario())
+
+    def unlock(self) -> None:
+        self._release.set()
+        self._thread.join(timeout=20.0)
+        if self._error is not None:
+            raise self._error
+
+    def __exit__(self, *exc: object) -> None:
+        self.unlock()
+
+
+def _open_stream(
+    server: support.ApiServer, session_id: str, *, after: int, timeout: float
+) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse]:
+    connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=timeout)
+    connection.request("GET", f"/api/v1/sessions/{session_id}/stream?after={after}")
+    return connection, connection.getresponse()
+
+
+def _read_block(response: http.client.HTTPResponse) -> dict[str, str] | None:
+    """Read one SSE block from an ``http.client`` response; None at EOF."""
+
+    block: dict[str, str] = {}
+    while True:
+        raw = response.readline()
+        if raw == b"":
+            return block or None
+        line = raw.decode("utf-8").rstrip("\r\n")
+        if line == "":
+            if block:
+                return block
+            continue
+        field, _, value = line.partition(": ")
+        block[field] = value
+
+
+class _StreamThread(threading.Thread):
+    """Read one SSE stream in the background and let the test wait on its blocks."""
+
+    def __init__(
+        self, server: support.ApiServer, session_id: str, *, after: int, timeout: float = 30.0
+    ) -> None:
+        super().__init__(daemon=True)
+        self._server = server
+        self._session_id = session_id
+        self._after = after
+        self._timeout = timeout
+        self.status: int | None = None
+        self.blocks: list[dict[str, str]] = []
+        self.error: BaseException | None = None
+        self._done = False
+        self._changed = threading.Condition()
+        self._connection: http.client.HTTPConnection | None = None
+
+    def run(self) -> None:
+        try:
+            connection, response = _open_stream(
+                self._server, self._session_id, after=self._after, timeout=self._timeout
+            )
+            self._connection = connection
+            self.status = response.status
+            if response.status == 200:
+                while True:
+                    block = _read_block(response)
+                    if block is None:
+                        break
+                    with self._changed:
+                        self.blocks.append(block)
+                        self._changed.notify_all()
+        except BaseException as exc:
+            self.error = exc
+        finally:
+            with self._changed:
+                self._done = True
+                self._changed.notify_all()
+
+    def close(self) -> None:
+        connection, self._connection = self._connection, None
+        if connection is not None:
+            sock = connection.sock
+            if sock is not None:
+                with contextlib.suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(Exception):
+                connection.close()
+        if self.is_alive():
+            self.join(timeout=5.0)
+
+    def _seen(self) -> int:
+        return getattr(self, "_scanned", 0)
+
+    def wait_until(
+        self,
+        predicate: Callable[[dict[str, str]], bool],
+        *,
+        timeout: float = 20.0,
+        what: str = "a stream block",
+    ) -> dict[str, str]:
+        """Wait for the next block, from the last returned one on, that matches."""
+
+        deadline = time.monotonic() + timeout
+        scanned = self._seen()
+        with self._changed:
+            while True:
+                while scanned < len(self.blocks):
+                    block = self.blocks[scanned]
+                    scanned += 1
+                    self._scanned = scanned
+                    if predicate(block):
+                        return block
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise AssertionError(
+                        f"timed out waiting for {what}; status={self.status} "
+                        f"kinds={[b.get('event') for b in self.blocks]}"
+                    )
+                if self._done:
+                    raise AssertionError(
+                        f"the stream ended before {what}; error={self.error!r}; "
+                        f"kinds={[b.get('event') for b in self.blocks]}"
+                    )
+                self._changed.wait(remaining)
+
+    def wait_done(self, *, timeout: float = 20.0, what: str = "the stream to end") -> None:
+        deadline = time.monotonic() + timeout
+        with self._changed:
+            while not self._done:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise AssertionError(f"timed out waiting for {what}")
+                self._changed.wait(remaining)
+
+    def event_names(self) -> list[str | None]:
+        return [block.get("event") for block in self.blocks]
+
+
+def _stream_status(
+    server: support.ApiServer, session_id: str, *, after: int = 0, timeout: float = 10.0
+) -> int:
+    """The status of a stream request, closing it as soon as the headers are read."""
+
+    with (
+        httpx.Client(base_url=server.api_url, timeout=httpx.Timeout(timeout)) as client,
+        client.stream("GET", f"/sessions/{session_id}/stream", params={"after": after}) as response,
+    ):
+        return response.status_code
+
+
+def _wait_for_http(predicate: Callable[[], bool], *, timeout: float, what: str) -> float:
+    """Wait for a HTTP condition, returning how long it took in seconds."""
+
+    started = time.monotonic()
+    deadline = started + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return time.monotonic() - started
+        time.sleep(0.2)
+    raise AssertionError(f"timed out waiting for {what}")
+
+
+def _cancel_living_sessions(client: httpx.Client) -> None:
+    """Cancel every session that is not terminal and wait for it to be so.
+
+    The next test empties the tables; a runner task that is still ticking would then
+    advance a session whose rows are being truncated.
+    """
+
+    deadline = time.monotonic() + 25.0
+    while time.monotonic() < deadline:
+        items = support.list_items(client, "/sessions", limit=200)
+        living = [item["id"] for item in items if item["runner_state"] not in TERMINAL]
+        if not living:
+            time.sleep(0.2)
+            return
+        for session_id in living:
+            with contextlib.suppress(httpx.HTTPError):
+                client.post(f"/sessions/{session_id}/cancel")
+        time.sleep(0.1)
+    raise AssertionError("a session was still living at the end of the test")
+
+
+@pytest.fixture(autouse=True)
+def _end_living_sessions(api_server: support.ApiServer) -> Iterator[None]:
+    yield
+    with httpx.Client(base_url=api_server.api_url, timeout=30.0) as client:
+        _cancel_living_sessions(client)
+
+
+@pytest.fixture(scope="module")
+def stream_urls(db_urls: DatabaseUrls, database_ready: DatabaseUrls) -> Iterator[DatabaseUrls]:
+    """A database of its own for the real-server tests that need their own process."""
+
+    database = support.derived_database_name(db_urls, "technician_stream_edges")
+    urls = db_urls.with_database(database)
+    support.drop_database(db_urls, database)
+    try:
+        support.bootstrap_session_database(urls)
+        yield urls
+    finally:
+        support.drop_database(db_urls, database)
+
+
+# --------------------------------------------------------------------------------------
+# A1: the database, not the shared one-poll-old view, decides CURSOR_AHEAD
+# --------------------------------------------------------------------------------------
+
+
+def _session_head(client: httpx.Client, session_id: str) -> int:
+    response = client.get(f"/sessions/{session_id}")
+    assert response.status_code == 200, response.text[:300]
+    return int(response.json()["last_event_id"])
+
+
+def test_stream_does_not_resync_when_only_the_shared_view_lags(
+    api_server: support.ApiServer, api_client: httpx.Client, db_urls: DatabaseUrls
+) -> None:
+    created = _new_session(api_client, speed=10)
+    session_id = created["id"]
+    _start(api_client, session_id)
+    _wait_for(
+        lambda: _session_head(api_client, session_id) >= 6, what="a running session with events"
+    )
+    viewer = _StreamThread(api_server, session_id, after=0)
+    viewer.start()
+    reader: _StreamThread | None = None
+    try:
+        state = viewer.wait_until(lambda b: b.get("event") == "state", timeout=15.0)
+        seen = contract.Snapshot.model_validate(json.loads(state["data"])).last_event_id
+
+        # Hold the shared reader in its snapshot read. Ticks still write events,
+        # so the database head moves on while the shared view stays behind.
+        with _TableLock(db_urls.owner_dsn, "observed.diagnostic_policies"):
+            _wait_for(
+                lambda: _blocked_policy_readers(db_urls) > 0,
+                timeout=10.0,
+                what="the shared reader to wait on the policy lock",
+            )
+            time.sleep(0.35)
+            cursor = _session_head(api_client, session_id)
+            assert cursor > seen
+
+            reader = _StreamThread(api_server, session_id, after=cursor)
+            reader.start()
+            assert reader.wait_until(lambda b: "retry" in b) == {"retry": "2000"}
+            # The shared view is still behind the cursor. A resync decided from it
+            # would arrive now, without asking the database again.
+            with pytest.raises(AssertionError, match="timed out"):
+                reader.wait_until(lambda b: b.get("event") == "resync", timeout=0.7)
+
+        # The database head is not behind the cursor: the stream goes on and sends
+        # the state at that number instead of a resync.
+        state = reader.wait_until(
+            lambda b: b.get("event") == "state", timeout=15.0, what="the state at the cursor"
+        )
+        newer = contract.Snapshot.model_validate(json.loads(state["data"]))
+        assert newer.last_event_id >= cursor
+        assert "resync" not in reader.event_names()
+    finally:
+        if reader is not None:
+            reader.close()
+        viewer.close()
+
+
+# --------------------------------------------------------------------------------------
+# A2 / B4: the 10 s send limit aborts a stuck reader and SIGTERM still ends the server
+# --------------------------------------------------------------------------------------
+
+
+def _big_ended_session(server: support.ApiServer, urls: DatabaseUrls) -> tuple[str, int]:
+    """An ended session with 5,000 repeated events: enough to fill the send buffers."""
+
+    with httpx.Client(base_url=server.api_url, timeout=120.0) as client:
+        created = _new_session(client, speed="instant")
+        session_id = created["id"]
+        _start(client, session_id)
+        ended = _finished_snapshot(client, session_id)
+        _append_filler_events(urls, session_id, 5000)
+        total = ended.last_event_id + 5000
+        assert _snapshot(client, session_id).last_event_id == total
+    return session_id, total
+
+
+def _stuck_stream(server: support.ApiServer, session_id: str) -> socket.socket:
+    """Open a stream, read its headers once, then stop reading."""
+
+    stuck = socket.create_connection(("127.0.0.1", server.port), timeout=20.0)
+    stuck.sendall(
+        f"GET /api/v1/sessions/{session_id}/stream?after=0 HTTP/1.1\r\n"
+        "Host: 127.0.0.1\r\nConnection: close\r\n\r\n".encode("ascii")
+    )
+    assert stuck.recv(4096).startswith(b"HTTP/1.1 200")
+    return stuck
+
+
+def test_a_stuck_reader_is_aborted_at_the_send_limit_so_sigterm_ends_the_server(
+    stream_urls: DatabaseUrls, tmp_path: Any
+) -> None:
+    support.reset_database(stream_urls)
+    server = support.start_api_server(stream_urls, tmp_path / "stream-slow-reader-sigterm.log")
+    stuck: socket.socket | None = None
+    try:
+        session_id, _ = _big_ended_session(server, stream_urls)
+        stuck = _stuck_stream(server, session_id)
+        time.sleep(1.0)  # the transport is full and the 10 s send wait has begun
+        process = server.process
+        assert process is not None and process.poll() is None
+        started = time.monotonic()
+        process.send_signal(signal.SIGTERM)
+        try:
+            process.wait(timeout=15.0)
+        except Exception:
+            process.kill()
+            process.wait(timeout=5.0)
+            raise AssertionError("SIGTERM did not end the server within 15 s") from None
+        # The polite close this used to be would wait forever for the unsent bytes.
+        assert time.monotonic() - started < 15.0
+    finally:
+        if stuck is not None:
+            stuck.close()
+        server.stop()
+
+
+def test_the_send_limit_gives_the_slow_reader_place_back_after_ten_seconds(
+    stream_urls: DatabaseUrls, tmp_path: Any
+) -> None:
+    support.reset_database(stream_urls)
+    server = support.start_api_server(
+        stream_urls,
+        tmp_path / "stream-slow-reader-limit.log",
+        extra_env={"OTA_MAX_STREAMS": "1"},
+    )
+    stuck: socket.socket | None = None
+    try:
+        session_id, _ = _big_ended_session(server, stream_urls)
+        # The only stream place (OTA_MAX_STREAMS=1) is held until the 10 s send
+        # limit ends the response, and not a moment before.
+        stuck = _stuck_stream(server, session_id)
+        time.sleep(1.0)
+        assert _stream_status(server, session_id, after=0) == 429
+        released = _wait_for_http(
+            lambda: _stream_status(server, session_id, after=0) == 200,
+            timeout=15.0,
+            what="the 10 s slow-reader limit to give the place back",
+        )
+        assert 8.0 <= released <= 15.0, released
+        # Only what was already buffered for the client is readable; the rest of
+        # the replay is not sent after the limit.
+        stuck.settimeout(5.0)
+        got = 0
+        with contextlib.suppress(OSError):
+            while chunk := stuck.recv(65536):
+                got += len(chunk)
+        assert got < 3_000_000, got
+    finally:
+        if stuck is not None:
+            stuck.close()
+        server.stop()
+
+
+# --------------------------------------------------------------------------------------
+# A3: SIGTERM ends a replay between its pages
+# --------------------------------------------------------------------------------------
+
+
+def test_sigterm_ends_a_long_replay_between_pages(stream_urls: DatabaseUrls, tmp_path: Any) -> None:
+    support.reset_database(stream_urls)
+    server = support.start_api_server(stream_urls, tmp_path / "stream-replay-sigterm.log")
+    reader: _StreamThread | None = None
+    try:
+        with httpx.Client(base_url=server.api_url, timeout=120.0) as client:
+            created = _new_session(client, speed="instant")
+            session_id = created["id"]
+            _start(client, session_id)
+            ended = _finished_snapshot(client, session_id)
+            _append_filler_events(stream_urls, session_id, 5000)
+            total = ended.last_event_id + 5000
+            assert _snapshot(client, session_id).last_event_id == total
+
+        reader = _StreamThread(server, session_id, after=0, timeout=30.0)
+        reader.start()
+        reader.wait_until(
+            lambda b: b.get("id") is not None and int(b["id"]) >= 800,
+            timeout=20.0,
+            what="800 replayed events",
+        )
+        process = server.process
+        assert process is not None and process.poll() is None
+        started = time.monotonic()
+        process.send_signal(signal.SIGTERM)
+        process.wait(timeout=15.0)
+        exit_took = time.monotonic() - started
+        reader.wait_done(timeout=10.0)
+        assert reader.error is None
+
+        # Which numbered events were read after the signal was sent? A page in
+        # flight may still arrive; the whole rest of the replay may not.
+        received = [int(b["id"]) for b in reader.blocks if "id" in b]
+        assert received == list(range(1, len(received) + 1))
+        assert len(received) < total, "the replay ran to its end after SIGTERM"
+        after_signal = [n for n in received if n > 800]
+        assert len(after_signal) <= 800, f"{len(after_signal)} events after SIGTERM"
+        assert exit_took < 15.0
+    finally:
+        if reader is not None:
+            reader.close()
+        server.stop()
+
+
+# --------------------------------------------------------------------------------------
+# A4: a stream asked for while the server is stopping is refused with 503
+# --------------------------------------------------------------------------------------
+
+
+def test_a_new_stream_is_503_while_the_server_is_stopping(
+    api_server: support.ApiServer, api_client: httpx.Client
+) -> None:
+    from ota_sim.api.app import create_app
+    from ota_sim.persistence.pools import ApplicationPool, TechnicianPool
+    from ota_sim.persistence.settings import load_settings
+
+    created = _new_session(api_client, speed=1)
+    session_id = created["id"]
+    _start(api_client, session_id)
+
+    async def scenario() -> None:
+        settings = load_settings()
+        app_pool = ApplicationPool(settings.app_database_url)
+        tech_pool = TechnicianPool(settings.technician_database_url)
+        try:
+            app = create_app(app_pool, tech_pool, settings)
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://testserver",
+                timeout=15.0,
+            ) as client:
+                app.state.streams.stop_all()
+                # A stream opened while stopping must answer; without the refusal it
+                # would stay open, so the wait is bounded here instead of hanging.
+                try:
+                    response = await asyncio.wait_for(
+                        client.get(f"/api/v1/sessions/{session_id}/stream", params={"after": 0}),
+                        timeout=6.0,
+                    )
+                except TimeoutError:
+                    raise AssertionError(
+                        "a stream was opened while the server is stopping"
+                    ) from None
+                assert response.status_code == 503, response.text[:300]
+                assert_error(response, 503, "DATABASE_UNAVAILABLE")
+        finally:
+            await app_pool.dispose()
+            await tech_pool.dispose()
+
+    asyncio.run(scenario())
+
+
+# --------------------------------------------------------------------------------------
+# A5: an event page only reads the rows of its own range
+# --------------------------------------------------------------------------------------
+
+
+def test_event_pages_read_only_their_own_range(
+    api_client: httpx.Client, db_urls: DatabaseUrls
+) -> None:
+    created = _new_session(api_client, speed="instant")
+    session_id = created["id"]
+    _start(api_client, session_id)
+    ended = _finished_snapshot(api_client, session_id)
+    real_head = ended.last_event_id
+    _append_filler_events(db_urls, session_id, 20000)
+    total = real_head + 20000
+
+    # The first page has 20,000 rows after it. A query that reads all later rows
+    # pays for them (about 0.7 s here); the bounded query does not.
+    started = time.monotonic()
+    first_response = api_client.get(f"/sessions/{session_id}/events", params={"limit": 200})
+    first_elapsed = time.monotonic() - started
+    assert first_response.status_code == 200
+    first = contract.EventPage.model_validate(first_response.json())
+    assert [event.event_id for event in first.items] == list(range(1, 201))
+    assert first.up_to_event_id == total
+    assert first.next_cursor is not None
+
+    # The same page next to the bound is the reference: it never had later rows.
+    started = time.monotonic()
+    last_response = api_client.get(
+        f"/sessions/{session_id}/events",
+        params={"after_event_id": total - 200, "limit": 200},
+    )
+    near_elapsed = time.monotonic() - started
+    assert last_response.status_code == 200
+    last = contract.EventPage.model_validate(last_response.json())
+    assert [event.event_id for event in last.items] == list(range(total - 199, total + 1))
+    assert first_elapsed < 0.35, f"the first page took {first_elapsed:.3f} s"
+    assert first_elapsed < 3.0 * near_elapsed + 0.15, (first_elapsed, near_elapsed)
+
+    # "limit + 1" tells a full page apart from the last one without reading on.
+    partial = api_client.get(
+        f"/sessions/{session_id}/events",
+        params={"after_event_id": total - 5, "limit": 5},
+    )
+    page = contract.EventPage.model_validate(partial.json())
+    assert [event.event_id for event in page.items] == list(range(total - 4, total + 1))
+    assert page.next_cursor is None
+
+
+# --------------------------------------------------------------------------------------
+# A6: one numeric bound for every public number in queries and cursors
+# --------------------------------------------------------------------------------------
+
+
+def _raw_cursor(payload: dict[str, Any]) -> str:
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return base64.urlsafe_b64encode(raw.encode("ascii")).decode("ascii").rstrip("=")
+
+
+def test_public_number_bounds_are_the_same_for_every_cursor_and_answer_422(
+    api_client: httpx.Client,
+) -> None:
+    created = _new_session(api_client)
+    session_id = created["id"]
+    limit = views.MAX_PUBLIC_NUMBER
+    assert limit == 9_999_999_999
+    over = limit + 1
+    huge = 2**63
+
+    for path, params in (
+        ("/events", {"after_event_id": over}),
+        ("/events", {"after_event_id": huge}),
+        ("/events", {"up_to_event_id": over}),
+        ("/events", {"up_to_event_id": huge}),
+        ("/stream", {"after": over}),
+        ("/stream", {"after": huge}),
+        ("/telemetry", {"up_to_sim_ms": huge}),
+    ):
+        response = api_client.get(f"/sessions/{session_id}{path}", params=params)
+        assert response.status_code == 422, (
+            path,
+            params,
+            response.status_code,
+            response.text[:200],
+        )
+        assert_error(response, 422, "VALIDATION_ERROR")
+
+    for value in (str(over), str(huge), "9" * 20):
+        response = api_client.get(
+            f"/sessions/{session_id}/stream", headers={"Last-Event-ID": value}
+        )
+        assert response.status_code == 422, value
+        assert_error(response, 422, "VALIDATION_ERROR")
+
+    # A self-made cursor is held to the same bound, in both of its numbers.
+    for field in ("e", "u"):
+        payload = {"v": 1, "k": "events", "s": session_id, "e": 1, "u": 1, field: huge}
+        response = api_client.get(
+            f"/sessions/{session_id}/events", params={"cursor": _raw_cursor(payload)}
+        )
+        assert response.status_code == 422, (field, response.status_code)
+        assert_error(response, 422, "VALIDATION_ERROR")
+    for field in ("q", "u"):
+        payload = {"v": 1, "k": "telemetry", "s": session_id, "q": 1, "u": 1, field: huge}
+        response = api_client.get(
+            f"/sessions/{session_id}/telemetry", params={"cursor": _raw_cursor(payload)}
+        )
+        assert response.status_code == 422, (field, response.status_code)
+
+    # The bound itself is accepted, not refused: a cursor at 9,999,999,999 is
+    # simply ahead of this session and resyncs instead of failing.
+    at_limit = api_client.get(f"/sessions/{session_id}/events", params={"after_event_id": limit})
+    assert at_limit.status_code == 200
+    assert at_limit.json()["items"] == []
+
+
+# --------------------------------------------------------------------------------------
+# A7: a blocked refresh ends the stream in a few seconds, without keepalives
+# --------------------------------------------------------------------------------------
+
+
+def test_stream_ends_when_the_database_blocks_refresh_without_keepalives(
+    api_server: support.ApiServer, api_client: httpx.Client, db_urls: DatabaseUrls
+) -> None:
+    session_id, head = _paused_session(api_client)
+    reader = _StreamThread(api_server, session_id, after=head, timeout=25.0)
+    reader.start()
+    try:
+        reader.wait_until(lambda b: b.get("event") == "state", timeout=10.0)
+        # Block every read of the technician session view: the reader's refresh
+        # now waits, and no new moment can arrive.
+        with _TableLock(db_urls.owner_dsn, "runner.runner_states"):
+            started = time.monotonic()
+            reader.wait_done(timeout=12.0, what="the stream to end after a blocked refresh")
+            ended_after = time.monotonic() - started
+        assert reader.error is None
+        assert 2.5 <= ended_after < 10.0, ended_after
+        assert "keepalive" not in reader.event_names()
+        # No old state and no clock while the database was blocked: only the end.
+        assert [name for name in reader.event_names() if name] == ["state"]
+    finally:
+        reader.close()
+
+
+# --------------------------------------------------------------------------------------
+# B4: state when the snapshot changes without an event; a real resync
+# --------------------------------------------------------------------------------------
+
+
+def test_stream_sends_state_when_the_snapshot_changes_without_an_event(
+    api_server: support.ApiServer, api_client: httpx.Client
+) -> None:
+    created = _new_session(api_client, speed=120, scenario="missing_telemetry")
+    session_id = created["id"]
+    reader = _StreamThread(api_server, session_id, after=0, timeout=40.0)
+    reader.start()
+    try:
+        _start(api_client, session_id)
+        reader.wait_done(timeout=35.0, what="the ended missing_telemetry stream")
+        assert reader.error is None
+        assert reader.blocks[-1].get("event") == "end"
+        states = [
+            contract.Snapshot.model_validate(json.loads(block["data"]))
+            for block in reader.blocks
+            if block.get("event") == "state"
+        ]
+        assert len(states) >= 5
+        # A single state may have the same public number as its predecessor. The
+        # body (an open finding's evidence) changed while no event was written, so
+        # the server must send a state and not only a clock.
+        silent_changes = [
+            (before, after)
+            for before, after in itertools.pairwise(states)
+            if before.last_event_id == after.last_event_id
+            and before.clock_free() != after.clock_free()
+        ]
+        assert silent_changes, "no state changed without a new numbered event"
+        assert any(before.findings != after.findings for before, after in silent_changes), (
+            "the silent change was not in the open finding"
+        )
+    finally:
+        reader.close()
+
+
+def test_stream_resyncs_when_the_database_head_is_really_behind_the_cursor(
+    api_server: support.ApiServer, api_client: httpx.Client
+) -> None:
+    session_id, head = _paused_session(api_client)
+    reader = _StreamThread(api_server, session_id, after=head + 5)
+    reader.start()
+    try:
+        reader.wait_done(timeout=10.0, what="the resync stream to close")
+        assert reader.error is None
+        resyncs = [block for block in reader.blocks if block.get("event") == "resync"]
+        assert len(resyncs) == 1
+        message = contract.Resync.model_validate(json.loads(resyncs[0]["data"]))
+        assert message.reason == "CURSOR_AHEAD"
+        assert message.last_event_id == head
+        assert "state" not in reader.event_names()
+        assert "end" not in reader.event_names()
+        assert not [block for block in reader.blocks if "id" in block]
+    finally:
+        reader.close()
+
+
+# --------------------------------------------------------------------------------------
+# B4: every open stream ends at SIGTERM
+# --------------------------------------------------------------------------------------
+
+
+def test_every_open_stream_ends_at_sigterm(stream_urls: DatabaseUrls, tmp_path: Any) -> None:
+    support.reset_database(stream_urls)
+    server = support.start_api_server(stream_urls, tmp_path / "stream-sigterm-streams.log")
+    readers: list[_StreamThread] = []
+    try:
+        with httpx.Client(base_url=server.api_url, timeout=30.0) as client:
+            first_id, first_head = _paused_session(client)
+            second_id, second_head = _paused_session(client)
+
+        for session_id, head in (
+            (first_id, first_head),
+            (first_id, first_head),
+            (second_id, second_head),
+        ):
+            reader = _StreamThread(server, session_id, after=head, timeout=30.0)
+            reader.start()
+            readers.append(reader)
+        for reader in readers:
+            reader.wait_until(lambda b: b.get("event") == "state", timeout=10.0)
+
+        process = server.process
+        assert process is not None and process.poll() is None
+        started = time.monotonic()
+        process.send_signal(signal.SIGTERM)
+        process.wait(timeout=15.0)
+        assert time.monotonic() - started < 15.0
+        for reader in readers:
+            reader.wait_done(timeout=5.0, what="the stream to end at SIGTERM")
+            assert reader.error is None
+            assert "end" not in reader.event_names()
+    finally:
+        for reader in readers:
+            reader.close()
+        server.stop()
+
+
+# --------------------------------------------------------------------------------------
+# B4: a keepalive after 15 s of silence
+# --------------------------------------------------------------------------------------
+
+
+def test_keepalive_follows_fifteen_seconds_of_silence(
+    api_server: support.ApiServer, api_client: httpx.Client
+) -> None:
+    session_id, head = _paused_session(api_client)
+    reader = _StreamThread(api_server, session_id, after=head, timeout=25.0)
+    reader.start()
+    try:
+        reader.wait_until(lambda b: b.get("event") == "state", timeout=10.0)
+        started = time.monotonic()
+        keepalive = reader.wait_until(
+            lambda b: b.get("event") == "keepalive", timeout=20.0, what="a keepalive"
+        )
+        elapsed = time.monotonic() - started
+        assert 13.5 <= elapsed <= 19.0, elapsed
+        message = contract.Keepalive.model_validate(json.loads(keepalive["data"]))
+        assert message.server_time_at.tzinfo is not None
+        # Silence means silence: only the keepalive follows the state, no clock.
+        assert [name for name in reader.event_names() if name] == ["state", "keepalive"]
+    finally:
+        reader.close()
+
+
+# --------------------------------------------------------------------------------------
+# D: two joins while the database fails answer the same 503
+# --------------------------------------------------------------------------------------
+
+
+def _blocked_policy_readers(urls: DatabaseUrls) -> int:
+    async def scenario() -> int:
+        async with connected(urls.admin_dsn) as connection:
+            return int(
+                await connection.fetchval(
+                    "SELECT count(*) FROM pg_stat_activity WHERE usename = $1 "
+                    "AND wait_event_type = 'Lock' AND query LIKE '%diagnostic_policies%' "
+                    "AND pid <> pg_backend_pid()",
+                    urls.technician.username,
+                )
+            )
+
+    return asyncio.run(scenario())
+
+
+def _terminate_blocked_policy_readers(urls: DatabaseUrls) -> int:
+    async def scenario() -> int:
+        async with connected(urls.admin_dsn) as connection:
+            rows = await connection.fetch(
+                "SELECT pid FROM pg_stat_activity WHERE usename = $1 "
+                "AND wait_event_type = 'Lock' AND query LIKE '%diagnostic_policies%' "
+                "AND pid <> pg_backend_pid()",
+                urls.technician.username,
+            )
+            for row in rows:
+                await connection.execute("SELECT pg_terminate_backend($1)", row["pid"])
+            return len(rows)
+
+    return asyncio.run(scenario())
+
+
+def test_two_clients_joining_while_the_database_fails_both_get_503(
+    api_server: support.ApiServer, api_client: httpx.Client, db_urls: DatabaseUrls
+) -> None:
+    vehicle = support.create_vehicle(api_client)
+    scenario_id = support.scenario_id_by_slug(api_client, "healthy")
+    created = support.create_session(api_client, vehicle["id"], scenario_id, speed=1)
+    session_id = created["id"]
+
+    def ask() -> httpx.Response:
+        with httpx.Client(base_url=api_server.api_url, timeout=25.0) as client:
+            return client.get(f"/sessions/{session_id}/stream", params={"after": 0})
+
+    with (
+        _TableLock(db_urls.owner_dsn, "observed.diagnostic_policies"),
+        concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+        first = pool.submit(ask)
+        # The first join has the shared head and waits in the snapshot read.
+        _wait_for(
+            lambda: _blocked_policy_readers(db_urls) > 0,
+            timeout=10.0,
+            what="the first join to wait on the policy lock",
+        )
+        second = pool.submit(ask)
+        time.sleep(0.5)  # the second join now waits on the shared reader's lock
+        assert _terminate_blocked_policy_readers(db_urls) >= 1
+        first_response = first.result(timeout=25.0)
+        second_response = second.result(timeout=25.0)
+
+    assert_error(first_response, 503, "DATABASE_UNAVAILABLE")
+    assert_error(second_response, 503, "DATABASE_UNAVAILABLE")

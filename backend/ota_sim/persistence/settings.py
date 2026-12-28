@@ -1,8 +1,11 @@
-"""Connection settings for the two database roles.
+"""Process settings: the two database URLs, the runner limits and the evaluator token.
 
-Only ``OTA_DATABASE_URL`` (the application role) and ``OTA_TECHNICIAN_DATABASE_URL``
-(the technician role) are read here. Role names and passwords come from those URLs.
-No URL, password or other submitted value is ever included in an error message.
+``OTA_DATABASE_URL`` (the application role), ``OTA_TECHNICIAN_DATABASE_URL`` (the
+technician role) and the optional ``OTA_EVALUATOR_TOKEN`` are read here. Role names
+and passwords come from the URLs. No URL, password, token or other submitted value is
+ever included in an error message. An absent or empty token keeps the ground truth
+closed; a token that is not visible ASCII (a line break, a space, a non-ASCII letter,
+a byte that is not UTF-8) is a startup error, never a request error.
 """
 
 from __future__ import annotations
@@ -15,6 +18,7 @@ from ota_sim.runner.limits import Limits, LimitsError
 
 APP_DATABASE_URL_ENV = "OTA_DATABASE_URL"
 TECHNICIAN_DATABASE_URL_ENV = "OTA_TECHNICIAN_DATABASE_URL"
+EVALUATOR_TOKEN_ENV = "OTA_EVALUATOR_TOKEN"
 
 _REQUIRED_SCHEME = "postgresql+asyncpg://"
 
@@ -28,11 +32,35 @@ class SettingsError(RuntimeError):
 
 @dataclass(frozen=True, slots=True)
 class Settings:
-    """The two database URLs. Reprs deliberately hide the values (and passwords)."""
+    """The two database URLs and the optional evaluator token.
+
+    Reprs deliberately hide the URLs (and their passwords) and the token. The token
+    is either None (no evaluator access) or visible ASCII only, so it can be sent
+    as an HTTP header and compared byte for byte.
+    """
 
     app_database_url: str = field(repr=False)
     technician_database_url: str = field(repr=False)
     limits: Limits = field(default_factory=Limits)
+    evaluator_token: str | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        _check_evaluator_token(self.evaluator_token)
+
+
+def _check_evaluator_token(value: str | None) -> None:
+    """Refuse a token that is not a sequence of visible ASCII characters.
+
+    Empty is the same as absent: the ground truth stays closed. The message names the
+    variable only; the rejected value is never printed, logged or chained.
+    """
+
+    if value is None or value == "":
+        return
+    if not isinstance(value, str) or any(not "\x21" <= character <= "\x7e" for character in value):
+        raise SettingsError(
+            f"{EVALUATOR_TOKEN_ENV} must contain only visible ASCII characters without spaces"
+        )
 
 
 def _require_url(environ: Mapping[str, str], name: str) -> str:
@@ -55,15 +83,23 @@ def _require_url(environ: Mapping[str, str], name: str) -> str:
 
 
 def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
-    """Read both URLs, naming the first missing or malformed variable."""
+    """Read both URLs, the limits and the optional evaluator token."""
 
     source = os.environ if environ is None else environ
     try:
         limits = Limits.from_environ(source)
     except LimitsError as error:
         raise SettingsError(str(error)) from None
+    raw_token = source.get(EVALUATOR_TOKEN_ENV)
+    if raw_token is None or raw_token == "":
+        # Absent and empty are the same: no evaluator access.
+        token: str | None = None
+    else:
+        token = raw_token  # type: ignore[assignment]
+        _check_evaluator_token(token)
     return Settings(
         app_database_url=_require_url(source, APP_DATABASE_URL_ENV),
         technician_database_url=_require_url(source, TECHNICIAN_DATABASE_URL_ENV),
         limits=limits,
+        evaluator_token=token,
     )

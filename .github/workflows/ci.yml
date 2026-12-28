@@ -74,6 +74,9 @@ env:
     backend/tests/integration/test_schema.py
     backend/tests/integration/test_security_regressions.py
     backend/tests/integration/test_technician_api.py
+    backend/tests/integration/test_technician_equivalence.py
+    backend/tests/integration/test_technician_stream_consistency.py
+    backend/tests/integration/test_technician_stream_edges.py
   BACKEND_INTEGRATION_3_FILES: >-
     backend/tests/integration/test_runner_controls.py
     backend/tests/integration/test_runner_limits.py

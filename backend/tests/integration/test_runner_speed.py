@@ -1696,7 +1696,9 @@ def _summarise_measurement(
             assert first >= MEASURE_WARMUP_SECONDS, (
                 f"{sid}: achieved speed first observed {first:.2f}s after its start"
             )
-        if duration > 10.5:
+        # The first value needs a sample at least 10 s old plus a poll; only demand it
+        # when the run was clearly longer than the window and those polls (12 s).
+        if duration > 12.0:
             assert known, f"{sid}: no achieved speed after the 10 s window filled"
         sessions.append(
             {

@@ -1,4 +1,4 @@
-"""comparison: the diagnostic report (JSON and HTML), the CSV export and ground truth.
+"""comparison: the diagnostic report (JSON and HTML) and ground truth.
 
 The report is made from the same snapshot builder as ``GET /diagnostics`` and from
 the public events, samples and gaps read in *one* read-only REPEATABLE READ moment.
@@ -7,23 +7,30 @@ second, independent query in that same moment; a difference is a 500, never a
 report. The content hash is SHA-256 over canonical JSON; ``generated_at`` and
 ``software_version`` stand outside the content.
 
-The CSV renderer is a pure function: the telemetry route validates the delivered
-reports as contract ``Sample`` objects and hands the rows here.
+Only the database reads happen on the event loop. After the rows are read, the
+report models, the verification, the hash and the HTML page are built in one
+worker thread at a time (a process-wide thread lock), so a very long report cannot
+hold up other requests or run twice at once. The content appears once in the HTML.
+
+The telemetry CSV renderer lives in ``ota_sim.api.telemetry_csv``; this module
+keeps no second copy of it.
 
 Ground truth reads only through the application pool and is behind the evaluator
-token. The order of answers is: 403, 404, 409, 200.
+token of the process settings. The order of answers is: 403, 404, 409, 200, and a
+truth answer is never cached.
 """
 
 from __future__ import annotations
 
-import csv
+import asyncio
 import hmac
 import html
-import io
 import json
 import logging
-import os
-from collections.abc import Mapping, Sequence
+import threading
+from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal, get_args
 from uuid import UUID
@@ -172,11 +179,45 @@ _REPORT_VERIFY_SQL = (
     "SELECT event_id, event_type, sim_ms, recorded_at, "
     "payload->>'occurrence_id' AS occurrence_id, "
     "payload->>'reported_stage' AS reported_stage, "
-    "payload->>'reason' AS pause_reason "
+    "payload->>'reason' AS pause_reason, "
+    "payload->>'assessment' AS assessment, "
+    "payload->>'code' AS code, "
+    "CASE WHEN event_type = 'ASSESSMENT_CHANGED' THEN payload END AS assessment_payload "
     "FROM technician.session_events "
     "WHERE session_id = :session_id AND event_id <= :up_to "
     "ORDER BY event_id"
 )
+
+
+def _stored_timeline_text(row: Mapping[str, Any]) -> str:
+    """The one sentence a stored public event decides, or a refusal.
+
+    An ASSESSMENT_CHANGED row must be a valid assessment body: the assessment of
+    the line has to follow from its own stored checks, so a stored assessment
+    changed from ABNORMAL to NORMAL_SUPPORTED is refused. A finding line is built
+    from the stored finding code, never from the line itself.
+    """
+
+    kind = row["event_type"]
+    if kind == "ASSESSMENT_CHANGED":
+        payload = _json(row.get("assessment_payload"))
+        try:
+            contract.AssessmentBody.model_validate(payload)
+            return _assessment_text(payload)  # type: ignore[arg-type]
+        except (KeyError, TypeError, ValueError):
+            raise ReportIncomplete(
+                "timeline: the stored assessment does not follow from its checks"
+            ) from None
+    if kind.startswith("FINDING_"):
+        code = row.get("code")
+        if not isinstance(code, str) or not code:
+            raise ReportIncomplete("timeline: the stored finding has no code")
+        status = kind.removeprefix("FINDING_").lower().replace("_", " ")
+        return f"{code}: {status}"
+    text = _LIFECYCLE_TEXT.get(kind)
+    if text is None:
+        raise ReportIncomplete("timeline: the stored public event has no text")
+    return text
 
 
 def verify_report_content(
@@ -185,8 +226,10 @@ def verify_report_content(
     """Compare every timeline entry with the stored public events of a second query.
 
     Equal counts are not enough: one entry can be left out and another invented.
-    The comparison is on number, type, time, finding, reported stage and (for the
-    barrier) the stored pause. Numbers, types, times and texts must agree exactly.
+    The comparison is on number, type, time, finding, assessment, text, reported
+    stage and (for the barrier) the stored pause. Numbers, types, times and texts
+    must agree exactly: the assessment and the finding code of a line are read back
+    from the stored payload, not taken from the line itself.
     """
 
     def no(condition: bool, message: str) -> None:
@@ -203,23 +246,34 @@ def verify_report_content(
         "an event type that is not public",
     )
 
-    def same(row: Mapping[str, Any]) -> tuple[Any, ...]:
-        return (
+    own = [
+        (
+            entry.event_id,
+            entry.kind,
+            entry.sim_ms,
+            entry.recorded_at,
+            entry.occurrence_id,
+            entry.text,
+        )
+        for entry in content.timeline
+        if entry.kind != "REPORTED_STAGE"
+    ]
+    expected = [
+        (
             row["event_id"],
             row["event_type"],
             row["sim_ms"],
             row["recorded_at"],
             row["occurrence_id"],
+            _stored_timeline_text(row),
         )
-
-    own = [
-        (entry.event_id, entry.kind, entry.sim_ms, entry.recorded_at, entry.occurrence_id)
-        for entry in content.timeline
-        if entry.kind != "REPORTED_STAGE"
+        for row in stored
+        if row["event_type"] != "TELEMETRY_RECEIVED"
     ]
     no(
-        own != [same(row) for row in stored if row["event_type"] != "TELEMETRY_RECEIVED"],
-        "timeline: number, type, time or finding of an entry differs from the stored event",
+        own != expected,
+        "timeline: number, type, time, finding, assessment or text of an entry "
+        "differs from the stored event",
     )
 
     reports = [row for row in stored if row["event_type"] == "TELEMETRY_RECEIVED"]
@@ -256,19 +310,28 @@ def verify_report_content(
         )
 
 
-async def verify_report(conn: Any, content: contract.ReportContent, session_id: UUID) -> None:
-    """The second query, in the same database moment that made the report."""
+@dataclass
+class _ReportMaterial:
+    """The rows of one report, read in one moment before any model is built."""
 
-    rows = await _rows(
-        conn,
-        _REPORT_VERIFY_SQL,
-        {"session_id": session_id, "up_to": content.cutoff_event_id},
-    )
-    verify_report_content(content, rows)
+    session_id: UUID
+    snapshot: contract.Snapshot
+    events: list[dict[str, Any]]
+    stored_rows: list[dict[str, Any]]
+    barrier_sim_ms: int | None
+    barrier_pause_event_id: int | None
+    barrier_last_sample: Mapping[str, Any] | None
+    sample_rows: list[dict[str, Any]]
+    gap_rows: list[dict[str, Any]]
+    heartbeat_ms: int
 
 
-async def build_report_content(conn: Any, session_id: UUID) -> contract.ReportContent:
-    """Build and validate the report content from one connection and moment."""
+async def _read_report_material(conn: Any, session_id: UUID) -> _ReportMaterial:
+    """Read every row a report needs, in the caller's REPEATABLE READ moment.
+
+    Only database reads happen here. The rows are assembled into models, checked,
+    hashed and rendered by :func:`_build_report` in one worker thread at a time.
+    """
 
     snapshot = await views.build_snapshot(conn, session_id)
     cutoff = snapshot.last_event_id
@@ -282,6 +345,107 @@ async def build_report_content(conn: Any, session_id: UUID) -> contract.ReportCo
         {"session_id": session_id, "up_to": cutoff},
     )
 
+    # The barrier: only a bundle session that was paused at its barrier second has
+    # an "at the barrier" part, and it is made only from what was known before the
+    # pause. A later change of a finding cannot reach it.
+    comparison = await _one(
+        conn,
+        "SELECT comparison_id, barrier_sim_ms FROM technician.comparison_sessions "
+        "WHERE session_id = :session_id",
+        {"session_id": session_id},
+    )
+    barrier_sim_ms: int | None = None
+    barrier_pause_event_id: int | None = None
+    barrier_last_sample: Mapping[str, Any] | None = None
+    if comparison is not None:
+        barrier_sim_ms = int(comparison["barrier_sim_ms"])
+        pause = None
+        for row in events:
+            if (
+                row["event_type"] == "SESSION_PAUSED"
+                and int(row["sim_ms"]) == barrier_sim_ms
+                and _json(row["payload"]).get("reason") == "BARRIER"
+            ):
+                pause = row
+                break
+        if pause is not None:
+            barrier_pause_event_id = int(pause["event_id"])
+            barrier_last_sample = await _one(
+                conn,
+                f"SELECT {', '.join(SAMPLE_COLUMNS)} FROM technician.telemetry_samples "
+                "WHERE session_id = :session_id AND delivered_sim_ms <= :barrier "
+                "ORDER BY source_sequence DESC LIMIT 1",
+                {"session_id": session_id, "barrier": barrier_sim_ms},
+            )
+
+    # Every report a finding refers to, the last report, and the last report before
+    # the barrier.
+    refs: set[int] = set()
+    for finding in snapshot.findings:
+        refs.update(int(value) for value in finding.sample_refs)
+        for entry in finding.evidence_history:
+            refs.update(int(value) for value in entry.sample_refs)
+    if snapshot.evidence.state != "NONE":
+        last = await _one(
+            conn,
+            "SELECT source_sequence FROM technician.telemetry_samples "
+            "WHERE session_id = :session_id AND source_sim_ms = :source_sim_ms "
+            "AND delivered_sim_ms = :delivered_sim_ms "
+            "ORDER BY source_sequence DESC LIMIT 1",
+            {
+                "session_id": session_id,
+                "source_sim_ms": snapshot.evidence.last_report_source_sim_ms,
+                "delivered_sim_ms": snapshot.evidence.last_report_delivered_sim_ms,
+            },
+        )
+        if last is not None:
+            refs.add(int(last["source_sequence"]))
+    if barrier_last_sample is not None and barrier_last_sample.get("source_sequence") is not None:
+        refs.add(int(barrier_last_sample["source_sequence"]))
+
+    sample_rows = (
+        await _rows(
+            conn,
+            f"SELECT {', '.join(SAMPLE_COLUMNS)} FROM technician.telemetry_samples "
+            "WHERE session_id = :session_id AND source_sequence = ANY(:refs) "
+            "AND delivered_sim_ms <= :cutoff ORDER BY source_sequence",
+            {"session_id": session_id, "refs": sorted(refs), "cutoff": cutoff_sim_ms},
+        )
+        if refs
+        else []
+    )
+
+    heartbeat_ms = int(snapshot.policy.parameters["expected_heartbeat_ms"])
+    gap_rows = await _rows(
+        conn,
+        "SELECT a, b FROM ("
+        " SELECT source_sim_ms AS a, lead(source_sim_ms) OVER (ORDER BY source_sequence) AS b"
+        " FROM technician.telemetry_samples"
+        " WHERE session_id = :session_id AND heartbeat AND delivered_sim_ms <= :cutoff"
+        ") AS gaps WHERE b - a > :heartbeat_ms ORDER BY a",
+        {"session_id": session_id, "cutoff": cutoff_sim_ms, "heartbeat_ms": heartbeat_ms},
+    )
+
+    stored_rows = await _rows(conn, _REPORT_VERIFY_SQL, {"session_id": session_id, "up_to": cutoff})
+    return _ReportMaterial(
+        session_id=session_id,
+        snapshot=snapshot,
+        events=events,
+        stored_rows=stored_rows,
+        barrier_sim_ms=barrier_sim_ms,
+        barrier_pause_event_id=barrier_pause_event_id,
+        barrier_last_sample=barrier_last_sample,
+        sample_rows=sample_rows,
+        gap_rows=gap_rows,
+        heartbeat_ms=heartbeat_ms,
+    )
+
+
+def _assemble_report_content(material: _ReportMaterial) -> contract.ReportContent:
+    """Build the content model from the read rows; runs in the report worker thread."""
+
+    snapshot = material.snapshot
+    events = material.events
     timeline: list[dict[str, Any]] = []
     reports_received = 0
     previous_stage: str | None = None
@@ -320,106 +484,37 @@ async def build_report_content(conn: Any, session_id: UUID) -> contract.ReportCo
             }
         )
 
-    # The barrier: only a bundle session that was paused at its barrier second has
-    # an "at the barrier" part, and it is made only from what was known before the
-    # pause. A later change of a finding cannot reach it.
-    comparison = await _one(
-        conn,
-        "SELECT comparison_id, barrier_sim_ms FROM technician.comparison_sessions "
-        "WHERE session_id = :session_id",
-        {"session_id": session_id},
-    )
     at_barrier: dict[str, Any] | None = None
-    if comparison is not None:
-        barrier_sim_ms = int(comparison["barrier_sim_ms"])
-        pause = None
+    if material.barrier_pause_event_id is not None:
+        barrier_sim_ms = int(material.barrier_sim_ms or 0)
+        pause_id = material.barrier_pause_event_id
+        last_report = (
+            views.sample_from_row(material.barrier_last_sample)
+            if material.barrier_last_sample is not None
+            else None
+        )
+        barrier_diagnosis: Any = None
         for row in events:
-            if (
-                row["event_type"] == "SESSION_PAUSED"
-                and int(row["sim_ms"]) == barrier_sim_ms
-                and _json(row["payload"]).get("reason") == "BARRIER"
-            ):
-                pause = row
-                break
-        if pause is not None:
-            pause_id = int(pause["event_id"])
-            last_row = await _one(
-                conn,
-                f"SELECT {', '.join(SAMPLE_COLUMNS)} FROM technician.telemetry_samples "
-                "WHERE session_id = :session_id AND delivered_sim_ms <= :barrier "
-                "ORDER BY source_sequence DESC LIMIT 1",
-                {"session_id": session_id, "barrier": barrier_sim_ms},
-            )
-            last_report = views.sample_from_row(last_row) if last_row is not None else None
-            barrier_diagnosis: Any = None
-            for row in events:
-                if row["event_type"] == "ASSESSMENT_CHANGED" and int(row["event_id"]) < pause_id:
-                    barrier_diagnosis = _json(row["payload"])
-            at_barrier = {
-                "barrier_sim_ms": barrier_sim_ms,
-                "event_id": pause_id,
-                "last_report": last_report,
-                "report_age_ms": (
-                    barrier_sim_ms - last_report.source_sim_ms if last_report is not None else None
-                ),
-                "diagnosis": barrier_diagnosis,
-            }
+            if row["event_type"] == "ASSESSMENT_CHANGED" and int(row["event_id"]) < pause_id:
+                barrier_diagnosis = _json(row["payload"])
+        at_barrier = {
+            "barrier_sim_ms": barrier_sim_ms,
+            "event_id": pause_id,
+            "last_report": last_report,
+            "report_age_ms": (
+                barrier_sim_ms - last_report.source_sim_ms if last_report is not None else None
+            ),
+            "diagnosis": barrier_diagnosis,
+        }
 
-    # Every report a finding refers to, the last report, and the last report before
-    # the barrier.
-    refs: set[int] = set()
-    for finding in snapshot.findings:
-        refs.update(int(value) for value in finding.sample_refs)
-        for entry in finding.evidence_history:
-            refs.update(int(value) for value in entry.sample_refs)
-    if snapshot.evidence.state != "NONE":
-        last = await _one(
-            conn,
-            "SELECT source_sequence FROM technician.telemetry_samples "
-            "WHERE session_id = :session_id AND source_sim_ms = :source_sim_ms "
-            "AND delivered_sim_ms = :delivered_sim_ms "
-            "ORDER BY source_sequence DESC LIMIT 1",
-            {
-                "session_id": session_id,
-                "source_sim_ms": snapshot.evidence.last_report_source_sim_ms,
-                "delivered_sim_ms": snapshot.evidence.last_report_delivered_sim_ms,
-            },
-        )
-        if last is not None:
-            refs.add(int(last["source_sequence"]))
-    if at_barrier is not None and at_barrier["last_report"] is not None:
-        refs.add(int(at_barrier["last_report"].source_sequence))
-
-    sample_rows = (
-        await _rows(
-            conn,
-            f"SELECT {', '.join(SAMPLE_COLUMNS)} FROM technician.telemetry_samples "
-            "WHERE session_id = :session_id AND source_sequence = ANY(:refs) "
-            "AND delivered_sim_ms <= :cutoff ORDER BY source_sequence",
-            {"session_id": session_id, "refs": sorted(refs), "cutoff": cutoff_sim_ms},
-        )
-        if refs
-        else []
-    )
-    samples = [views.sample_from_row(row) for row in sample_rows]
-
-    heartbeat_ms = int(snapshot.policy.parameters["expected_heartbeat_ms"])
-    gap_rows = await _rows(
-        conn,
-        "SELECT a, b FROM ("
-        " SELECT source_sim_ms AS a, lead(source_sim_ms) OVER (ORDER BY source_sequence) AS b"
-        " FROM technician.telemetry_samples"
-        " WHERE session_id = :session_id AND heartbeat AND delivered_sim_ms <= :cutoff"
-        ") AS gaps WHERE b - a > :heartbeat_ms ORDER BY a",
-        {"session_id": session_id, "cutoff": cutoff_sim_ms, "heartbeat_ms": heartbeat_ms},
-    )
+    samples = [views.sample_from_row(row) for row in material.sample_rows]
     gaps: list[dict[str, Any]] = [
         {
             "from_source_sim_ms": int(row["a"]),
             "to_source_sim_ms": int(row["b"]),
             "duration_ms": int(row["b"]) - int(row["a"]),
         }
-        for row in gap_rows
+        for row in material.gap_rows
     ]
     quiet = any(
         finding.code == "TELEMETRY_STALE" and finding.status == "OPEN"
@@ -429,7 +524,7 @@ async def build_report_content(conn: Any, session_id: UUID) -> contract.ReportCo
         # An open silence is an open gap, also after an end without a final report.
         gaps.append(
             {
-                "from_source_sim_ms": cutoff_sim_ms - snapshot.evidence.age_ms,
+                "from_source_sim_ms": snapshot.evaluated_sim_ms - snapshot.evidence.age_ms,
                 "to_source_sim_ms": None,
                 "duration_ms": snapshot.evidence.age_ms,
             }
@@ -453,8 +548,8 @@ async def build_report_content(conn: Any, session_id: UUID) -> contract.ReportCo
         "data_label": "SYNTHETIC",
         "notice": NOTICE,
         "session": report_session,
-        "cutoff_event_id": cutoff,
-        "cutoff_sim_ms": cutoff_sim_ms,
+        "cutoff_event_id": snapshot.last_event_id,
+        "cutoff_sim_ms": snapshot.evaluated_sim_ms,
         "evidence": snapshot.evidence,
         "readings": snapshot.readings,
         "policy": snapshot.policy,
@@ -477,11 +572,38 @@ async def build_report_content(conn: Any, session_id: UUID) -> contract.ReportCo
         raise _refuse("report content", exc) from None
 
 
-async def _report(conn: Any, session_id: UUID) -> contract.Report:
-    content = await build_report_content(conn, session_id)
-    await verify_report(conn, content, session_id)
+# The report work is CPU heavy for a very long session: one report at a time, from
+# its reads to its HTML, with the CPU part in a worker thread and never on the event
+# loop. The lock is process-wide (not per event loop) so several event loops in tests
+# share the same limit, and it guards no data.
+_REPORT_WORKER_LOCK = threading.Lock()
+
+
+@asynccontextmanager
+async def _report_slot() -> AsyncIterator[None]:
+    """Hold the one report place; waiting requests only read their rows when it is free.
+
+    Polling acquires the thread lock without blocking a worker thread (or an event
+    loop), so a cancelled waiter can never leave the lock held.
+    """
+
+    while not _REPORT_WORKER_LOCK.acquire(blocking=False):
+        await asyncio.sleep(0.005)
     try:
-        return contract.Report(
+        yield
+    finally:
+        _REPORT_WORKER_LOCK.release()
+
+
+def _build_report(
+    material: _ReportMaterial, *, as_html: bool
+) -> tuple[contract.Report, str | None]:
+    """Models, check, hash and HTML of one report; called in a worker thread."""
+
+    content = _assemble_report_content(material)
+    verify_report_content(content, material.stored_rows)
+    try:
+        report = contract.Report(
             generated_at=datetime.now(UTC),
             software_version=ENGINE_VERSION,
             content_sha256=contract.digest(content.model_dump(mode="json")),
@@ -489,94 +611,16 @@ async def _report(conn: Any, session_id: UUID) -> contract.Report:
         )
     except ValueError as exc:
         raise _refuse("report", exc) from None
+    page = render_report_html(report) if as_html else None
+    return report, page
 
 
-# ---------------------------------------------------------------------------
-# CSV
-# ---------------------------------------------------------------------------
+async def _report(
+    material: _ReportMaterial, *, as_html: bool
+) -> tuple[contract.Report, str | None]:
+    """Do all report work after the rows are read in a worker thread; the caller holds the slot."""
 
-_TEXT_LEADS = frozenset("=+-@|%")
-_WIDE_TEXT_LEADS = frozenset("\uff1d\uff0b\uff0d\uff20")  # fullwidth = + - @
-
-
-def _is_white_space(character: str) -> bool:
-    return character.isspace() or character == "\ufeff"
-
-
-def csv_text_cell(value: str) -> str:
-    """Neutralise one text cell for a spreadsheet program.
-
-    Control characters other than tab and line breaks become U+FFFD. A cell whose
-    first non-white character can begin a formula (also its wide form), or whose
-    first character is a tab or a line break, gets a leading apostrophe.
-    """
-
-    cleaned = "".join(
-        character
-        if character in "\t\n\r" or not (ord(character) < 0x20 or 0x7F <= ord(character) <= 0x9F)
-        else "\ufffd"
-        for character in value
-    )
-    if not cleaned:
-        return cleaned
-    first = next((character for character in cleaned if not _is_white_space(character)), "")
-    starts_formula = first in _TEXT_LEADS or first in _WIDE_TEXT_LEADS
-    if cleaned[0] in "\t\n\r" or starts_formula:
-        return "'" + cleaned
-    return cleaned
-
-
-def _csv_value(value: Any) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, str):
-        return csv_text_cell(value)
-    return str(value)
-
-
-def render_telemetry_csv(
-    *,
-    session_id: UUID,
-    synthetic_code: str,
-    policy_version: str,
-    policy_hash: str,
-    rows: Sequence[Mapping[str, Any]],
-) -> str:
-    """The telemetry export as UTF-8 CSV text, one row per delivered report.
-
-    The caller has already read the rows in one database moment; each row is
-    validated as a contract ``Sample`` here as well, so a damaged report is never
-    exported as a plausible cell.
-    """
-
-    try:
-        samples = [views.sample_from_row(row) for row in rows]
-    except views.ContractRefused:
-        raise
-    except ValueError as exc:
-        raise _refuse("telemetry csv row", exc) from None
-
-    output = io.StringIO()
-    writer = csv.writer(output, lineterminator="\r\n")
-    fields = list(SAMPLE_COLUMNS)
-    writer.writerow(
-        ["data_label", "session_id", "synthetic_code", "policy_version", "policy_hash", *fields]
-    )
-    for sample in samples:
-        values = sample.model_dump(mode="json")
-        writer.writerow(
-            [
-                _csv_value("SYNTHETIC"),
-                _csv_value(str(session_id)),
-                _csv_value(synthetic_code),
-                _csv_value(policy_version),
-                _csv_value(policy_hash),
-                *[_csv_value(values[name]) for name in fields],
-            ]
-        )
-    return output.getvalue()
+    return await asyncio.to_thread(_build_report, material, as_html=as_html)
 
 
 # ---------------------------------------------------------------------------
@@ -968,9 +1012,7 @@ def _hash_section(report: Mapping[str, Any]) -> str:
             ]
         )
         + f'<p class="hash">Canonical content: <code>{_e(canonical)}</code></p>'
-        + "<details><summary>Complete content data</summary>"
-        + f"<pre>{_e(json.dumps(content, ensure_ascii=False, sort_keys=True, indent=1))}</pre>"
-        + "</details></section>"
+        + "</section>"
     )
 
 
@@ -1034,16 +1076,16 @@ _TRANSITIONS_SQL = (
 )
 
 
-def _evaluator_token() -> str:
-    return os.environ.get("OTA_EVALUATOR_TOKEN", "")
+def require_evaluator(token: str | None, expected: str | None) -> None:
+    """Constant-time token check; an unset or empty configured token always refuses.
 
+    ``expected`` comes from the process settings, never from the request. An empty
+    setting is not a password that matches an empty header: it always answers 403.
+    """
 
-def require_evaluator(token: str | None) -> None:
-    """Constant-time token check; an unset token always refuses (403)."""
-
-    expected = _evaluator_token()
     supplied = token or ""
-    ok = bool(expected) and hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8"))
+    wanted = expected or ""
+    ok = bool(wanted) and hmac.compare_digest(supplied.encode("utf-8"), wanted.encode("utf-8"))
     if not ok:
         raise ApiError(403, "FORBIDDEN", message="Evaluator access is required.")
 
@@ -1131,8 +1173,13 @@ def _responses(
     return responses
 
 
-def build_router(technician_pool: TechnicianPool, app_pool: ApplicationPool) -> APIRouter:
-    """Build the comparison report, CSV-handler helper and ground-truth router."""
+def build_router(
+    technician_pool: TechnicianPool,
+    app_pool: ApplicationPool,
+    *,
+    evaluator_token: str | None = None,
+) -> APIRouter:
+    """Build the report and ground-truth router for one configured evaluator token."""
 
     router = APIRouter(prefix="/api/v1")
 
@@ -1159,25 +1206,33 @@ def build_router(technician_pool: TechnicianPool, app_pool: ApplicationPool) -> 
         """The complete diagnostic report of one session, JSON or HTML."""
 
         _check_query(request, frozenset({"format"}))
-        try:
-            async with views.read_moment(technician_pool) as conn:
-                built = await _report(conn, session_id)
-        except views.SessionAbsent:
-            raise ApiError.not_found() from None
-        except views.ContractRefused:
-            raise ApiError(500, "INTERNAL_ERROR") from None
-        if format == "json":
-            return Response(built.model_dump_json(), media_type="application/json")
-        page = render_report_html(built)
-        return Response(
-            page,
-            media_type="text/html; charset=utf-8",
-            headers={
-                "Content-Security-Policy": REPORT_CSP,
-                "X-Content-Type-Options": "nosniff",
-                "Cache-Control": "no-store",
-            },
-        )
+        async with _report_slot():
+            try:
+                async with views.read_moment(technician_pool) as conn:
+                    material = await _read_report_material(conn, session_id)
+                built, page = await _report(material, as_html=format == "html")
+            except views.SessionAbsent:
+                raise ApiError.not_found() from None
+            except ReportIncomplete as exc:
+                # The check's fixed text says which comparison failed; no stored or
+                # submitted value is in it and the report itself is never sent.
+                logger.error("report verification refused: %s", exc)
+                raise ApiError(500, "INTERNAL_ERROR") from None
+            except views.ContractRefused:
+                raise ApiError(500, "INTERNAL_ERROR") from None
+            if format == "json":
+                return Response(built.model_dump_json(), media_type="application/json")
+            if page is None:  # pragma: no cover - as_html is true for format=html
+                raise ApiError(500, "INTERNAL_ERROR")
+            return Response(
+                page,
+                media_type="text/html; charset=utf-8",
+                headers={
+                    "Content-Security-Policy": REPORT_CSP,
+                    "X-Content-Type-Options": "nosniff",
+                    "Cache-Control": "no-store",
+                },
+            )
 
     @router.get(
         "/sessions/{session_id}/ground-truth",
@@ -1193,11 +1248,15 @@ def build_router(technician_pool: TechnicianPool, app_pool: ApplicationPool) -> 
         """Evaluator-only truth, only after the session has ended."""
 
         _check_query(request, frozenset())
-        require_evaluator(x_evaluator_token)
+        require_evaluator(x_evaluator_token, evaluator_token)
         try:
             answer = await read_ground_truth(app_pool, session_id)
         except views.ContractRefused:
             raise ApiError(500, "INTERNAL_ERROR") from None
-        return Response(answer.model_dump_json(), media_type="application/json")
+        return Response(
+            answer.model_dump_json(),
+            media_type="application/json",
+            headers={"Cache-Control": "no-store"},
+        )
 
     return router

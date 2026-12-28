@@ -9,6 +9,7 @@ replays an ended session end to end.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import threading
 import time
@@ -72,7 +73,9 @@ def _finished_snapshot(client: httpx.Client, session_id: str) -> contract.Snapsh
             return snapshot
         return None
 
-    return _wait_for(done, timeout=35.0, what="the session to end")
+    # The rule is the terminal state, not a number of seconds: a busy computer can
+    # need much more than 35 s for an `instant` run that normally ends in about 2 s.
+    return _wait_for(done, timeout=90.0, what="the session to end")
 
 
 def _running_session(
@@ -89,6 +92,35 @@ def _running_session(
         return None
 
     return session_id, _wait_for(ready, timeout=25.0, what="a running session with events")
+
+
+@pytest.fixture(autouse=True)
+def _end_living_sessions(api_server: support.ApiServer) -> Iterator[None]:
+    """Cancel every session a test leaves alive before the next test empties the tables.
+
+    A runner task that is still ticking would otherwise advance a session while the
+    next test's fixture truncates its rows ("deadlock detected"), and the rows of
+    the runner transaction would be rolled back or block the reset.
+    """
+
+    yield
+    with httpx.Client(base_url=api_server.api_url, timeout=30.0) as client:
+        deadline = time.monotonic() + 25.0
+        while time.monotonic() < deadline:
+            items = support.list_items(client, "/sessions", limit=200)
+            living = [
+                item["id"]
+                for item in items
+                if item["runner_state"] not in ("FINISHED", "CANCELLED")
+            ]
+            if not living:
+                time.sleep(0.2)  # the last command's cleanup task has finished
+                return
+            for session_id in living:
+                with contextlib.suppress(httpx.HTTPError):
+                    client.post(f"/sessions/{session_id}/cancel")
+            time.sleep(0.1)
+        raise AssertionError("a session was still living at the end of the test")
 
 
 def _sse_blocks(lines: Iterable[str]) -> Iterator[dict[str, str]]:
@@ -390,7 +422,13 @@ def test_event_pages_keep_their_bound_while_rows_are_written(api_client: httpx.C
             f"/sessions/{session_id}/events", params={"after_event_id": head, "limit": 50}
         ).json()
     )
-    assert after.up_to_event_id == newer.last_event_id
+    # The head can move on between the snapshot and this page: the page's own
+    # moment is at least the snapshot's head and lies beyond the old bound.
+    assert after.up_to_event_id >= newer.last_event_id
+    assert after.up_to_event_id > head
+    assert [event.event_id for event in after.items] == list(
+        range(head + 1, head + 1 + len(after.items))
+    )
     assert after.items[0].event_id == head + 1
 
 
