@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ota-diagnostic-simulator"
-version = "0.2.0b1"
+version = "0.2.0b2"
 description = "Deterministic core for a synthetic OTA update diagnostic simulator."
 readme = "README.md"
 requires-python = ">=3.12,<3.13"

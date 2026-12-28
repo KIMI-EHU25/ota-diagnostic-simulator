@@ -365,8 +365,8 @@ Six numbers describe different things and do not have to be equal.
 
 | Number | Value | Changes when |
 |---|---|---|
-| Release of the repository | `v0.2.0-beta.1` | a state is published |
-| Python distribution, frontend package | `0.2.0b1`, `0.2.0-beta.1` | with each release |
+| Release of the repository | `v0.2.0-beta.2` | a state is published |
+| Python distribution, frontend package | `0.2.0b2`, `0.2.0-beta.2` | with each release |
 | Diagnostic engine (`ENGINE_VERSION`) | `0.2.0` | equal reports could lead to another conclusion |
 | Diagnostic policy | `1.1.0` for new sessions; stored sessions keep `1.0.0` | a rule or a threshold changes |
 | Recording format | `ota-recording/2` | the structure of the recorded files changes |

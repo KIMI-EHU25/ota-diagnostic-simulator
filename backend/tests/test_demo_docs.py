@@ -23,26 +23,28 @@ def _png_size(path: Path) -> tuple[int, int]:
     return width, height
 
 
-def test_readme_tells_motivation_problem_conditions_picture_and_quick_start_in_this_order():
+def test_readme_tells_the_story_from_motivation_to_license_in_this_order():
     text = (ROOT / "README.md").read_text(encoding="utf-8")
     opening = text.split("\n## ", 1)[0]
     assert "https://kimi-ehu25.github.io/ota-diagnostic-simulator/" in opening
     assert "not live monitoring" in opening
 
     order = [
+        "docs/images/compare-1440.png",
         "## Why I built this",
-        "## The engineering problem",
+        "## Why a percentage that stands still is ambiguous",
         "## Three synthetic vehicle conditions",
         "Three vehicles appear to be stuck at 50%",
         "do not represent the three real vehicles",
-        "docs/images/compare-1440.png",
-        "## Engineering contributions",
-        "## Architecture and implementation",
-        "## Testing and validation",
+        "## Recorded demo and live backend",
+        "**The public demo is recorded.**",
+        "## What is implemented",
+        "## Architecture and information boundaries",
         "## Quick start",
         "./scripts/demo.sh",
+        "## Testing and evaluation",
         "## Limitations",
-        "**The public demo is recorded.**",
+        "## Next steps",
         "## Related work",
         "## Documentation",
         "## License and disclaimer",

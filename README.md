@@ -1,100 +1,132 @@
 # OTA Diagnostic Simulator
 
-A deterministic simulator of vehicle software updates with an isolated, rule-based diagnostic engine. It explores what can be concluded when reports are late, missing or contradict what the owner sees.
+[![CI](https://github.com/KIMI-EHU25/ota-diagnostic-simulator/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/KIMI-EHU25/ota-diagnostic-simulator/actions/workflows/ci.yml) [![MIT license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-**[Open the interactive demo](https://kimi-ehu25.github.io/ota-diagnostic-simulator/)** — a replay of recorded engine output with synthetic vehicles, not live monitoring.
+**Three software updates show 50%. Which one has actually stalled?**
+
+A simulator of vehicle software updates with a separate, rule-based diagnostic engine. It explores what can be concluded when reports are late, missing or contradict what the owner sees.
+
+**[Open the interactive demo](https://kimi-ehu25.github.io/ota-diagnostic-simulator/)**. It replays a recording with three synthetic vehicles; it is not live monitoring and not connected to any backend. New simulations run on your own computer, see the [quick start](docs/quick-start.md).
+
+[![Three synthetic vehicles 600 seconds after the start of the download: two show 50%, the third last reported 50%, and each gets a different conclusion](docs/images/compare-1440.png)](https://kimi-ehu25.github.io/ota-diagnostic-simulator/)
 
 ## Why I built this
 
 I have seen long software updates on three Tesla vehicles of different generations: a 2020 Model 3, a 2024 Model Y and a refreshed Model 3 purchased in Mainland China in 2025.
 
-In December 2026 I helped troubleshoot an update on the refreshed Model 3. The download took approximately 90 minutes over a mobile hotspot, and for an extended period the progress indicator appeared to remain around 50%. I could not determine whether the update was still progressing, had really stalled, was busy with a step that it did not report, or whether the information was simply not reaching me.
+In December 2026 I helped with an update of the refreshed Model 3. The download took approximately 90 minutes over a mobile hotspot, and for an extended period the progress indicator appeared to remain around 50%. I could not determine whether the update was still progressing, had really stalled, was busy with a step that it did not report, or whether the information was simply not reaching me.
 
-These are personal recollections. I did not measure how long the indicator stayed there, and no data were recorded from the vehicle. The cause remains unknown, and none of this is evidence of a defect. The country only says where the car was bought. But the uncertainty stayed with me, so I started an independent environment in which the true state is known and a diagnosis can be checked.
+These are personal recollections. I did not measure how long the indicator stayed there, and no data were recorded from the vehicle. The cause remains unknown, and none of this is evidence of a defect. But the uncertainty stayed with me, so I started an independent environment in which the true state is known and a diagnosis can be checked.
 
-## The engineering problem
+## Why a percentage that stands still is ambiguous
 
-A technician sees a symptom, and different technical conditions can produce the same one. **What can be concluded from incomplete information, and when is "unknown" the correct answer?**
+A technician sees a symptom, and different technical conditions can produce the same one. The transfer may have stopped. The transfer may go on while the display is behind. Or no new report arrives, and the last known number is simply old. **What can be concluded from incomplete information, and when is "unknown" the correct answer?**
 
 A real vehicle cannot settle this from the outside, because its true state is hidden. In the simulator the true state is known but kept away from the diagnostic engine. The engine receives only the reports that were delivered, and its conclusions can be compared with the truth.
 
 ## Three synthetic vehicle conditions
 
-Three vehicles appear to be stuck at 50% during a software update. They are controlled test cases and do not represent the three real vehicles.
+Three vehicles appear to be stuck at 50% during a software update. They are controlled test cases and do not represent the three real vehicles. The same moment for all three, 600 s after the start of the download:
 
-| Condition | What the delivered evidence shows | What the page concludes |
+| Condition | What the delivered evidence shows | Conclusion |
 |---|---|---|
 | Transfer stall | Fresh reports, connected, 0 Mbps, no new byte since t = 400 s | **Download stalled** |
 | Display behind the download | 75% received while the owner still sees 50% | **Display behind the download** |
-| Missing telemetry | The last report is 200 s old | **No current reports**: the present state is unknown |
+| Missing telemetry | The last report is 200 s old | **Unknown**: no current reports |
 
-[![Recorded comparison page at t = 600 s](docs/images/compare-1440.png)](https://kimi-ehu25.github.io/ota-diagnostic-simulator/)
+## Recorded demo and live backend
 
-## Engineering contributions
+| | Public demo | Simulation backend |
+|---|---|---|
+| What it is | a web page that replays recorded output of the engine | a program that simulates sessions now, with a database |
+| Where it runs | [in the browser](https://kimi-ehu25.github.io/ota-diagnostic-simulator/), nothing to install | only on your own computer |
+| What you can do | play, pause and move through one recording | start, pause, resume and cancel sessions, change their speed, compare them, follow them live, export reports |
+| How you use it | with the mouse | through a REST API; there are no live pages yet |
+| Data | synthetic | synthetic |
 
-- **Diagnosis without hidden knowledge.** The engine cannot reach the injected fault, the scenario name or the true state. Tests enforce this.
-- **Evidence over time.** Each finding names its rule, its values, since when the evidence exists, when it was confirmed, what it cannot tell, and the next check. No finding names a root cause.
-- **Unknown is a result.** A value that is no longer current is shown as "Unknown" with its last known value and time, never as zero.
-- **Isolation in the database.** Owner, application and technician have separate PostgreSQL roles. The technician role can read views only.
-- **Recovery without duplicates.** Each simulated second is stored in one transaction with a checkpoint. After a crash a session waits as "paused by restart" and continues from the same second.
-- **A replay that can be reproduced.** The public recording comes from the real engine and is checked byte for byte in CI. It contains nothing about the injected fault and nothing later than the displayed position.
+**The public demo is recorded.** It is not connected to the backend or to a vehicle.
 
-## Architecture and implementation
+## What is implemented
 
+- **Diagnosis from evidence.** Each finding names its rule, its values, since when the evidence exists, when it was confirmed, what it cannot tell, and the next check. No finding names a root cause.
+- **"Nothing found" is not "normal".** Every check says whether it passed, is still running, or could not be done. The result is abnormal, supported as normal, still observing, or unknown.
+- **Sessions you can control.** Start, pause, resume and cancel; seven speeds. Concurrent session commands are serialized to preserve valid state transitions and consistent session history.
+- **Recovery.** Each simulated second is one database transaction with a checkpoint. After a restart of the backend, interrupted sessions stay paused until somebody resumes them from their last committed second.
+- **An interface for technicians.** Snapshot, history and a live event stream. Clients can reconnect with a valid event cursor and get the committed events after it in order; they must handle duplicates.
+- **Comparison and reports.** Two or three sessions at one moment; the three 50% conditions as one bundle that stops at a common point; a report as JSON or HTML whose timeline is checked against the stored visible events; delivered telemetry as CSV.
+
+## Architecture and information boundaries
+
+```mermaid
+flowchart LR
+    T[Simulator<br/>true state, injected faults] -->|only delivered reports| O[Observed reports]
+    O --> E[Diagnostic engine<br/>evidence windows]
+    Y[Policy, versioned] --> E
+    C[Virtual time] --> E
+    E --> F[Findings and assessment]
+    T --> R[(PostgreSQL<br/>one transaction per second)]
+    O --> R
+    F --> R
+    R -->|restricted views| A[REST API and event stream]
+    R -. recorded export .-> P[Demo page, recorded]
+    A -. planned .-> L[Live pages]
 ```
-simulation            observation              diagnostics              storage and API
-true state, faults →  delivered reports only → findings, uncertainty →  PostgreSQL, REST
-```
+Dashed lines: the demo page shows a recording; live pages do not exist yet.
 
-One process, Python 3.12, FastAPI, SQLAlchemy and PostgreSQL 16; React, TypeScript and Vite for the page, with small SVG charts and no component library. The rules are deterministic on purpose: there are no real data to learn from.
+- The engine cannot reach the injected fault, the scenario name or the true state. Tests enforce this.
+- Owner, application and technician have separate PostgreSQL roles. The technician role reads only views that leave out hidden state and hidden events.
+- Events have public numbers that count only what a technician may see.
+- The true state of a session is available only to a local evaluator with a configured token, and only after the session has ended.
+- What a technician can still notice: when a simulation ends. Nobody claims that every side channel is closed.
 
-## Testing and validation
-
-[Hosted CI](https://github.com/KIMI-EHU25/ota-diagnostic-simulator/actions) runs the backend, migration, recording and browser tests for every commit on `main`. Recovery is tested with server processes that are really killed and a database that is really stopped. The [test matrix](docs/test-matrix.md) shows which test covers which requirement.
-
-Executed 200 deterministic regression sessions across four predefined OTA scenarios, validating 2,400 expected conditions. Each scenario runs 50 times with identical results; this is a regression test, not 200 operating conditions and not a concurrency test. See [docs/batch-run.md](docs/batch-run.md).
+One process, Python 3.12, FastAPI, SQLAlchemy and PostgreSQL 16; React, TypeScript and Vite for the page. The rules are deterministic on purpose: there are no real data to learn from. More: [architecture](docs/architecture.md).
 
 ## Quick start
 
-The recorded page, with Node 22.24.0:
+| I want to | How |
+|---|---|
+| see the demo | [open it](https://kimi-ehu25.github.io/ota-diagnostic-simulator/), nothing to install |
+| run the demo page locally | Node 22.24.0, then `./scripts/demo.sh` |
+| run simulations, compare the three conditions live | CPython 3.12.13, uv 0.12.3, PostgreSQL 16: [step by step](docs/quick-start.md) |
+| look at the API | start the backend, open `http://localhost:8000/docs`; machine-readable: `/openapi.json` |
+| run the tests | `uv sync --frozen`, then `./scripts/check-m1.sh` (no database) or `./scripts/check.sh` (complete, with its own temporary PostgreSQL) |
+| update from an earlier version | back up first, then `migrate` and `seed`: [step by step](docs/quick-start.md#h-update-from-v020-beta1) |
 
-```bash
-./scripts/demo.sh
-```
+Run **one** backend process. A second one does not start its own simulations; one owner per database is part of the design. Default limits: 10 running and 1,000 stored sessions; 20,000 reports and 100,000 events per session, which can end a running session; 64 KiB per request; 32 open streams.
 
-All checks, with CPython 3.12.13, uv 0.12.3 and PostgreSQL 16.14 ([toolchain](docs/toolchain.md)):
+## Testing and evaluation
 
-```bash
-uv sync --frozen
-./scripts/check-m1.sh     # tests that need no database
-./scripts/check.sh        # complete backend suite with a temporary PostgreSQL
-cd frontend && npm ci
-npm run lint && npm run format:check && npm run typecheck && npm test && npm run build
-npx playwright install chromium && npm run playwright
-```
+[Hosted CI](https://github.com/KIMI-EHU25/ota-diagnostic-simulator/actions) runs the backend, migration, recording and browser tests for every commit on `main`. For v0.2.0-beta.2: 918 backend tests with 92% line coverage, 37 unit and 18 browser tests for the page. Recovery is tested with server processes that are really killed and a database that is really stopped. The [test matrix](docs/test-matrix.md) shows which test covers which requirement.
 
-To run simulations locally: prepare PostgreSQL as described in [docs/database.md](docs/database.md), start **one** Uvicorn worker, create a session with `POST /api/v1/sessions` and start it with `POST /api/v1/sessions/{id}/start`. A session can be paused, resumed and cancelled, and its speed can be changed while it runs; `/docs` on the running backend lists the commands. What to do after a crash: [docs/runner-recovery.md](docs/runner-recovery.md).
+Executed 200 deterministic regression sessions across four predefined OTA scenarios, validating 2,400 expected conditions. Each scenario runs 50 times with identical results; this is a regression test, not 200 operating conditions and not a concurrency test. It shows that results can be reproduced, not how accurate a diagnosis would be. See [docs/batch-run.md](docs/batch-run.md).
 
 ## Limitations
 
-- **The public demo is recorded.** It is not connected to the backend, a vehicle or a network. Simulations run only on a local installation, started through the REST API; there is no page for them yet.
-- Not available yet: live stream, further pages, hardware.
-- After a gap in the reports the engine can summarize an update as normal before it has enough new evidence. The page says "No abnormality confirmed" instead.
-- The model has no step in which a vehicle still says "downloading" while it processes data that has already arrived. Such a phase would be reported as a stall.
-- The technician view is not suitable yet for blind evaluations.
-- Everything is synthetic, and the thresholds are design choices. Nothing here measures real vehicles, networks or technicians. Automated page tests use Chromium only.
+- Everything is synthetic, and the thresholds are design choices. Nothing here measures real vehicles, networks or technicians, and diagnostic accuracy has not been measured.
+- The demo is a recording. There are no live pages yet; simulations are started through the REST API.
+- For local use: no login, one process, not tested at production scale.
+- Legitimate local processing may satisfy the transfer-stall rule when the reported stage and telemetry do not distinguish it from a stalled download.
+- Evaluation costs grow during very long uninterrupted downloads.
+- After an update, a forgotten `seed` step is not noticed by the readiness check; creating a session then answers 500.
+- No hardware has been used. Automated page tests use Chromium only.
+
+## Next steps
+
+1. Live diagnostic pages on top of the event stream.
+2. A usability check with people who see the page for the first time; delivery with one command.
+3. Hardware experiments with an ESP32-S3 board: first the message protocol with a software stand-in, then a real download with telemetry, then a firmware update with recovery on this board.
 
 ## Related work
 
 - [Mender](https://docs.mender.io/overview/deployment) shows which deployment state a device reported. This project asks what to conclude when that report is late, missing or contradicted.
 - [Uptane](https://uptane.org/docs/latest/standard/uptane-standard) is a standard for secure vehicle updates. It protects what is installed; this project looks at what can be known while an update is under way.
-- The AUTOSAR specification for [fault memory in control units (DEM)](https://www.autosar.org/fileadmin/standards/R21-11/CP/AUTOSAR_SWS_DiagnosticEventManager.pdf) separates "failed" from "test not completed". The engine does not make this distinction yet; it is planned.
+- The AUTOSAR specification for [fault memory in control units (DEM)](https://www.autosar.org/fileadmin/standards/R21-11/CP/AUTOSAR_SWS_DiagnosticEventManager.pdf) separates "failed" from "test not completed", a distinction this engine also makes.
 
 Long updates can be normal: an [older Model 3 owner's manual](https://www.manualslib.com/manual/1339330/Tesla-Model-3.html?page=102) mentions up to three hours. The project implements none of these systems and claims no conformity.
 
 ## Documentation
 
-[Architecture](docs/architecture.md) · [diagnostic policy](docs/diagnostic-policy.md) · [clock and tick](docs/clock-and-tick.md) · [state machine](docs/state-machine.md) · [database](docs/database.md) · [comparison page](docs/frontend.md) · [runner recovery](docs/runner-recovery.md)
+[Quick start](docs/quick-start.md) · [architecture](docs/architecture.md) · [diagnostic policy](docs/diagnostic-policy.md) · [database](docs/database.md) · [runner recovery](docs/runner-recovery.md) · [state machine](docs/state-machine.md) · [clock and tick](docs/clock-and-tick.md) · [comparison page](docs/frontend.md) · [test matrix](docs/test-matrix.md) · [batch run](docs/batch-run.md) · [changelog](CHANGELOG.md)
 
 ## License and disclaimer
 
