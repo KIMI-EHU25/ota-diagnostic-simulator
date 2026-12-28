@@ -57,20 +57,17 @@ class ConnectionRegistry:
 
     def remember(self, send: Any) -> Any | None:
         transport = transport_of(send)
-        # Remove transports whose connection has already closed; an open transport
-        # stays here after the response function has returned, because Uvicorn may
-        # still be writing its bytes when SIGTERM arrives.
+        # Forget a transport only once its connection is closing AND nothing is left
+        # to send: Uvicorn closes the transport when the response function returns
+        # even while a large answer still waits in its write buffer.  An open or
+        # still-writing transport stays here until the ten-second abort.
         for key, known in list(self._transports.items()):
             with contextlib.suppress(Exception):
-                if known.is_closing():
+                if known.is_closing() and known.get_write_buffer_size() == 0:
                     self._transports.pop(key, None)
         if transport is not None:
             self._transports[id(transport)] = transport
         return transport
-
-    def forget(self, transport: Any | None) -> None:
-        if transport is not None:
-            self._transports.pop(id(transport), None)
 
     def abort_all(self) -> None:
         for transport in list(self._transports.values()):
