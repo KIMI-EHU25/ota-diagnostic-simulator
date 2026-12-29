@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/KIMI-EHU25/ota-diagnostic-simulator/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/KIMI-EHU25/ota-diagnostic-simulator/actions/workflows/ci.yml) [![MIT license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-**Three software updates appear stuck at 50%. What can the evidence actually tell us?**
+**When a software update appears stuck at 50%, how do you know whether to wait, switch Wi-Fi, or ask for help?**
 
 A simulator of vehicle software updates with a separate, rule-based diagnostic engine. It explores what can be concluded when reports are late, missing or contradict what the owner sees.
 
