@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/KIMI-EHU25/ota-diagnostic-simulator/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/KIMI-EHU25/ota-diagnostic-simulator/actions/workflows/ci.yml) [![MIT license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-**Three software updates show 50%. Which one has actually stalled?**
+**Three software updates appear stuck at 50%. What can the evidence actually tell us?**
 
 A simulator of vehicle software updates with a separate, rule-based diagnostic engine. It explores what can be concluded when reports are late, missing or contradict what the owner sees.
 
@@ -30,7 +30,7 @@ Three vehicles appear to be stuck at 50% during a software update. They are cont
 
 | Condition | What the delivered evidence shows | Conclusion |
 |---|---|---|
-| Transfer stall | Fresh reports, connected, 0 Mbps, no new byte since t = 400 s | **Download stalled** |
+| Transfer stall | Fresh reports, connected, 0 Mbps, no new byte since t = 400 s | **Transfer stall detected.** No download progress was reported during the observation window. The underlying cause remains unknown. The page calls this "Download stalled" |
 | Display behind the download | 75% received while the owner still sees 50% | **Display behind the download** |
 | Missing telemetry | The last report is 200 s old | **Unknown**: no current reports |
 
@@ -49,7 +49,7 @@ Three vehicles appear to be stuck at 50% during a software update. They are cont
 ## What is implemented
 
 - **Diagnosis from evidence.** Each finding names its rule, its values, since when the evidence exists, when it was confirmed, what it cannot tell, and the next check. No finding names a root cause.
-- **"Nothing found" is not "normal".** Every check says whether it passed, is still running, or could not be done. The result is abnormal, supported as normal, still observing, or unknown.
+- **"Nothing found" is not "normal".** Each diagnostic check reports its outcome and supporting reason. The overall assessment distinguishes abnormal behavior, supported normal operation, ongoing observation and insufficient evidence.
 - **Sessions you can control.** Start, pause, resume and cancel; seven speeds. Concurrent session commands are serialized to preserve valid state transitions and consistent session history.
 - **Recovery.** Each simulated second is one database transaction with a checkpoint. After a restart of the backend, interrupted sessions stay paused until somebody resumes them from their last committed second.
 - **An interface for technicians.** Snapshot, history and a live event stream. Clients can reconnect with a valid event cursor and get the committed events after it in order; they must handle duplicates.
@@ -76,8 +76,8 @@ Dashed lines: the demo page shows a recording; live pages do not exist yet.
 - The engine cannot reach the injected fault, the scenario name or the true state. Tests enforce this.
 - Owner, application and technician have separate PostgreSQL roles. The technician role reads only views that leave out hidden state and hidden events.
 - Events have public numbers that count only what a technician may see.
-- The true state of a session is available only to a local evaluator with a configured token, and only after the session has ended.
-- What a technician can still notice: when a simulation ends. Nobody claims that every side channel is closed.
+- Through the evaluation API, ground truth is available only after a session ends and requires a configured evaluator token.
+- A technician can still observe when a simulation ends and how long reports have been absent. Resource limits may also reveal an upper bound on hidden activity. Timing side channels have not been evaluated.
 
 One process, Python 3.12, FastAPI, SQLAlchemy and PostgreSQL 16; React, TypeScript and Vite for the page. The rules are deterministic on purpose: there are no real data to learn from. More: [architecture](docs/architecture.md).
 
@@ -90,13 +90,13 @@ One process, Python 3.12, FastAPI, SQLAlchemy and PostgreSQL 16; React, TypeScri
 | run simulations, compare the three conditions live | CPython 3.12.13, uv 0.12.3, PostgreSQL 16: [step by step](docs/quick-start.md) |
 | look at the API | start the backend, open `http://localhost:8000/docs`; machine-readable: `/openapi.json` |
 | run the tests | `uv sync --frozen`, then `./scripts/check-m1.sh` (no database) or `./scripts/check.sh` (complete, with its own temporary PostgreSQL) |
-| update from an earlier version | back up first, then `migrate` and `seed`: [step by step](docs/quick-start.md#h-update-from-v020-beta1) |
+| update from an earlier version | back up first, get the source of the new release, then `migrate` and `seed`: [step by step](docs/quick-start.md#h-update-from-v020-beta1) |
 
 Run **one** backend process. A second one does not start its own simulations; one owner per database is part of the design. Default limits: 10 running and 1,000 stored sessions; 20,000 reports and 100,000 events per session, which can end a running session; 64 KiB per request; 32 open streams.
 
 ## Testing and evaluation
 
-[Hosted CI](https://github.com/KIMI-EHU25/ota-diagnostic-simulator/actions) runs the backend, migration, recording and browser tests for every commit on `main`. For v0.2.0-beta.2: 918 backend tests with 92% line coverage, 37 unit and 18 browser tests for the page. Recovery is tested with server processes that are really killed and a database that is really stopped. The [test matrix](docs/test-matrix.md) shows which test covers which requirement.
+[Hosted CI](https://github.com/KIMI-EHU25/ota-diagnostic-simulator/actions) runs the backend, migration, recording and browser tests for each push to `main` and for pull requests. A push with several commits is tested at its last commit, so not every commit in the history has its own run. For v0.2.0-beta.2: 918 backend tests, 37 unit and 18 browser tests for the page. Combined backend line coverage was 92%, excluding the separate process-level test job. Recovery is tested with server processes that are really killed and a database that is really stopped. The [test matrix](docs/test-matrix.md) shows which test covers which requirement.
 
 Executed 200 deterministic regression sessions across four predefined OTA scenarios, validating 2,400 expected conditions. Each scenario runs 50 times with identical results; this is a regression test, not 200 operating conditions and not a concurrency test. It shows that results can be reproduced, not how accurate a diagnosis would be. See [docs/batch-run.md](docs/batch-run.md).
 
@@ -108,7 +108,8 @@ Executed 200 deterministic regression sessions across four predefined OTA scenar
 - Legitimate local processing may satisfy the transfer-stall rule when the reported stage and telemetry do not distinguish it from a stalled download.
 - Evaluation costs grow during very long uninterrupted downloads.
 - After an update, a forgotten `seed` step is not noticed by the readiness check; creating a session then answers 500.
-- This release needs no hardware and has not been tested with any. Automated page tests use Chromium only.
+- This release requires no external hardware. End-to-end integration with an ESP32-S3 or a real vehicle has not been validated.
+- Automated page tests use Chromium only.
 
 ## Next steps
 

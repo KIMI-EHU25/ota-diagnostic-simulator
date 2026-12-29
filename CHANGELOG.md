@@ -7,7 +7,7 @@ All notable changes. Versions with "beta" are prereleases.
 ### Added
 - Pause, resume and cancel a session; seven speeds; requested and achieved speed.
 - Limits for sessions, reports, events and the size of a request.
-- Diagnostic assessment with a result for each check: abnormal, supported as normal, observing, unknown. Policy 1.1.0 with a finding for a failed verification that the vehicle reported.
+- Diagnostic assessment: each check reports its own outcome and reason; the overall assessment is abnormal, supported as normal, observing or unknown. Policy 1.1.0 with a finding for a failed verification that the vehicle reported.
 - Technician interface: snapshot, reports, events, and a live event stream with resume.
 - Comparison of two or three sessions at one moment; the three 50% conditions as one bundle with a common stop.
 - Diagnostic reports as JSON and HTML with a content hash; delivered telemetry as CSV.
@@ -25,13 +25,13 @@ All notable changes. Versions with "beta" are prereleases.
 - After a gap in the reports an update could be summarized as normal too early. The new assessment stays "observing" until there is enough evidence; the older `summary` field is unchanged.
 
 ### Isolation
-- In v0.2.0-beta.1 the event number of a session also counted hidden simulator events. A technician could notice that something hidden had happened, not what. Only synthetic data are concerned. Update to this version.
+- In v0.2.0-beta.1 the event number exposed through the session API included both visible and hidden simulation events. Repeated observations could reveal the occurrence and approximate timing of hidden simulator activity, not its contents. The issue concerns synthetic data of local installations. Technician-facing event numbers now count only visible events, including for migrated sessions. Users relying on diagnostic isolation should upgrade and discard event cursors of earlier versions.
 
 ### Known limitations
 - No live pages; one backend process for local use, without a login.
 - Evaluation costs grow during very long uninterrupted downloads.
 - The readiness check does not notice a missing `seed` after an update.
-- The end of a simulation is visible to technicians.
+- A technician can still observe when a simulation ends and how long reports have been absent. Timing side channels have not been evaluated.
 
 ## 0.2.0-beta.1, 2026-12-24
 

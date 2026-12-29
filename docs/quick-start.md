@@ -2,6 +2,13 @@
 
 Two different things: the **public demo** (A, B) replays a recording. The **simulation backend** (C to G) runs new simulations on your computer. The demo never talks to a backend.
 
+B to G need the source code of the release:
+```bash
+git clone --branch v0.2.0-beta.2 https://github.com/KIMI-EHU25/ota-diagnostic-simulator.git
+cd ota-diagnostic-simulator
+```
+Or download the source archive from the [release page](https://github.com/KIMI-EHU25/ota-diagnostic-simulator/releases/tag/v0.2.0-beta.2) and unpack it. An earlier version is already installed? Go to [H](#h-update-from-v020-beta1).
+
 ## A. The recorded demo
 Open <https://kimi-ehu25.github.io/ota-diagnostic-simulator/>. It replays recorded engine output. No simulation runs.
 
@@ -160,9 +167,10 @@ Open the three files in a browser. One update failed, one completed, and one sta
 ## H. Update from v0.2.0-beta.1
 1. Stop the backend.
 2. Make a backup and try to restore it, see C. After the migration the old version cannot use this database any more; the backup is the only way back.
-3. Install the new version: `uv sync --frozen`.
-4. `uv run --frozen python -m ota_sim.manage migrate`. Without this step `/api/v1/health/ready` answers 503 `SCHEMA_MISMATCH`. If it fails, it changes nothing; correct the cause and run it again.
-5. `uv run --frozen python -m ota_sim.manage seed`. It adds policy 1.1.0 and can be repeated. **Do not leave it out:** the readiness check does not notice when it is missing, but creating a session then answers 500.
-6. Start one backend process.
+3. Get the source of the new release: in a git clone `git fetch --tags origin`, then `git checkout v0.2.0-beta.2`; or download the source archive of the release into a new folder. `uv sync --frozen` alone does not fetch it.
+4. In that folder install the packages: `uv sync --frozen`. Use the same database addresses as before, the four `export` lines of C.
+5. `uv run --frozen python -m ota_sim.manage migrate`. Without this step `/api/v1/health/ready` answers 503 `SCHEMA_MISMATCH`. If it fails, it changes nothing; correct the cause and run it again.
+6. `uv run --frozen python -m ota_sim.manage seed`. It adds policy 1.1.0 and can be repeated. **Do not leave it out:** the readiness check does not notice when it is missing, but creating a session then answers 500.
+7. Start one backend process.
 
-`last_event_id` now counts only events that a technician may see. Do not reuse a number from an earlier version: load a new snapshot, then follow the stream from there.
+`last_event_id` now counts only events that a technician may see. Discard event cursors from earlier versions: load a new snapshot, then follow the stream from there.
