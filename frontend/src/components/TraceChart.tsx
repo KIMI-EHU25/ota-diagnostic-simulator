@@ -92,19 +92,21 @@ export function TraceChart({
   vehicleLabel,
 }: TraceChartProps) {
   const hatchId = useId().replace(/[^a-zA-Z0-9_-]/g, '');
-  const alt = alternativeText(reports, unknown, currentSimMs, t0SimMs, vehicleLabel);
+  const visible = reports.filter((report) => report.source_sim_ms >= t0SimMs);
+  const axis = Math.max(1000, axisMaxMs);
+  const alt = alternativeText(visible, unknown, currentSimMs, t0SimMs, vehicleLabel);
   const plotW = VIEW_W - PAD.left - PAD.right;
   const plotH = VIEW_H - PAD.top - PAD.bottom;
-  const x = (simMs: number) => PAD.left + (tOf(simMs, t0SimMs) / (axisMaxMs / 1000)) * plotW;
+  const x = (simMs: number) => PAD.left + (tOf(simMs, t0SimMs) / (axis / 1000)) * plotW;
   const y = (pct: number) => PAD.top + ((100 - pct) / 100) * plotH;
-  const ticks = axisTicks(axisMaxMs);
+  const ticks = axisTicks(axis);
 
-  const segments = segmentsOf(reports);
-  const lastReport = reports.length > 0 ? reports[reports.length - 1] : null;
+  const segments = segmentsOf(visible);
+  const lastReport = visible.length > 0 ? visible[visible.length - 1] : null;
   const hatchStart =
     unknown && lastReport ? Math.max(0, x(lastReport.source_sim_ms)) : unknown ? PAD.left : null;
   const hatchEnd = unknown
-    ? Math.min(PAD.left + plotW, x(Math.min(currentSimMs, t0SimMs + axisMaxMs)))
+    ? Math.min(PAD.left + plotW, x(Math.min(currentSimMs, t0SimMs + axis)))
     : null;
 
   return (
@@ -145,7 +147,7 @@ export function TraceChart({
         {ticks.map((tick) => (
           <text
             key={tick}
-            x={PAD.left + (tick / (axisMaxMs / 1000)) * plotW}
+            x={PAD.left + (tick / (axis / 1000)) * plotW}
             y={VIEW_H - 6}
             textAnchor={tick === 0 ? 'start' : 'middle'}
             className="trace-tick"

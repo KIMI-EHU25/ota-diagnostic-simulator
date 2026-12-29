@@ -1182,8 +1182,7 @@ main {
 
 /* Live page additions (same dark palette, no new colours). */
 .link-state {
-  margin: 12px auto 0;
-  max-width: 1296px;
+  margin: 12px 0 0;
   padding: 8px 12px;
   border: 1px solid var(--line);
   border-left: 4px solid var(--ok);
@@ -1216,8 +1215,7 @@ main {
   opacity: 0.78;
 }
 .command-results {
-  margin: 12px auto;
-  max-width: 1296px;
+  margin: 12px 0;
   border: 1px solid var(--line);
   background: var(--panel);
   padding: 8px 12px;
@@ -1239,13 +1237,50 @@ main {
 .command-results .btn {
   margin-left: 6px;
 }
-@media (max-width: 720px) {
+@media (max-width: 760px) {
   .link-state,
   .command-results {
-    margin-left: 8px;
-    margin-right: 8px;
+    margin-left: -12px;
+    margin-right: -12px;
+    border-left: 0;
+    border-right: 0;
+    border-radius: 0;
   }
   .command-results li {
+    overflow-wrap: anywhere;
+  }
+}
+
+.vehicle-time {
+  margin-top: 2px;
+  color: var(--ink2);
+}
+
+@media (max-width: 760px) {
+  .matrix {
+    max-width: 100%;
+    min-width: 0;
+    width: 100%;
+    table-layout: fixed;
+  }
+  .matrix-panel {
+    min-width: 0;
+  }
+  .matrix tr {
+    min-width: 0;
+  }
+  .matrix thead .vehicle-head {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .matrix thead .vehicle-head b {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+  .matrix thead .vehicle-head .vehicle-time {
+    display: none;
+  }
+  .matrix td.data-cell {
     overflow-wrap: anywhere;
   }
 }

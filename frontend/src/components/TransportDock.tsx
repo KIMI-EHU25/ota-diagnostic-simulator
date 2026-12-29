@@ -61,14 +61,17 @@ export function TransportDock({
             </>
           ) : (
             <>
-              {times.map((item) => (
-                <span key={item.code}>
-                  {item.code}:{' '}
-                  {item.position === null || item.position === undefined
-                    ? words.noReport
-                    : `t = ${formatT(item.position, 0)}`}{' '}
-                </span>
-              ))}
+              {(() => {
+                const known = times
+                  .map((item) => item.position)
+                  .filter((p): p is number => p !== null && p !== undefined);
+                if (known.length === 0) return words.downloadNotStarted;
+                const low = Math.min(...known);
+                const high = Math.max(...known);
+                return low === high
+                  ? `t = ${formatT(low, 0)}`
+                  : `t = ${formatT(low, 0)} to ${formatT(high, 0)}`;
+              })()}{' '}
               · virtual time · {state.speed}x
             </>
           )}

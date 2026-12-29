@@ -1,5 +1,6 @@
 import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vite';
+import type { ProxyOptions } from 'vite';
 
 const srcDir = decodeURIComponent(new URL('./src/', import.meta.url).pathname).replace(/\/$/, '');
 const env =
@@ -10,6 +11,30 @@ if (targetUrl.hostname !== '127.0.0.1') {
   throw new Error('OTA_API_TARGET must point at 127.0.0.1');
 }
 
+const proxy: Record<string, ProxyOptions> = {
+  '/api': {
+    target,
+    changeOrigin: false,
+    configure: (proxyServer) => {
+      const server = proxyServer as unknown as {
+        on: (
+          event: 'proxyRes',
+          handler: (
+            up: { complete: boolean; on: (event: 'close', handler: () => void) => void },
+            req: unknown,
+            down: { destroy: () => void },
+          ) => void,
+        ) => void;
+      };
+      server.on('proxyRes', (up, _req, down) => {
+        up.on('close', () => {
+          if (!up.complete) down.destroy();
+        });
+      });
+    },
+  },
+};
+
 export default defineConfig({
   base: './',
   publicDir: false,
@@ -19,13 +44,13 @@ export default defineConfig({
     host: '127.0.0.1',
     port: 5174,
     strictPort: true,
-    proxy: { '/api': { target, changeOrigin: false } },
+    proxy,
   },
   preview: {
     host: '127.0.0.1',
     port: 4174,
     strictPort: true,
-    proxy: { '/api': { target, changeOrigin: false } },
+    proxy,
   },
   build: {
     outDir: 'dist-live',

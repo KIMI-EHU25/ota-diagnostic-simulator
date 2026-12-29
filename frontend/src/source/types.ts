@@ -66,6 +66,11 @@ export interface SourceState {
   words: SourceWords;
   /** Session ids behind the vehicle cards; only a live source has them. */
   vehicleSessionIds?: Readonly<Record<SyntheticVehicleCode, string>>;
+  /** The three session ids of this run, known as soon as the run is created/opened. */
+  runIds?: readonly string[] | null;
+  /** Results of a start made by the source itself (click, retry, automatic retry). */
+  lastResults?: CommandResult | null;
+  lastCommand?: string | null;
 }
 
 export interface ComparisonSource {

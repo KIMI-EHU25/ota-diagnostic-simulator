@@ -1,4 +1,4 @@
-import { useMemo, useState, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import type { CommandResult, ComparisonSource } from '@/source';
 import { assessVehicle } from '@/diagnosis';
 import { MatrixTable, type VehicleEntry } from '@/components/MatrixTable';
@@ -43,6 +43,12 @@ export function ComparisonPage({
   const [rulesOpen, setRulesOpen] = useState(false);
   const [commandResults, setCommandResults] = useState<CommandResult | null>(null);
   const [commandName, setCommandName] = useState<string | undefined>(undefined);
+  const runKey = state.runIds?.join(',') ?? '';
+
+  useEffect(() => {
+    setCommandResults(null);
+    setCommandName(undefined);
+  }, [runKey]);
 
   const words = state.words;
   const hasData = state.vehicles.length > 0;
@@ -111,7 +117,7 @@ export function ComparisonPage({
   }
 
   const actions = {
-    play: () => void run(() => source.play(), 'Continue'),
+    play: () => void run(() => source.play(), 'Play'),
     pause: () => void run(() => source.pause(), 'Pause'),
     seek: (positionMs: number) => void run(() => source.seek(positionMs), 'Seek'),
     seekToEnd: () => void run(() => source.seekToEnd(), 'Continue to end'),
@@ -248,14 +254,15 @@ export function ComparisonPage({
                 />
               </>
             )}
-            {commandResults !== null && (
-              <CommandResults
-                results={commandResults}
-                vehicleSessionIds={state.vehicleSessionIds}
-                command={commandName}
-                onRepeat={() => void run(() => repeatCommand(source), 'Repeat')}
-              />
-            )}
+            {(commandResults ?? state.lastResults) !== null &&
+              (commandResults ?? state.lastResults) !== undefined && (
+                <CommandResults
+                  results={commandResults ?? state.lastResults ?? []}
+                  vehicleSessionIds={state.vehicleSessionIds}
+                  command={commandName ?? state.lastCommand ?? undefined}
+                  onRepeat={() => void run(() => repeatCommand(source), 'Repeat')}
+                />
+              )}
             <TransportDock
               state={state}
               actions={actions}

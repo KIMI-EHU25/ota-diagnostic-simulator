@@ -588,3 +588,143 @@ describe('the live page address and creation rules', () => {
     expect(html).toContain('Reconnecting — values are not current');
   });
 });
+
+import { TraceChart } from '@/components/TraceChart';
+import { AddressKeeper } from '@/pages/live-runs';
+
+describe('address keeper, chart and small points', () => {
+  const ids = [
+    '11111111-1111-4111-8111-111111111111',
+    '22222222-2222-4222-8222-222222222222',
+    '33333333-3333-4333-8333-333333333333',
+  ];
+  it('the address follows the present source only, in all four cases', () => {
+    const keeper = new AddressKeeper();
+    const a = {};
+    const b = {};
+    const writes: string[] = [];
+    const write = (s: string) => writes.push(s);
+    // ids arrive after creation
+    keeper.setSource(a, null, '', write);
+    keeper.sync(a, ids, '', write);
+    expect(writes).toEqual([runAddress(ids)]);
+    // the same ids are not pushed again
+    keeper.sync(a, ids, runAddress(ids), write);
+    expect(writes).toHaveLength(1);
+    // a replaced source never writes
+    keeper.setSource(b, null, '', write);
+    keeper.sync(a, ids, '', write);
+    expect(writes).toHaveLength(1);
+    keeper.sync(b, ids, '', write);
+    expect(writes).toHaveLength(2);
+    // a new run from the same source changes the address
+    const other = [ids[1], ids[2], ids[0]];
+    keeper.sync(b, other, runAddress(ids), write);
+    expect(writes).toEqual([runAddress(ids), runAddress(ids), runAddress(other)]);
+  });
+
+  it('a refused start is shown with its source results', () => {
+    const state = stateWith({
+      lastResults: [
+        { vehicleId: 'one', outcome: 'done', reason: null },
+        { vehicleId: 'two', outcome: 'refused', reason: 'Limit live_sessions reached: 10 of 10.' },
+        { vehicleId: 'three', outcome: 'done', reason: null },
+      ],
+      lastCommand: 'Start',
+    });
+    const html = renderToStaticMarkup(<ComparisonPage source={sourceFor(state)} />);
+    expect(html).toContain('Start:');
+    expect(html).toContain('Limit live_sessions reached');
+    expect(html).toContain('refused');
+  });
+
+  it('the result for play uses the same word as the Play button', () => {
+    const state = stateWith({
+      lastResults: [{ vehicleId: 'a', outcome: 'done', reason: null }],
+      lastCommand: 'Play',
+    });
+    const html = renderToStaticMarkup(<ComparisonPage source={sourceFor(state)} />);
+    expect(html).toContain('Play:');
+    expect(html).not.toContain('Continue:');
+  });
+
+  it('the dock gives the time range while the times differ and avoids the per-vehicle list', () => {
+    const base = stateWith();
+    const html = renderToStaticMarkup(
+      <ComparisonPage
+        source={sourceFor(
+          stateWith({
+            positionMs: null,
+            vehiclePositionMs: Object.fromEntries(
+              base.vehicles.map((v, i) => [v.vehicle.synthetic_code, 108_000 + i * 1_000]),
+            ),
+          }),
+        )}
+      />,
+    );
+    expect(html).toContain('t = 108 s to 110 s');
+    expect(html).toContain('t = 108 s');
+  });
+
+  it('a vehicle without a time says Download not started in the dock, not Not reported yet', () => {
+    const base = stateWith();
+    const html = renderToStaticMarkup(
+      <ComparisonPage
+        source={sourceFor(
+          stateWith({
+            positionMs: null,
+            vehiclePositionMs: Object.fromEntries(
+              base.vehicles.map((v, i) => [v.vehicle.synthetic_code, i === 0 ? null : 5_000]),
+            ),
+          }),
+        )}
+      />,
+    );
+    expect(html).toContain('Download not started');
+    expect(html).not.toContain('Not reported yet');
+  });
+
+  it('one timed vehicle of three is not called all owners and has no one different conditions', () => {
+    const base = stateWith();
+    const html = renderToStaticMarkup(
+      <ComparisonPage
+        source={sourceFor(
+          stateWith({
+            positionMs: null,
+            vehiclePositionMs: Object.fromEntries(
+              base.vehicles.map((v, i) => [v.vehicle.synthetic_code, i === 0 ? 590_000 : null]),
+            ),
+          }),
+        )}
+      />,
+    );
+    expect(html).not.toContain('All one owners');
+    expect(html).not.toContain('one different conditions');
+  });
+
+  it('the intro and the wrong-address page share the header mark and notice', () => {
+    const intro = renderToStaticMarkup(<LiveApp />);
+    const wrong = renderToStaticMarkup(<LiveApp initialSearch="?run=one,two" />);
+    for (const html of [intro, wrong]) {
+      expect(html).toContain('Local live simulation, synthetic data');
+      expect(html).toContain('It does not monitor a vehicle.');
+    }
+  });
+
+  it('the chart drops reports before t = 0 and never divides by a zero axis', () => {
+    const base = entriesAt(600_000, 600_000)[0].vehicle;
+    const html = renderToStaticMarkup(
+      <TraceChart
+        reports={base.reports}
+        unknown={false}
+        currentSimMs={T0 + 10_000}
+        axisMaxMs={0}
+        t0SimMs={T0 + 50_000}
+        vehicleLabel="SYN-VEH-101"
+      />,
+    );
+    expect(html).not.toContain('NaN');
+    expect(html).not.toContain('Infinity');
+    expect(html).not.toContain('negative');
+  });
+});

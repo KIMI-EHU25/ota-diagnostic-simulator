@@ -822,3 +822,42 @@ describe('first known origin', () => {
     source.dispose();
   });
 });
+
+describe('502/504 are not confirmed, and run ids are in state before starts', () => {
+  it('a 502 and a 504 speed answer are not-confirmed and repeatable', async () => {
+    const w = world(barrier, {
+      speedResponses: {
+        [ids[0]]: [json(502, { message: 'Bad gateway' })],
+        [ids[1]]: [json(504, { message: 'Gateway timeout' })],
+      },
+    });
+    const source = createLiveSource({ baseUrl: base, fetchImpl: w.fetchImpl, sessionIds: ids });
+    await source.startComparison();
+    await vi.waitFor(() => expect(source.getState().vehicles.length).toBe(3));
+    const first = await source.setSpeed(60);
+    expect(first.map((r) => r.outcome)).toEqual(['not-confirmed', 'not-confirmed', 'done']);
+    const again = await source.retry();
+    expect(again.map((r) => r.outcome)).toEqual(['done', 'done', 'done']);
+    source.dispose();
+  });
+
+  it('runIds are in state as soon as the creation answer arrives, before slow starts finish', async () => {
+    const w = world(barrier);
+    const releases: Array<() => void> = [];
+    const slow = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'POST' && String(input).endsWith('/start')) {
+        await new Promise<void>((resolve) => {
+          releases.push(resolve);
+        });
+      }
+      return w.fetchImpl(input, init);
+    }) as typeof fetch;
+    const source = createLiveSource({ baseUrl: base, fetchImpl: slow });
+    const pending = source.play();
+    await vi.waitFor(() => expect(source.getState().runIds).toEqual(ids));
+    expect(source.getState().vehicles).toEqual([]);
+    for (const release of releases) release();
+    await pending;
+    source.dispose();
+  });
+});

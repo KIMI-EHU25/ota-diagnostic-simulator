@@ -1,16 +1,38 @@
 import { StrictMode, useEffect, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import './styles.css';
 import { createLiveSource } from '@/source/live';
 import type { LiveComparisonSource } from '@/source/live';
+import { LIVE_WORDS } from '@/source/words';
 import { ComparisonPage } from '@/pages/ComparisonPage';
-import { NewRunGate, readRunAddress, runAddress, type AddressRun } from '@/pages/live-runs';
+import { AddressKeeper, NewRunGate, readRunAddress, type AddressRun } from '@/pages/live-runs';
 
-const currentAddress = (): AddressRun =>
-  typeof window === 'undefined' ? { kind: 'none' } : readRunAddress(window.location.search);
+function currentAddress(): AddressRun {
+  return typeof window === 'undefined' ? { kind: 'none' } : readRunAddress(window.location.search);
+}
 
 function addressKey(address: AddressRun): string {
   return address.kind === 'run' ? address.ids.join(',') : address.kind;
+}
+
+function LiveShell({ children }: { children: ReactNode }) {
+  return (
+    <div className="app-shell">
+      <div className="site-header">
+        <header className="topbar">
+          <div className="topbar-inner">
+            <div className="brand">
+              <span>OTA Diagnostic Simulator</span>
+              <span className="recorded-mark">{LIVE_WORDS.mark}</span>
+            </div>
+          </div>
+        </header>
+        <p className="data-notice">{LIVE_WORDS.notice}</p>
+      </div>
+      <main className="live-main">{children}</main>
+    </div>
+  );
 }
 
 export function LiveApp({ initialSearch }: { initialSearch?: string } = {}) {
@@ -22,52 +44,77 @@ export function LiveApp({ initialSearch }: { initialSearch?: string } = {}) {
   const sourceRef = useRef<LiveComparisonSource | null>(null);
   const addressRef = useRef<AddressRun>(address);
   const gate = useRef(new NewRunGate());
-  const alive = useRef(true);
+  const keeper = useRef(new AddressKeeper());
 
-  function replaceAddress(next: AddressRun): void {
-    sourceRef.current?.dispose();
-    if (next.kind === 'run') {
-      const opened = createLiveSource({ sessionIds: next.ids });
-      sourceRef.current = opened;
-      setSource(opened);
-      void opened.startComparison();
-    } else {
-      sourceRef.current = null;
-      setSource(null);
-    }
+  const searchNow = (): string => (typeof window === 'undefined' ? '' : window.location.search);
+
+  function writeAddress(next: string): void {
+    if (typeof window === 'undefined') return;
+    window.history.pushState({}, '', `${window.location.pathname}${next}`);
+    const parsed = readRunAddress(next);
+    addressRef.current = parsed;
+    setAddress(parsed);
+  }
+
+  function adopt(sourceToAdopt: LiveComparisonSource | null, next: AddressRun): void {
+    sourceRef.current = sourceToAdopt;
+    setSource(sourceToAdopt);
     addressRef.current = next;
     setAddress(next);
   }
 
+  function replaceByAddress(next: AddressRun): void {
+    sourceRef.current?.dispose();
+    if (next.kind === 'run') {
+      const opened = createLiveSource({ sessionIds: next.ids });
+      adopt(opened, next);
+      keeper.current.setSource(opened, opened.getState().runIds, searchNow(), writeAddress);
+      void opened.startComparison();
+    } else {
+      adopt(null, next);
+    }
+  }
+
   useEffect(() => {
-    alive.current = true;
     const first = initialSearch !== undefined ? readRunAddress(initialSearch) : currentAddress();
     if (first.kind === 'run') {
       const opened = createLiveSource({ sessionIds: first.ids });
       sourceRef.current = opened;
       setSource(opened);
+      addressRef.current = first;
+      setAddress(first);
+      keeper.current.setSource(opened, opened.getState().runIds, searchNow(), writeAddress);
       void opened.startComparison();
     }
-    const onPop = () => {
-      const next = currentAddress();
+    const onPop = (): void => {
+      const next: AddressRun =
+        typeof window === 'undefined' ? { kind: 'none' } : readRunAddress(window.location.search);
       if (addressKey(next) === addressKey(addressRef.current)) return;
-      replaceAddress(next);
+      replaceByAddress(next);
     };
     window.addEventListener('popstate', onPop);
     return () => {
-      alive.current = false;
       window.removeEventListener('popstate', onPop);
       sourceRef.current?.dispose();
     };
-    // initialSearch only sets the first render.
+    // The initial address and listener are mounted once.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    if (source === null) return;
+    keeper.current.setSource(source, source.getState().runIds, searchNow(), writeAddress);
+    return source.subscribe(() => {
+      keeper.current.sync(source, source.getState().runIds, searchNow(), writeAddress);
+    });
+    // Only a new source gets a new owner; ids and address follow through the keeper.
+  }, [source]);
 
   async function newRun(): Promise<void> {
     if (creating) return;
     setCreating(true);
     try {
-      const result = await gate.current.run(async () => {
+      await gate.current.run(async () => {
         if (sourceRef.current === null) {
           const made = createLiveSource();
           sourceRef.current = made;
@@ -75,19 +122,18 @@ export function LiveApp({ initialSearch }: { initialSearch?: string } = {}) {
         }
         return sourceRef.current.startComparison();
       });
-      if (result === null || result.length !== 3 || !alive.current) return;
-      const ids = result.map((item) => item.vehicleId);
-      window.history.pushState({ run: ids }, '', `${window.location.pathname}${runAddress(ids)}`);
-      addressRef.current = { kind: 'run', ids };
-      setAddress({ kind: 'run', ids });
     } finally {
       setCreating(false);
     }
   }
 
+  if (source !== null) {
+    return <ComparisonPage source={source} onNewRun={() => void newRun()} />;
+  }
+
   if (address.kind === 'invalid') {
     return (
-      <main className="app-shell">
+      <LiveShell>
         <section className="state-panel" role="alert">
           <h1>The address is not a run</h1>
           <p>Use three different run ids in the address, or compare 50% conditions in a new run.</p>
@@ -100,41 +146,38 @@ export function LiveApp({ initialSearch }: { initialSearch?: string } = {}) {
             Compare 50% Conditions
           </button>
         </section>
-      </main>
+      </LiveShell>
     );
   }
 
-  if (source === null) {
-    if (address.kind === 'none') {
-      return (
-        <main className="app-shell">
-          <section className="state-panel">
-            <h1>Live comparison of three synthetic vehicles</h1>
-            <p>
-              A local live simulation with synthetic data, run against the backend on this computer.
-            </p>
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={creating}
-              onClick={() => void newRun()}
-            >
-              Compare 50% Conditions
-            </button>
-          </section>
-        </main>
-      );
-    }
+  if (address.kind === 'run') {
     return (
-      <main className="app-shell">
+      <LiveShell>
         <section className="state-panel" role="status">
           <h1>Loading the live comparison…</h1>
         </section>
-      </main>
+      </LiveShell>
     );
   }
 
-  return <ComparisonPage source={source} onNewRun={() => void newRun()} />;
+  return (
+    <LiveShell>
+      <section className="state-panel">
+        <h1>Live comparison of three synthetic vehicles</h1>
+        <p>
+          A local live simulation with synthetic data, run against the backend on this computer.
+        </p>
+        <button
+          type="button"
+          className="btn btn-primary"
+          disabled={creating}
+          onClick={() => void newRun()}
+        >
+          Compare 50% Conditions
+        </button>
+      </section>
+    </LiveShell>
+  );
 }
 
 const root = typeof document === 'undefined' ? null : document.getElementById('root');

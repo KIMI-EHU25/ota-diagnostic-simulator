@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { readSse } from '@/source/live';
 
 describe('the SSE reader closes what it stops reading', () => {
@@ -53,5 +53,28 @@ describe('the SSE reader closes what it stops reading', () => {
       words = [error instanceof Error ? error.name : 'error'];
     }
     expect(words).not.toContain('state');
+  });
+});
+
+describe('a silent connection is broken after 35 s', () => {
+  it('nothing at all arriving for 35 s ends the reader and cancels the body', async () => {
+    vi.useFakeTimers();
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      start() {
+        /* stays open and silent */
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const next = readSse(body).next();
+    await vi.advanceTimersByTimeAsync(34_999);
+    expect(cancelled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    const result = await next;
+    expect(result.done).toBe(true);
+    expect(cancelled).toBe(true);
+    vi.useRealTimers();
   });
 });

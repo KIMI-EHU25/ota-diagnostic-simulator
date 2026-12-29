@@ -83,6 +83,9 @@ function emptyState(speed: number): SourceState {
     capabilities: CAPABILITIES,
     provenance: null,
     words: LIVE_WORDS,
+    runIds: null,
+    lastResults: null,
+    lastCommand: null,
   };
 }
 
@@ -299,12 +302,9 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
           const reason = await serverWords(response);
           await diagnostics(client);
           publish();
-          if (response.status === 503) failed.add(client.sessionId);
-          return outcome(
-            client.sessionId,
-            response.status === 503 ? 'not-confirmed' : 'refused',
-            reason,
-          );
+          const unconfirmed = [502, 503, 504].includes(response.status);
+          if (unconfirmed) failed.add(client.sessionId);
+          return outcome(client.sessionId, unconfirmed ? 'not-confirmed' : 'refused', reason);
         } catch {
           failed.add(client.sessionId);
           return outcome(client.sessionId, 'not-confirmed', 'The server could not be reached.');
@@ -336,7 +336,8 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
           }
           const reason = await serverWords(response);
           await diagnostics(client);
-          if (response.status === 503) return outcome(id, 'not-confirmed', reason);
+          if ([502, 503, 504].includes(response.status))
+            return outcome(id, 'not-confirmed', reason);
           pendingStarts = pendingStarts.filter((item) => item !== id);
           return outcome(id, 'refused', reason);
         } catch {
@@ -352,6 +353,8 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     knownIds = [...ids];
     clients = ids.map((id) => new LiveClient(id));
     pendingStarts = [];
+    state = { ...state, runIds: [...ids] };
+    emit();
     await readAll();
     const missing = clients.find((client) => client.view === null);
     if (missing !== undefined) {
@@ -437,11 +440,19 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     }
     attemptKey = null;
     clearAuto();
-    state = { ...state, error: null };
+    state = {
+      ...state,
+      error: null,
+      runIds: [...(ids as string[])],
+      lastResults: null,
+      lastCommand: null,
+    };
+    emit();
     knownIds = ids as string[];
     clients = knownIds.map((id) => new LiveClient(id));
     pendingStarts = [...knownIds];
     const starts = await startPending();
+    state = { ...state, lastResults: starts, lastCommand: 'Start' };
     await readAll();
     if (clients.some((client) => client.view !== null)) followAll();
     return starts;

@@ -22,6 +22,7 @@ import {
   formatPercent,
   formatSecondsValue,
   formatStage,
+  formatT,
   humanizeIdentifier,
 } from '@/format';
 import { ProgressBar } from './ProgressBar';
@@ -690,6 +691,16 @@ export function MatrixTable({
                 >
                   <b>{entry.vehicle.vehicle.synthetic_code}</b>
                   <small>{entry.vehicle.vehicle.target_version} target</small>
+                  {positionMs === null && (
+                    <small className="vehicle-time">
+                      {(() => {
+                        const at = vehiclePositionMs?.[entry.vehicle.vehicle.synthetic_code];
+                        return at === null || at === undefined
+                          ? words.downloadNotStarted
+                          : `t = ${formatT(at, 0)}`;
+                      })()}
+                    </small>
+                  )}
                 </th>
               ))}
             </tr>

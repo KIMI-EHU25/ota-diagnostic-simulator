@@ -34,3 +34,41 @@ export class NewRunGate {
     }
   }
 }
+
+/**
+ * The address follows the present source only.  A source that has been replaced
+ * (back button, new comparison, wrong address) can never write its ids.
+ */
+export class AddressKeeper {
+  private source: object | null = null;
+  private written: string | null = null;
+
+  setSource(
+    source: object,
+    ids: readonly string[] | null | undefined,
+    currentSearch: string,
+    write: (search: string) => void,
+  ): void {
+    this.source = source;
+    this.written = ids !== null && ids !== undefined && ids.length === 3 ? runAddress(ids) : null;
+    this.sync(source, ids, currentSearch, write);
+  }
+
+  sync(
+    source: object,
+    ids: readonly string[] | null | undefined,
+    currentSearch: string,
+    write: (search: string) => void,
+  ): boolean {
+    if (source !== this.source) return false;
+    if (ids === null || ids === undefined || ids.length !== 3) return false;
+    const next = runAddress(ids);
+    if (next === this.written || next === currentSearch) {
+      this.written = next;
+      return false;
+    }
+    this.written = next;
+    write(next);
+    return true;
+  }
+}

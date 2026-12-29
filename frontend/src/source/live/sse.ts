@@ -25,13 +25,28 @@ export function parseSseBlock(lines: readonly string[]): SseMessage | null {
   };
 }
 
-export async function* readSse(body: ReadableStream<Uint8Array>): AsyncGenerator<SseMessage> {
+/** Nothing at all for 35 s means the connection is broken (section 6.2). */
+export const IDLE_BREAK_MS = 35_000;
+
+export async function* readSse(
+  body: ReadableStream<Uint8Array>,
+  idleMs = IDLE_BREAK_MS,
+): AsyncGenerator<SseMessage> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let rest = '';
+  let idle: ReturnType<typeof setTimeout> | undefined;
+  const arm = (): void => {
+    if (idle !== undefined) clearTimeout(idle);
+    idle = setTimeout(() => {
+      void reader.cancel();
+    }, idleMs);
+  };
+  arm();
   try {
     for (;;) {
       const { value, done } = await reader.read();
+      arm();
       rest += decoder.decode(value, { stream: !done });
       const blocks = rest.split(/\r?\n\r?\n/);
       rest = blocks.pop() ?? '';
@@ -43,6 +58,7 @@ export async function* readSse(body: ReadableStream<Uint8Array>): AsyncGenerator
       if (done) return;
     }
   } finally {
+    if (idle !== undefined) clearTimeout(idle);
     // A caller that stops reading must close the HTTP connection; releaseLock alone
     // leaves the request open and a browser has only six connections.
     await reader.cancel();

@@ -101,7 +101,7 @@ export function buildHeadline(
     }
     if (allDistinct) {
       return {
-        title: `${ownerLead} last saw ${shown}, under ${countWord(count)} different conditions`,
+        title: `${ownerLead} last saw ${shown}, under ${count === totalVehicles ? `${countWord(count)} different conditions` : 'different conditions'}`,
         subtitle,
       };
     }
