@@ -123,9 +123,10 @@ See [docs/frontend.md](frontend.md) for the page architecture and adapter seam a
 PostgreSQL. Coverage is measured with the command above; it includes the API child
 process as well as the in-process tests. `backend/tests/test_environment.py` checks the
 exact approved frontend package list and lock versions as well as the Python pins. Over
-the whole non-process suite the four hosted parts combine to **92% line coverage**; the
-exact statement total and per-file report for this tree are in the clean-clone test
-report, and the combined report lists every source module (52 files). The command
+the whole non-process suite the four hosted parts combine to **91% to 92% line coverage**;
+the figure varies slightly from run to run, because some error paths depend on timing. The
+statement total and the per-file report are in the log of the `backend-coverage` job, and
+the combined report lists every source module (52 files). The command
 excludes the long `runner_process` tests; the dedicated CI job runs those six without
 coverage.
 
