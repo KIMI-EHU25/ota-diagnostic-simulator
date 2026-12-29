@@ -228,6 +228,7 @@ const sourceFiles = ['src/**/*.{ts,tsx}'];
 export default defineConfig([
   globalIgnores([
     'dist/**',
+    'dist-live/**',
     'node_modules/**',
     '.vite/**',
     'public/**',

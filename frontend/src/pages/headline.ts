@@ -54,6 +54,7 @@ export function buildHeadline(
   ended: boolean,
   comparisonTitle: string,
   sameClock = true,
+  totalVehicles = entries.length,
 ): Headline {
   const count = entries.length;
   const samePackage =
@@ -83,6 +84,10 @@ export function buildHeadline(
     return active?.code ?? null;
   });
   const activeCount = activeCodes.filter((code) => code !== null).length;
+  const ownerLead =
+    count === totalVehicles
+      ? `All ${countWord(count)} owners`
+      : `${count} of ${totalVehicles} owners`;
   const allDistinct =
     activeCount === count && new Set(activeCodes.filter((code) => code !== null)).size === count;
 
@@ -90,20 +95,20 @@ export function buildHeadline(
     const shown = formatPercent(sameDisplay);
     if (activeCount === 0) {
       return {
-        title: `All ${countWord(count)} owners report ${shown}, and no finding is open.`,
+        title: `${ownerLead} report ${shown}, and no finding is open.`,
         subtitle,
       };
     }
     if (allDistinct) {
       return {
-        title: `All ${countWord(count)} owners last saw ${shown}, under ${countWord(count)} different conditions`,
+        title: `${ownerLead} last saw ${shown}, under ${countWord(count)} different conditions`,
         subtitle,
       };
     }
     const findings =
       activeCount === 1 ? 'one finding open' : `${countWord(activeCount)} findings open`;
     return {
-      title: `All ${countWord(count)} owners last saw ${shown}, with ${findings}`,
+      title: `${ownerLead} last saw ${shown}, with ${findings}`,
       subtitle,
     };
   }

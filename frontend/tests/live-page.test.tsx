@@ -275,6 +275,8 @@ describe('table and per-vehicle states', () => {
         )}
       />,
     );
+    expect(html).not.toContain('All two owners');
+    expect(html).toContain('2 of 3 owners');
     expect(html).toContain('What does the owner see?');
     expect(html).toContain('Download not started');
     expect(html).not.toContain('<h2>Download not started');
@@ -460,7 +462,7 @@ describe('every new rule has a red test', () => {
         seek: true,
         speeds: [],
         restart: false,
-        checkpoints: [{ id: 'b', label: '600 s', positionMs: 600_000 }],
+        checkpoints: [{ id: 'b', label: '0 s', positionMs: 0 }],
       },
     });
     const html = renderToStaticMarkup(
@@ -479,7 +481,7 @@ describe('every new rule has a red test', () => {
         orderLabel={null}
       />,
     );
-    expect(html).toContain('600 s');
+    expect(html).toContain('0 s');
     expect(html).not.toContain('aria-pressed="true"');
   });
 
@@ -493,5 +495,96 @@ describe('every new rule has a red test', () => {
     const source = { ...sourceFor(stateWith()), retry } as ComparisonSource;
     repeatCommand(source);
     expect(retry).toHaveBeenCalledTimes(1);
+  });
+});
+
+import { LiveApp } from '@/live-main';
+import { NewRunGate, readRunAddress, runAddress } from '@/pages/live-runs';
+
+describe('the live page address and creation rules', () => {
+  const ids = [
+    '11111111-1111-4111-8111-111111111111',
+    '22222222-2222-4222-8222-222222222222',
+    '33333333-3333-4333-8333-333333333333',
+  ];
+
+  it('reads and writes ?run=ID,ID,ID', () => {
+    expect(readRunAddress('')).toEqual({ kind: 'none' });
+    expect(readRunAddress(runAddress(ids))).toEqual({ kind: 'run', ids });
+    expect(runAddress(ids)).toBe(`?run=${ids.join(',')}`);
+  });
+
+  it('a malformed address is invalid; not three different UUIDs', () => {
+    expect(readRunAddress('?run=1,2')).toEqual({ kind: 'invalid' });
+    expect(readRunAddress(`?run=${ids[0]},${ids[0]},${ids[1]}`)).toEqual({ kind: 'invalid' });
+    expect(readRunAddress('?run=x,y,z')).toEqual({ kind: 'invalid' });
+  });
+
+  it('opens with one sentence and the button, and sends no request before the click', () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    const html = renderToStaticMarkup(<LiveApp />);
+    expect(html).toContain('Live comparison of three synthetic vehicles');
+    expect(html).toContain('Compare 50% Conditions');
+    expect(fetchSpy).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
+  });
+
+  it('a malformed address sends no request and offers a new run', () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    const html = renderToStaticMarkup(<LiveApp initialSearch="?run=one,two" />);
+    expect(html).toContain('The address is not a run');
+    expect(html).toContain('Compare 50% Conditions');
+    expect(fetchSpy).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
+  });
+
+  it('a second click while creating runs the creator only once', async () => {
+    const gate = new NewRunGate();
+    let calls = 0;
+    const state: { release?: () => void } = {};
+    const create = () => {
+      calls += 1;
+      return new Promise<never[]>((resolve) => {
+        state.release = () => resolve([]);
+      });
+    };
+    const first = gate.run(create as never);
+    const second = gate.run(create as never);
+    expect(await second).toBeNull();
+    state.release?.();
+    await first;
+    expect(calls).toBe(1);
+  });
+
+  it('the results name the command in front of the vehicle', () => {
+    const state = stateWith();
+    const names = state.vehicleSessionIds ?? {};
+    const resultIds = Object.values(names);
+    const html = renderToStaticMarkup(
+      <CommandResults
+        command="Pause"
+        results={[
+          { vehicleId: resultIds[0], outcome: 'done', reason: null },
+          { vehicleId: resultIds[1], outcome: 'refused', reason: 'does not run' },
+          { vehicleId: resultIds[2], outcome: 'not-confirmed', reason: 'busy' },
+        ]}
+        vehicleSessionIds={names}
+        onRepeat={() => undefined}
+      />,
+    );
+    expect(html).toContain('Pause:');
+    expect(html).toContain('SYN-VEH-101');
+    expect(html).toContain('not confirmed');
+  });
+
+  it('reconnecting marks the values at the table as not current', () => {
+    const html = renderToStaticMarkup(
+      <ComparisonPage source={sourceFor(stateWith({ link: 'reconnecting' }))} />,
+    );
+    expect(html).toContain('data-not-current="true"');
+    expect(html).toContain('is-not-current');
+    expect(html).toContain('Reconnecting — values are not current');
   });
 });

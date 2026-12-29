@@ -16,6 +16,7 @@ interface TransportDockProps {
   actions: DockActions;
   canChangeOrder: boolean;
   orderLabel: string | null;
+  onNewRun?: () => void;
 }
 
 function sameCheckpoint(positionMs: number, checkpointMs: number | null): boolean {
@@ -23,7 +24,13 @@ function sameCheckpoint(positionMs: number, checkpointMs: number | null): boolea
   return Math.abs(positionMs - checkpointMs) < 1;
 }
 
-export function TransportDock({ state, actions, canChangeOrder, orderLabel }: TransportDockProps) {
+export function TransportDock({
+  state,
+  actions,
+  canChangeOrder,
+  orderLabel,
+  onNewRun,
+}: TransportDockProps) {
   const ready = state.status === 'ready';
   const canPlay = ready && state.paused && !state.ended;
   const canPause = ready && !state.paused && !state.ended;
@@ -121,6 +128,11 @@ export function TransportDock({ state, actions, canChangeOrder, orderLabel }: Tr
               );
             })}
           </span>
+        )}
+        {onNewRun !== undefined && (
+          <button type="button" className="dock-btn" onClick={onNewRun}>
+            Compare 50% Conditions
+          </button>
         )}
         {canChangeOrder && (
           <button type="button" className="dock-btn" onClick={actions.changeOrder}>

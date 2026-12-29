@@ -802,3 +802,23 @@ describe('a replaced run does not leave a second set of streams', () => {
     source.dispose();
   });
 });
+
+describe('first known origin', () => {
+  it('takes the first vehicle that has begun, not only the first vehicle', async () => {
+    const snapshots = barrier.map((snapshot, i) => {
+      const copy = structuredClone(snapshot);
+      if (i === 0) (copy.evidence as Record<string, unknown>).download_started_sim_ms = null;
+      return copy;
+    });
+    const w = world(snapshots);
+    const source = createLiveSource({ baseUrl: base, fetchImpl: w.fetchImpl, sessionIds: ids });
+    await source.startComparison();
+    await vi.waitFor(() => expect(source.getState().vehicles.length).toBe(3));
+    const state = source.getState();
+    expect(state.timeOriginSimMs).toBe(40000);
+    expect(state.positionMs).toBeNull();
+    expect(state.vehiclePositionMs[state.vehicles[0].vehicle.synthetic_code]).toBeNull();
+    expect(state.vehiclePositionMs[state.vehicles[1].vehicle.synthetic_code]).toBe(600000);
+    source.dispose();
+  });
+});

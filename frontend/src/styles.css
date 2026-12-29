@@ -1179,3 +1179,73 @@ main {
     forced-color-adjust: none;
   }
 }
+
+/* Live page additions (same dark palette, no new colours). */
+.link-state {
+  margin: 12px auto 0;
+  max-width: 1296px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--ok);
+  background: var(--panel);
+  color: var(--ink);
+  font-size: 13px;
+}
+.link-state[data-link='reconnecting'] {
+  border-left-color: var(--med);
+  color: var(--ink);
+}
+.link-state[data-link='restart-paused'] {
+  border-left-color: var(--med);
+}
+.link-state[data-link='ended'] {
+  border-left-color: var(--edge);
+}
+.timing-panel {
+  margin-top: 12px;
+}
+.not-current-note {
+  margin: 0 0 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--med);
+  background: var(--med-t);
+  color: var(--ink);
+  font-size: 13px;
+}
+.matrix-panel.is-not-current .data-cell {
+  opacity: 0.78;
+}
+.command-results {
+  margin: 12px auto;
+  max-width: 1296px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  padding: 8px 12px;
+  font-size: 13px;
+}
+.command-results ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 4px;
+}
+.command-results li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: baseline;
+}
+.command-results .btn {
+  margin-left: 6px;
+}
+@media (max-width: 720px) {
+  .link-state,
+  .command-results {
+    margin-left: 8px;
+    margin-right: 8px;
+  }
+  .command-results li {
+    overflow-wrap: anywhere;
+  }
+}

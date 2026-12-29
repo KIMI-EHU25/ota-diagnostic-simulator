@@ -31,11 +31,18 @@ function permutationsOf(count: number): number[][] {
   return result;
 }
 
-export function ComparisonPage({ source }: { source: ComparisonSource }) {
+export function ComparisonPage({
+  source,
+  onNewRun,
+}: {
+  source: ComparisonSource;
+  onNewRun?: () => void;
+}) {
   const state = useSyncExternalStore(source.subscribe, source.getState, source.getState);
   const [orderIndex, setOrderIndex] = useState(0);
   const [rulesOpen, setRulesOpen] = useState(false);
   const [commandResults, setCommandResults] = useState<CommandResult | null>(null);
+  const [commandName, setCommandName] = useState<string | undefined>(undefined);
 
   const words = state.words;
   const hasData = state.vehicles.length > 0;
@@ -77,6 +84,7 @@ export function ComparisonPage({ source }: { source: ComparisonSource }) {
     state.ended,
     words.comparisonTitle,
     state.positionMs !== null,
+    state.vehicles.length,
   );
   const resultSimMs = allEntries[0]?.vehicle.result?.sim_ms ?? null;
   const playback = state.ended ? 'ended' : state.paused ? 'paused' : 'playing';
@@ -91,18 +99,25 @@ export function ComparisonPage({ source }: { source: ComparisonSource }) {
             ? words.linkEnded
             : null;
 
-  async function run(action: () => ReturnType<ComparisonSource['play']>): Promise<void> {
+  async function run(
+    action: () => ReturnType<ComparisonSource['play']>,
+    name?: string,
+  ): Promise<void> {
     const result = commandResultOf(await action());
-    if (result !== null) setCommandResults(result);
+    if (result !== null) {
+      setCommandResults(result);
+      setCommandName(name);
+    }
   }
 
   const actions = {
-    play: () => void run(() => source.play()),
-    pause: () => void run(() => source.pause()),
-    seek: (positionMs: number) => void run(() => source.seek(positionMs)),
-    seekToEnd: () => void run(() => source.seekToEnd()),
-    setSpeed: (multiplier: number) => void run(() => source.setSpeed(multiplier)),
-    restart: () => void run(() => source.restart()),
+    play: () => void run(() => source.play(), 'Continue'),
+    pause: () => void run(() => source.pause(), 'Pause'),
+    seek: (positionMs: number) => void run(() => source.seek(positionMs), 'Seek'),
+    seekToEnd: () => void run(() => source.seekToEnd(), 'Continue to end'),
+    setSpeed: (multiplier: number) =>
+      void run(() => source.setSpeed(multiplier), `Speed ${multiplier}x`),
+    restart: () => void run(() => source.restart(), 'Restart'),
     changeOrder: () => setOrderIndex((value) => (value + 1) % Math.max(1, permutations.length)),
   };
 
@@ -153,6 +168,11 @@ export function ComparisonPage({ source }: { source: ComparisonSource }) {
             >
               Try again
             </button>
+            {onNewRun !== undefined && (
+              <button type="button" className="btn" onClick={onNewRun}>
+                Compare 50% Conditions
+              </button>
+            )}
           </section>
         )}
 
@@ -163,6 +183,11 @@ export function ComparisonPage({ source }: { source: ComparisonSource }) {
             <button type="button" className="btn" onClick={() => void run(() => source.retry())}>
               Try again
             </button>
+            {onNewRun !== undefined && (
+              <button type="button" className="btn" onClick={onNewRun}>
+                Compare 50% Conditions
+              </button>
+            )}
           </section>
         )}
 
@@ -219,6 +244,7 @@ export function ComparisonPage({ source }: { source: ComparisonSource }) {
                   onToggleRules={() => setRulesOpen((value) => !value)}
                   provenance={state.provenance}
                   words={words}
+                  notCurrent={state.link === 'reconnecting'}
                 />
               </>
             )}
@@ -226,12 +252,14 @@ export function ComparisonPage({ source }: { source: ComparisonSource }) {
               <CommandResults
                 results={commandResults}
                 vehicleSessionIds={state.vehicleSessionIds}
-                onRepeat={() => void run(() => repeatCommand(source))}
+                command={commandName}
+                onRepeat={() => void run(() => repeatCommand(source), 'Repeat')}
               />
             )}
             <TransportDock
               state={state}
               actions={actions}
+              onNewRun={onNewRun}
               canChangeOrder={permutations.length > 1}
               orderLabel={orderLabel}
             />
