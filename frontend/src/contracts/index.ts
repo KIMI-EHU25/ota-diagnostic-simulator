@@ -171,7 +171,7 @@ export interface DiagnosticResultView {
   summary: SummaryCode;
   summary_detail: string;
   summary_evidence_grade: EvidenceGrade;
-  fresh_valid_samples: number;
+  fresh_valid_samples: number | null;
   findings: readonly FindingView[];
   assessment: AssessmentCode;
   checks: readonly CheckView[];
@@ -249,7 +249,7 @@ export interface RecordingResult {
   summary: SummaryCode;
   summary_detail: number;
   summary_evidence_grade: EvidenceGrade;
-  fresh_valid_samples: number;
+  fresh_valid_samples: number | null;
   findings: readonly RecordingStepFinding[];
   assessment: AssessmentCode;
   checks: readonly RecordingCheck[];

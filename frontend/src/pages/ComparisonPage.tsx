@@ -35,7 +35,8 @@ export function ComparisonPage({ source }: { source: ComparisonSource }) {
   const [rulesOpen, setRulesOpen] = useState(false);
 
   const hasData = state.vehicles.length > 0;
-  const positionSimMs = state.timeOriginSimMs + (state.positionMs ?? 0);
+  const origin = state.timeOriginSimMs ?? 0;
+  const positionSimMs = origin + (state.positionMs ?? 0);
 
   const allEntries = useMemo<VehicleEntry[]>(
     () =>
@@ -44,14 +45,10 @@ export function ComparisonPage({ source }: { source: ComparisonSource }) {
           state.vehiclePositionMs[vehicle.vehicle.synthetic_code] ?? state.positionMs ?? 0;
         return {
           vehicle,
-          assessment: assessVehicle(
-            vehicle,
-            state.timeOriginSimMs + vehiclePosition,
-            state.timeOriginSimMs,
-          ),
+          assessment: assessVehicle(vehicle, origin + vehiclePosition, origin),
         };
       }),
-    [state.vehicles, state.vehiclePositionMs, state.positionMs, state.timeOriginSimMs],
+    [state.vehicles, state.vehiclePositionMs, state.positionMs, origin],
   );
 
   const permutations = useMemo(() => permutationsOf(allEntries.length), [allEntries.length]);
@@ -145,23 +142,21 @@ export function ComparisonPage({ source }: { source: ComparisonSource }) {
             {state.status === 'loading' && (
               <div className="banner banner-loading" role="status">
                 <span>Loading the rest of the recording…</span>
-                <span>Still showing {formatAt(positionSimMs, state.timeOriginSimMs)}.</span>
+                <span>Still showing {formatAt(positionSimMs, origin)}.</span>
               </div>
             )}
             <div className="page-head">
               <h1>{headline.title}</h1>
               <p className="sub">
                 {headline.subtitle}
-                {resultSimMs !== null && (
-                  <> Engine result at {formatAt(resultSimMs, state.timeOriginSimMs)}.</>
-                )}
+                {resultSimMs !== null && <> Engine result at {formatAt(resultSimMs, origin)}.</>}
               </p>
             </div>
             <MatrixTable
               entries={entries}
               positionMs={state.positionMs ?? 0}
               axisMaxMs={state.axisMaxMs}
-              t0SimMs={state.timeOriginSimMs}
+              t0SimMs={origin}
               rulesOpen={rulesOpen}
               onToggleRules={() => setRulesOpen((value) => !value)}
               provenance={state.provenance}

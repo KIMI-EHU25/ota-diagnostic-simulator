@@ -9,7 +9,6 @@
 import type {
   CheckView,
   DiagnosticResultView,
-  EvidenceGrade,
   FindingView,
   ObservedOutcome,
   RecordedReport,
@@ -20,6 +19,93 @@ import type { LiveClient } from './client';
 import type { LiveSample, LiveSnapshot } from './types';
 
 export class MissingField extends Error {}
+
+const READING_STATES = ['CURRENT', 'UNKNOWN', 'NOT_APPLICABLE', 'NOT_REPORTED'] as const;
+const STAGES = [
+  'IDLE',
+  'UPDATE_AVAILABLE',
+  'PRECHECK',
+  'CONNECTING',
+  'DOWNLOADING',
+  'TRANSFER_PAUSED',
+  'RETRY_WAIT',
+  'VERIFYING',
+  'READY_TO_INSTALL',
+  'INSTALLING',
+  'POST_INSTALL_CHECK',
+  'COMPLETED',
+  'FAILED',
+  'CANCELLED',
+] as const;
+const SUMMARY = [
+  'CONFIRMED_FAILURE',
+  'INSUFFICIENT_EVIDENCE',
+  'ABNORMAL_OBSERVATION',
+  'NORMAL_OPERATION',
+] as const;
+const ASSESSMENT = ['ABNORMAL', 'NORMAL_SUPPORTED', 'OBSERVING', 'UNKNOWN'] as const;
+const GRADES = ['STRONG', 'MODERATE', 'LIMITED', 'INSUFFICIENT'] as const;
+const CHECK_CODES = [
+  'TELEMETRY_STALE',
+  'EXCESSIVE_RETRIES',
+  'DOWNLOAD_STALLED',
+  'NETWORK_THROUGHPUT_LOW',
+  'PROGRESS_REPORTING_MISMATCH',
+  'FINAL_REPORT',
+  'COVERAGE',
+] as const;
+const CHECK_RESULTS = [
+  'PASSED',
+  'PENDING',
+  'FAILED',
+  'NOT_COMPLETED',
+  'UNAVAILABLE',
+  'NOT_APPLICABLE',
+  'NO_MONITOR',
+] as const;
+const CHECK_REASONS = [
+  'CONDITION_FALSE',
+  'CONDITION_HOLDS',
+  'FINDING_OPEN',
+  'WINDOW_FILLING',
+  'FIRST_REPORT_AFTER_GAP',
+  'BYTES_FELL',
+  'NO_TRANSFER',
+  'INTERVAL_WITHOUT_BYTES',
+  'RETRIES_PARTLY_UNSEEN',
+  'NO_REPORT_YET',
+  'REPORTS_STALE',
+  'NOT_CONNECTED',
+  'OTHER_STAGE',
+  'PACKAGE_COMPLETE',
+  'RUN_ENDED',
+  'STAGE_WITHOUT_RULE',
+  'CONNECTION_LOST_WITHOUT_RULE',
+  'PACKAGE_COMPLETE_WITHOUT_RULE',
+  'DISPLAY_AHEAD_WITHOUT_RULE',
+  'PATTERN_WITHOUT_RULE',
+  'REPORTED_COMPLETED',
+  'REPORTED_FAILED',
+  'REPORTED_CANCELLED',
+] as const;
+const CLASSIFICATIONS = ['OBSERVED_SYMPTOM', 'POSSIBLE_CONTRIBUTOR', 'OBSERVABILITY_GAP'] as const;
+const SEVERITIES = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'INFO'] as const;
+const FINDING_STATUSES = ['OPEN', 'SUSPENDED', 'RESOLVED', 'ENDED_UNRESOLVED'] as const;
+const RESOLUTIONS = ['RECOVERED', 'ENDED_UNRESOLVED'] as const;
+const PHASES = [
+  'FINDING_OPENED',
+  'FINDING_SUSPENDED',
+  'FINDING_RESUMED',
+  'FINDING_RECOVERED',
+  'FINDING_ENDED_UNRESOLVED',
+] as const;
+
+function oneOf<T extends string>(value: unknown, allowed: readonly T[], path: string): T {
+  if (typeof value !== 'string' || !(allowed as readonly string[]).includes(value)) {
+    throw new MissingField(`The snapshot has an invalid ${path}.`);
+  }
+  return value as T;
+}
 
 function rec(value: unknown, path: string): Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
@@ -63,7 +149,7 @@ interface Reading {
 
 function reading(readings: Record<string, unknown>, key: string): Reading {
   const raw = rec(readings[key], `readings.${key}`);
-  const state = str(raw.state, `readings.${key}.state`);
+  const state = oneOf(raw.state, READING_STATES, `readings.${key}.state`);
   const value = raw.value;
   let last: Record<string, unknown> | null = null;
   if (raw.last !== null && raw.last !== undefined) last = rec(raw.last, `readings.${key}.last`);
@@ -97,9 +183,9 @@ function checkList(value: unknown, path: string): CheckView[] {
   return list(value, path).map((item, index) => {
     const c = rec(item, `${path}[${index}]`);
     return {
-      code: str(c.code, `${path}[${index}].code`) as CheckView['code'],
-      result: str(c.result, `${path}[${index}].result`) as CheckView['result'],
-      reason_code: str(c.reason_code, `${path}[${index}].reason_code`) as CheckView['reason_code'],
+      code: oneOf(c.code, CHECK_CODES, `${path}[${index}].code`),
+      result: oneOf(c.result, CHECK_RESULTS, `${path}[${index}].result`),
+      reason_code: oneOf(c.reason_code, CHECK_REASONS, `${path}[${index}].reason_code`),
       reason: str(c.reason, `${path}[${index}].reason`),
       window_start_sim_ms: maybeNum(c.window_start_sim_ms, `${path}[${index}].window_start_sim_ms`),
       required_ms: maybeNum(c.required_ms, `${path}[${index}].required_ms`),
@@ -116,13 +202,10 @@ function findingList(value: unknown, path: string): FindingView[] {
       occurrence_id: str(f.occurrence_id, `${path}[${index}].occurrence_id`),
       code: str(f.code, `${path}[${index}].code`),
       scope: str(f.scope, `${path}[${index}].scope`),
-      classification: str(
-        f.classification,
-        `${path}[${index}].classification`,
-      ) as FindingView['classification'],
-      severity: str(f.severity, `${path}[${index}].severity`) as FindingView['severity'],
-      evidence_grade: str(f.evidence_grade, `${path}[${index}].evidence_grade`) as EvidenceGrade,
-      status: str(f.status, `${path}[${index}].status`) as FindingView['status'],
+      classification: oneOf(f.classification, CLASSIFICATIONS, `${path}[${index}].classification`),
+      severity: oneOf(f.severity, SEVERITIES, `${path}[${index}].severity`),
+      evidence_grade: oneOf(f.evidence_grade, GRADES, `${path}[${index}].evidence_grade`),
+      status: oneOf(f.status, FINDING_STATUSES, `${path}[${index}].status`),
       status_reason:
         f.status_reason === null ? null : str(f.status_reason, `${path}[${index}].status_reason`),
       first_seen_sim_ms: integer(f.first_seen_sim_ms, `${path}[${index}].first_seen_sim_ms`),
@@ -135,7 +218,7 @@ function findingList(value: unknown, path: string): FindingView[] {
       resolution:
         f.resolution === null
           ? null
-          : (str(f.resolution, `${path}[${index}].resolution`) as FindingView['resolution']),
+          : oneOf(f.resolution, RESOLUTIONS, `${path}[${index}].resolution`),
       sample_refs: list(f.sample_refs, `${path}[${index}].sample_refs`).map((x) =>
         integer(x, `${path}[${index}].sample_refs`),
       ),
@@ -150,10 +233,7 @@ function findingList(value: unknown, path: string): FindingView[] {
         (e, j) => {
           const ev = rec(e, `${path}[${index}].evidence_history[${j}]`);
           return {
-            phase: str(
-              ev.phase,
-              `${path}[${index}].evidence_history[${j}].phase`,
-            ) as FindingView['evidence_history'][number]['phase'],
+            phase: oneOf(ev.phase, PHASES, `${path}[${index}].evidence_history[${j}].phase`),
             sim_ms: integer(ev.sim_ms, `${path}[${index}].evidence_history[${j}].sim_ms`),
             sample_refs: list(
               ev.sample_refs,
@@ -184,7 +264,7 @@ function sampleReport(sample: LiveSample, code: string): RecordedReport {
     delivered_sim_ms: integer(s.delivered_sim_ms, 'sample.delivered_sim_ms'),
     heartbeat: bool(s.heartbeat, 'sample.heartbeat'),
     terminal_report: bool(s.terminal_report, 'sample.terminal_report'),
-    reported_stage: str(s.reported_stage, 'sample.reported_stage'),
+    reported_stage: oneOf(s.reported_stage, STAGES, 'sample.reported_stage'),
     retained_bytes: integer(s.retained_bytes, 'sample.retained_bytes'),
     package_size_bytes: integer(s.package_size_bytes, 'sample.package_size_bytes'),
     displayed_progress_pct: str(s.displayed_progress_pct, 'sample.displayed_progress_pct'),
@@ -201,7 +281,7 @@ function sampleReport(sample: LiveSample, code: string): RecordedReport {
 
 export interface LiveVehicleRead {
   vehicle: VehicleAtPosition;
-  originSimMs: number;
+  originSimMs: number | null;
   positionMs: number;
 }
 
@@ -213,8 +293,11 @@ export function readLiveVehicle(snapshot: LiveSnapshot, client: LiveClient): Liv
   const simMs = integer(session.sim_ms, 'session.sim_ms');
   const readings = rec(raw.readings, 'readings');
   const evidence = rec(raw.evidence, 'evidence');
-  const origin =
-    maybeNum(evidence.download_started_sim_ms, 'evidence.download_started_sim_ms') ?? 0;
+  const origin = maybeNum(evidence.download_started_sim_ms, 'evidence.download_started_sim_ms');
+  const policy = rec(raw.policy, 'policy');
+  str(policy.version, 'policy.version');
+  str(policy.hash, 'policy.hash');
+  str(session.engine_version, 'session.engine_version');
   const lastSource = maybeNum(
     evidence.last_report_source_sim_ms,
     'evidence.last_report_source_sim_ms',
@@ -234,40 +317,55 @@ export function readLiveVehicle(snapshot: LiveSnapshot, client: LiveClient): Liv
   const latency = reading(readings, 'latency_ms');
   const storage = reading(readings, 'storage_available_bytes');
   const reportedVersion = reading(readings, 'reported_version');
-  const lastSample = client.samples[client.samples.length - 1] ?? null;
-
-  const packageBytes = shownInteger(packageSize, 'readings.package_size_bytes');
-  const stageValue = shownString(stage, 'readings.stage');
-  const latestReport: RecordedReport | null =
-    lastSource === null || lastDelivered === null
-      ? null
-      : {
-          synthetic_code: code,
-          source_sequence: lastSample?.source_sequence ?? 0,
-          source_sim_ms: lastSource,
-          delivered_sim_ms: lastDelivered,
-          heartbeat: lastSample !== null && lastSample.heartbeat === true,
-          terminal_report:
-            stageValue === 'COMPLETED' || stageValue === 'FAILED' || stageValue === 'CANCELLED',
-          reported_stage: stageValue,
-          retained_bytes: shownInteger(retained, 'readings.retained_bytes'),
-          package_size_bytes: packageBytes,
-          displayed_progress_pct: shownString(owner, 'readings.owner_display_pct'),
-          throughput_mbps: shownString(throughput, 'readings.throughput_mbps'),
-          connected: shownBool(connected, 'readings.connected'),
-          retries: shownInteger(retries, 'readings.retries'),
-          latency_ms: (() => {
-            const v = shown(latency, 'readings.latency_ms');
-            return v === null ? null : integer(v, 'readings.latency_ms');
-          })(),
-          storage_available_bytes: shownInteger(storage, 'readings.storage_available_bytes'),
-          reported_version: shownString(reportedVersion, 'readings.reported_version'),
-          target_version: str(session.target_version, 'session.target_version'),
-          failure_code:
-            lastSample !== null && typeof lastSample.failure_code === 'string'
-              ? lastSample.failure_code
-              : null,
-        };
+  const hasReport = lastSource !== null && lastDelivered !== null;
+  const lastSample = hasReport
+    ? (client.samples.find(
+        (sample) =>
+          sample.delivered_sim_ms === lastDelivered && sample.source_sim_ms === lastSource,
+      ) ?? null)
+    : null;
+  const known = (r: Reading): unknown => {
+    if (r.state === 'CURRENT') return r.value;
+    if (r.last !== null) return r.last.value;
+    return undefined;
+  };
+  const packageKnown = known(packageSize);
+  const packageBytes =
+    typeof packageKnown === 'number' ? integer(packageKnown, 'readings.package_size_bytes') : 0;
+  const stageValue = hasReport
+    ? oneOf(shown(stage, 'readings.stage'), STAGES, 'readings.stage')
+    : null;
+  let latestReport: RecordedReport | null = null;
+  if (hasReport && lastSource !== null && lastDelivered !== null && stageValue !== null) {
+    latestReport = {
+      synthetic_code: code,
+      source_sequence:
+        lastSample !== null ? lastSample.source_sequence : (null as unknown as number),
+      source_sim_ms: lastSource,
+      delivered_sim_ms: lastDelivered,
+      heartbeat: lastSample !== null ? lastSample.heartbeat : (null as unknown as boolean),
+      terminal_report:
+        stageValue === 'COMPLETED' || stageValue === 'FAILED' || stageValue === 'CANCELLED',
+      reported_stage: stageValue,
+      retained_bytes: shownInteger(retained, 'readings.retained_bytes'),
+      package_size_bytes: packageBytes,
+      displayed_progress_pct: shownString(owner, 'readings.owner_display_pct'),
+      throughput_mbps: shownString(throughput, 'readings.throughput_mbps'),
+      connected: shownBool(connected, 'readings.connected'),
+      retries: shownInteger(retries, 'readings.retries'),
+      latency_ms: (() => {
+        const v = shown(latency, 'readings.latency_ms');
+        return v === null ? null : integer(v, 'readings.latency_ms');
+      })(),
+      storage_available_bytes: shownInteger(storage, 'readings.storage_available_bytes'),
+      reported_version: shownString(reportedVersion, 'readings.reported_version'),
+      target_version: str(session.target_version, 'session.target_version'),
+      failure_code:
+        lastSample !== null && typeof lastSample.failure_code === 'string'
+          ? lastSample.failure_code
+          : (null as unknown as string),
+    } as RecordedReport;
+  }
 
   const reports = client.samples.map((sample) => sampleReport(sample, code));
   const findings = findingList(raw.findings, 'findings');
@@ -277,15 +375,16 @@ export function readLiveVehicle(snapshot: LiveSnapshot, client: LiveClient): Liv
     const d = rec(raw.diagnosis, 'diagnosis');
     result = {
       sim_ms: integer(raw.evaluated_sim_ms, 'evaluated_sim_ms'),
-      summary: str(d.summary, 'diagnosis.summary') as DiagnosticResultView['summary'],
+      summary: oneOf(d.summary, SUMMARY, 'diagnosis.summary'),
       summary_detail: str(d.summary_detail, 'diagnosis.summary_detail'),
-      summary_evidence_grade: str(
+      summary_evidence_grade: oneOf(
         d.summary_evidence_grade,
+        GRADES,
         'diagnosis.summary_evidence_grade',
-      ) as EvidenceGrade,
-      fresh_valid_samples: client.samples.length,
+      ),
+      fresh_valid_samples: null,
       findings,
-      assessment: str(d.assessment, 'diagnosis.assessment') as DiagnosticResultView['assessment'],
+      assessment: oneOf(d.assessment, ASSESSMENT, 'diagnosis.assessment'),
       checks: checkList(d.checks, 'diagnosis.checks'),
       suspended: list(d.suspended, 'diagnosis.suspended').map((x) => str(x, 'diagnosis.suspended')),
     };
@@ -314,5 +413,5 @@ export function readLiveVehicle(snapshot: LiveSnapshot, client: LiveClient): Liv
     findings,
     observed_outcome: observed,
   };
-  return { vehicle, originSimMs: origin, positionMs: Math.max(0, simMs - origin) };
+  return { vehicle, originSimMs: origin, positionMs: Math.max(0, simMs - (origin ?? 0)) };
 }

@@ -73,6 +73,7 @@ function world(
 ) {
   const calls: string[] = [];
   const keys: string[] = [];
+  const patchBodies: string[] = [];
   const started: Record<string, number> = { [ids[0]]: 0, [ids[1]]: 0, [ids[2]]: 0 };
   let createReturns: Response[] = [];
   let startResponses: Record<string, Response[]> = {};
@@ -101,6 +102,7 @@ function world(
     if (method === 'GET' && /^\/sessions\/[^/]+\/diagnostics$/.test(path)) {
       const id = path.split('/')[2];
       const index = ids.indexOf(id);
+      if (index < 0) return json(404, { code: 'NOT_FOUND', message: 'no such session' });
       return json(200, snapshots[index]);
     }
     if (method === 'GET' && /^\/sessions\/[^/]+\/stream/.test(path)) {
@@ -112,6 +114,7 @@ function world(
     }
     if (method === 'PATCH' && /^\/sessions\/[^/]+\/speed$/.test(path)) {
       const id = path.split('/')[2];
+      patchBodies.push(String(init?.body ?? ''));
       return speedResponses[id]?.shift() ?? new Response(null, { status: 200 });
     }
     return json(404, { code: 'NOT_FOUND', message: 'No such endpoint.' });
@@ -120,6 +123,7 @@ function world(
     fetchImpl,
     calls,
     keys,
+    patchBodies,
     started,
     createReturns: (r: Response[]) => {
       createReturns = r;
@@ -169,7 +173,9 @@ describe('createLiveSource at the common stop', () => {
       throughput_mbps: '10',
       source_sim_ms: 440000,
     });
-    const assessC = assessVehicle(c, 600000 + state.timeOriginSimMs, state.timeOriginSimMs);
+    const origin = state.timeOriginSimMs;
+    expect(origin).toBe(40000);
+    const assessC = assessVehicle(c, 600000 + (origin ?? 0), origin ?? 0);
     expect(assessC.ownerDisplay.state).toBe('unknown');
     expect(assessC.throughput.state).toBe('unknown');
     expect(assessC.ageMs).toBe(200000);
@@ -299,7 +305,7 @@ describe('createLiveSource commands and failures', () => {
     });
     await source.startComparison();
     await vi.waitFor(() => expect(source.getState().status).toBe('error'));
-    expect(source.getState().error).toMatch(/could not be read|could not be found|session/i);
+    expect(source.getState().error).toBe('This run does not exist on this backend.');
     source.dispose();
   });
 
@@ -367,6 +373,273 @@ describe('createLiveSource client rules in the page', () => {
     expect(w.keys).toHaveLength(2);
     expect(w.keys[0]).toBe(w.keys[1]);
     await vi.waitFor(() => expect(source.getState().vehicles.length).toBe(3));
+    source.dispose();
+  });
+});
+
+describe('corrections', () => {
+  const clone = <T>(value: T): T => structuredClone(value);
+
+  function forbiddenWord(mutate: (snap: Record<string, unknown>) => void): Promise<string> {
+    const snapshot = clone(barrier[0]);
+    mutate(snapshot);
+    const w = world([snapshot, clone(barrier[1]), clone(barrier[2])]);
+    const source = createLiveSource({ baseUrl: base, fetchImpl: w.fetchImpl, sessionIds: ids });
+    return source
+      .startComparison()
+      .then(() => vi.waitFor(() => expect(source.getState().status).toBe('error')))
+      .then(() => {
+        const error = source.getState().error ?? '';
+        source.dispose();
+        return error;
+      });
+  }
+
+  it('when all three have been read to the end, link is ended, not reconnecting', async () => {
+    const w = world(finals, {
+      streamResponses: Object.fromEntries(
+        bundles.map((scenario, i) => [ids[i], [sse(scenario.messages, undefined, false)]]),
+      ),
+    });
+    const source = createLiveSource({ baseUrl: base, fetchImpl: w.fetchImpl, sessionIds: ids });
+    await source.startComparison();
+    await vi.waitFor(() => expect(source.getState().link).toBe('ended'));
+    expect(source.getState().ended).toBe(true);
+    source.dispose();
+  });
+
+  it('three created sessions with no report are a normal state, not an error', async () => {
+    const created = barrier.map((snapshot) => {
+      const copy = clone(snapshot);
+      copy.evidence = {
+        state: 'NONE',
+        last_report_source_sim_ms: null,
+        last_report_delivered_sim_ms: null,
+        age_ms: null,
+        download_started_sim_ms: null,
+      };
+      copy.diagnosis = null;
+      copy.findings = [];
+      copy.readings = Object.fromEntries(
+        Object.keys(copy.readings as object).map((key) => [
+          key,
+          {
+            state: key === 'eta_ms' ? 'NOT_APPLICABLE' : 'NOT_REPORTED',
+            value: null,
+            at_sim_ms: null,
+            last: null,
+          },
+        ]),
+      );
+      (copy.session as Record<string, unknown>).runner_state = 'CREATED';
+      (copy.session as Record<string, unknown>).observed_outcome = 'PENDING';
+      return copy;
+    });
+    const w = world(created);
+    const source = createLiveSource({ baseUrl: base, fetchImpl: w.fetchImpl, sessionIds: ids });
+    await source.startComparison();
+    await vi.waitFor(() => expect(source.getState().vehicles.length).toBe(3));
+    expect(source.getState().status).toBe('ready');
+    expect(source.getState().error).toBeNull();
+    expect(source.getState().vehicles.every((v) => v.latest_report === null)).toBe(true);
+    expect(source.getState().vehicles.every((v) => v.result === null)).toBe(true);
+    expect(source.getState().timeOriginSimMs).toBeNull();
+    source.dispose();
+  });
+
+  it('a successful read clears the error it answers', async () => {
+    let failing = true;
+    const w = world(barrier);
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (failing && url.endsWith('/diagnostics')) return json(503, { message: 'busy' });
+      return w.fetchImpl(input, init);
+    }) as typeof fetch;
+    const source = createLiveSource({ baseUrl: base, fetchImpl, sessionIds: ids });
+    await source.startComparison();
+    await vi.waitFor(() => expect(source.getState().status).toBe('error'));
+    failing = false;
+    await source.retry();
+    await vi.waitFor(() => expect(source.getState().status).toBe('ready'));
+    expect(source.getState().error).toBeNull();
+    expect(source.getState().vehicles).toHaveLength(3);
+    source.dispose();
+  });
+
+  it('a new comparison closes the old three streams before it follows the new ones', async () => {
+    const aborts: AbortSignal[] = [];
+    const w = world(barrier, {
+      onStream: (_id, signal) => {
+        if (signal !== undefined) aborts.push(signal);
+      },
+    });
+    const source = createLiveSource({ baseUrl: base, fetchImpl: w.fetchImpl });
+    await source.startComparison();
+    await vi.waitFor(() => expect(aborts.length).toBe(3));
+    const old = aborts.splice(0, 3);
+    expect(old.every((signal) => !signal.aborted)).toBe(true);
+    await source.startComparison();
+    await vi.waitFor(() => expect(old.every((signal) => signal.aborted)).toBe(true));
+    await vi.waitFor(() => expect(source.getState().vehicles.length).toBe(3));
+    expect(source.getState().status).toBe('ready');
+    source.dispose();
+  });
+
+  it('a refused speed is repeated with the wanted value, and a later command replaces it', async () => {
+    const w = world(barrier, { speedResponses: { [ids[0]]: [json(503, { message: 'busy' })] } });
+    const source = createLiveSource({ baseUrl: base, fetchImpl: w.fetchImpl, sessionIds: ids });
+    await source.startComparison();
+    await vi.waitFor(() => expect(source.getState().vehicles.length).toBe(3));
+    const first = await source.setSpeed(120);
+    expect(first[0].outcome).toBe('not-confirmed');
+    w.patchBodies.length = 0;
+    const retried = await source.retry();
+    expect(retried.map((r) => r.outcome)).toEqual(['done', 'done', 'done']);
+    expect(w.patchBodies).toEqual(['{"speed":120}']);
+    expect(source.getState().speed).toBe(120);
+    source.dispose();
+  });
+
+  it('closed lists and a missing policy version are named, never shown as valid', async () => {
+    expect(
+      await forbiddenWord((s) => {
+        (s.diagnosis as { assessment: string }).assessment = 'FINE';
+      }),
+    ).toContain('diagnosis.assessment');
+    expect(
+      await forbiddenWord((s) => {
+        (s.diagnosis as { checks: { result: string }[] }).checks[0].result = 'PERFECT';
+      }),
+    ).toContain('diagnosis.checks[0].result');
+    expect(
+      await forbiddenWord((s) => {
+        (s.readings as { stage: { value: string } }).stage.value = 'FLYING';
+      }),
+    ).toContain('readings.stage');
+    expect(
+      await forbiddenWord((s) => {
+        (s.readings as { throughput_mbps: { state: string } }).throughput_mbps.state = 'MAYBE';
+      }),
+    ).toContain('readings.throughput_mbps.state');
+    expect(
+      await forbiddenWord((s) => {
+        delete (s.policy as Record<string, unknown>).version;
+        delete (s.session as Record<string, unknown>).engine_version;
+      }),
+    ).toMatch(/policy.version|engine_version/);
+  });
+
+  it('play after the end and pause of a vehicle that does not run send nothing and refuse with the reason', async () => {
+    const ended = world(finals);
+    const done = createLiveSource({ baseUrl: base, fetchImpl: ended.fetchImpl, sessionIds: ids });
+    await done.startComparison();
+    await vi.waitFor(() => expect(done.getState().vehicles.length).toBe(3));
+    const posts = ended.calls.filter((call) => call.startsWith('POST')).length;
+    expect((await done.play()).map((r) => [r.outcome, r.reason])).toEqual([
+      ['refused', 'has already ended'],
+      ['refused', 'has already ended'],
+      ['refused', 'has already ended'],
+    ]);
+    expect(ended.calls.filter((call) => call.startsWith('POST')).length).toBe(posts);
+    done.dispose();
+    const stopped = world(barrier);
+    const paused = createLiveSource({
+      baseUrl: base,
+      fetchImpl: stopped.fetchImpl,
+      sessionIds: ids,
+    });
+    await paused.startComparison();
+    await vi.waitFor(() => expect(paused.getState().vehicles.length).toBe(3));
+    const posts2 = stopped.calls.filter((call) => call.startsWith('POST')).length;
+    expect((await paused.pause()).map((r) => [r.outcome, r.reason])).toEqual([
+      ['refused', 'does not run'],
+      ['refused', 'does not run'],
+      ['refused', 'does not run'],
+    ]);
+    expect(stopped.calls.filter((call) => call.startsWith('POST')).length).toBe(posts2);
+    paused.dispose();
+  });
+
+  it('opening three known, created ids does not start them', async () => {
+    const created = barrier.map((snapshot) => {
+      const copy = clone(snapshot);
+      (copy.session as Record<string, unknown>).runner_state = 'CREATED';
+      return copy;
+    });
+    const w = world(created);
+    const source = createLiveSource({ baseUrl: base, fetchImpl: w.fetchImpl, sessionIds: ids });
+    await source.startComparison();
+    await vi.waitFor(() => expect(source.getState().vehicles.length).toBe(3));
+    expect(w.started).toEqual({ [ids[0]]: 0, [ids[1]]: 0, [ids[2]]: 0 });
+    expect(w.calls.some((call) => call.endsWith('/start'))).toBe(false);
+    expect(source.getState().paused).toBe(true);
+    source.dispose();
+  });
+
+  it('no invented samples, source sequence, heartbeat or origin', async () => {
+    const w = world(barrier);
+    const source = createLiveSource({ baseUrl: base, fetchImpl: w.fetchImpl, sessionIds: ids });
+    await source.startComparison();
+    await vi.waitFor(() => expect(source.getState().vehicles.length).toBe(3));
+    const vehicle = source.getState().vehicles[0];
+    expect(vehicle.result?.fresh_valid_samples).toBeNull();
+    expect(vehicle.latest_report?.source_sequence).toBeNull();
+    expect(vehicle.latest_report?.heartbeat).toBeNull();
+    expect(vehicle.latest_report?.failure_code).toBeNull();
+    source.dispose();
+    const noOrigin = world(
+      barrier.map((snapshot) => {
+        const copy = clone(snapshot);
+        (copy.evidence as Record<string, unknown>).download_started_sim_ms = null;
+        return copy;
+      }),
+    );
+    const later = createLiveSource({
+      baseUrl: base,
+      fetchImpl: noOrigin.fetchImpl,
+      sessionIds: ids,
+    });
+    await later.startComparison();
+    await vi.waitFor(() => expect(later.getState().vehicles.length).toBe(3));
+    expect(later.getState().timeOriginSimMs).toBeNull();
+    later.dispose();
+  });
+
+  it('a server that closes at once is waited for 1, then 2, not asked every second', async () => {
+    const tries: number[] = [];
+    const startedAt = Date.now();
+    const w = world(barrier, {
+      streamResponses: {
+        [ids[0]]: Array.from({ length: 4 }, () => sse([], undefined, false)),
+      },
+    });
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes(`${ids[0]}/stream`)) tries.push((Date.now() - startedAt) / 1000);
+      return w.fetchImpl(input, init);
+    }) as typeof fetch;
+    const source = createLiveSource({ baseUrl: base, fetchImpl, sessionIds: ids });
+    await source.startComparison();
+    await vi.waitFor(() => expect(tries.length).toBeGreaterThanOrEqual(3), { timeout: 6000 });
+    expect(tries[1] - tries[0]).toBeGreaterThan(0.7);
+    expect(tries[2] - tries[1]).toBeGreaterThan(1.5);
+    source.dispose();
+  });
+});
+
+describe('a new command replaces the waiting repeat', () => {
+  it('after a later command succeeded, retry does not send the older failed one again', async () => {
+    const w = world(barrier, { speedResponses: { [ids[0]]: [json(503, { message: 'busy' })] } });
+    const source = createLiveSource({ baseUrl: base, fetchImpl: w.fetchImpl, sessionIds: ids });
+    await source.startComparison();
+    await vi.waitFor(() => expect(source.getState().vehicles.length).toBe(3));
+    const first = await source.setSpeed(120);
+    expect(first[0].outcome).toBe('not-confirmed');
+    const later = await source.setSpeed(60);
+    expect(later.map((r) => r.outcome)).toEqual(['done', 'done', 'done']);
+    w.patchBodies.length = 0;
+    const again = await source.retry();
+    expect(again.map((r) => r.outcome)).toEqual(['done', 'done', 'done']);
+    expect(w.patchBodies).toEqual([]);
     source.dispose();
   });
 });

@@ -340,8 +340,10 @@ function summaryCell(entry: VehicleEntry, t0: number): ReactNode {
       <p>{result.summary_detail}</p>
       <small>
         {summaryLabel(result.summary)} · {evidenceGradeWords(result.summary_evidence_grade)} ·{' '}
-        {result.fresh_valid_samples} fresh valid samples · evaluated at{' '}
-        {formatAt(result.sim_ms, t0)}
+        {result.fresh_valid_samples !== null && (
+          <>{result.fresh_valid_samples} fresh valid samples · </>
+        )}
+        evaluated at {formatAt(result.sim_ms, t0)}
       </small>
     </>
   );

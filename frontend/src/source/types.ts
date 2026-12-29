@@ -10,7 +10,7 @@ import type { SyntheticVehicleCode, VehicleAtPosition } from '@/contracts';
 export type SourceStatus = 'loading' | 'error' | 'ready';
 
 /** The recorded page is offline; a live source reports the link separately from report age. */
-export type SourceLink = 'none' | 'live' | 'reconnecting' | 'restart-paused';
+export type SourceLink = 'none' | 'live' | 'reconnecting' | 'restart-paused' | 'ended';
 
 export type CommandOutcome = 'done' | 'refused' | 'not-confirmed';
 
@@ -52,7 +52,7 @@ export interface SourceState {
   /** Whether the link is live. Independent of the age of a vehicle's reports. */
   link: SourceLink;
   /** Engine simulation ms at which t = 0 starts. */
-  timeOriginSimMs: number;
+  timeOriginSimMs: number | null;
   paused: boolean;
   ended: boolean;
   speed: number;

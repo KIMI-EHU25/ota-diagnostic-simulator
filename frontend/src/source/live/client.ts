@@ -121,6 +121,7 @@ export class LiveClient {
     if (this.S - this.p > LIMITS.points) {
       this.hole = [this.hole === null ? this.p : this.hole[0], this.S - LIMITS.points];
       this.chart = [];
+      this.samples = [];
       this.log = [];
       this.stage = [];
       this.p = this.S - LIMITS.points;
