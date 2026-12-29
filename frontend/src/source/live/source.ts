@@ -117,6 +117,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
   let following = false;
   let followEpoch = 0;
   let creating: Promise<CommandResult> | null = null;
+  let replacementPending = false;
 
   function emit(): void {
     for (const listener of [...listeners]) listener();
@@ -246,6 +247,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
       positionMs: shared,
       vehiclePositionMs,
       vehicleSessionIds,
+      hasUnstarted: views.some((view) => view.session.runner_state === 'CREATED'),
       link: linkOf(),
       timeOriginSimMs: reads.find((read) => read.originSimMs !== null)?.originSimMs ?? null,
       paused: paused || ended,
@@ -380,8 +382,12 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
       typeof crypto !== 'undefined' && 'randomUUID' in crypto
         ? crypto.randomUUID()
         : `live-${Date.now()}`;
-    state = { ...state, status: 'loading', error: null, link: 'none', vehicles: [] };
-    emit();
+    const replacing = clients.length > 0;
+    const previousState = state;
+    if (!replacing) {
+      state = { ...state, status: 'loading', error: null, link: 'none', vehicles: [] };
+      emit();
+    }
     let response: Response;
     try {
       response = await fetchImpl(`${base}/comparisons/50`, {
@@ -395,8 +401,9 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
         signal: runAbort.signal,
       });
     } catch {
+      if (replacing) replacementPending = true;
       state = {
-        ...state,
+        ...(replacing ? previousState : state),
         status: 'error',
         error: 'The backend could not be reached. Trying again.',
       };
@@ -406,8 +413,9 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     }
     if (!response.ok) {
       const reason = await serverWords(response);
+      if (replacing) replacementPending = true;
       state = {
-        ...state,
+        ...(replacing ? previousState : state),
         status: 'error',
         error: `The backend answered ${response.status}: ${reason}`,
       };
@@ -419,7 +427,12 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     try {
       body = await readJson(response);
     } catch {
-      state = { ...state, status: 'error', error: 'The comparison answer could not be read.' };
+      if (replacing) replacementPending = true;
+      state = {
+        ...(replacing ? previousState : state),
+        status: 'error',
+        error: 'The comparison answer could not be read.',
+      };
       emit();
       return [];
     }
@@ -430,8 +443,9 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
       ids.some((id) => typeof id !== 'string') ||
       new Set(ids).size !== 3
     ) {
+      if (replacing) replacementPending = true;
       state = {
-        ...state,
+        ...(replacing ? previousState : state),
         status: 'error',
         error: 'The comparison did not name three different sessions.',
       };
@@ -440,6 +454,14 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     }
     attemptKey = null;
     clearAuto();
+    replacementPending = false;
+    if (replacing) {
+      runAbort.abort();
+      runAbort = new AbortController();
+      followEpoch += 1;
+      following = false;
+      diagErrors.clear();
+    }
     state = {
       ...state,
       error: null,
@@ -596,7 +618,16 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     }
     const pre = new Map<string, VehicleCommandResult>();
     const eligible: LiveClient[] = [];
+    const anyCreated = clients.some((client) => client.view?.session.runner_state === 'CREATED');
+    const playTargets =
+      kind === 'play' && anyCreated
+        ? clients.filter((client) => client.view?.session.runner_state === 'CREATED')
+        : null;
     for (const client of clients) {
+      if (kind === 'play' && playTargets !== null && !playTargets.includes(client)) {
+        pre.set(client.sessionId, outcome(client.sessionId, 'refused', 'was not asked'));
+        continue;
+      }
       if (targets !== undefined && !targets.includes(client)) continue;
       const runner = client.view?.session.runner_state;
       if (runner === undefined) {
@@ -657,21 +688,31 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     });
   }
 
+  async function startVehicle(vehicleId: string): Promise<CommandResult> {
+    const target = clients.find((client) => client.sessionId === vehicleId);
+    if (target === undefined) return [];
+    const result = await allVehicles(
+      'play',
+      (client) =>
+        fetchImpl(`${base}/sessions/${client.sessionId}/start`, {
+          method: 'POST',
+          signal: runAbort.signal,
+        }),
+      undefined,
+      [target],
+    );
+    const byId = new Map(result.map((item) => [item.vehicleId, item] as const));
+    const all = clients.map(
+      (client) =>
+        byId.get(client.sessionId) ?? outcome(client.sessionId, 'refused', 'was not asked'),
+    );
+    state = { ...state, lastResults: all, lastCommand: 'Start' };
+    publish();
+    return all;
+  }
+
   function startComparison(): Promise<CommandResult> {
     if (creating !== null) return creating;
-    if (clients.length > 0 || following) {
-      runAbort.abort();
-      runAbort = new AbortController();
-      followEpoch += 1;
-      following = false;
-      clients = [];
-      knownIds = [];
-      pendingStarts = [];
-      lastFailed = null;
-      diagErrors.clear();
-      state = emptyState(chosenSpeed);
-      emit();
-    }
     const openAddress = options.sessionIds !== undefined && !usedSessionIds;
     if (openAddress) usedSessionIds = true;
     creating = (openAddress ? openKnown(options.sessionIds ?? []) : create()).finally(() => {
@@ -682,6 +723,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
 
   function retry(): Promise<CommandResult> {
     if (disposed) return Promise.resolve([]);
+    if (replacementPending) return startComparison();
     if (clients.length === 0) return startComparison();
     if (pendingStarts.length > 0) {
       return (async () => {
@@ -741,6 +783,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
       );
     },
     retry,
+    startVehicle,
     dispose(): void {
       disposed = true;
       clearAuto();

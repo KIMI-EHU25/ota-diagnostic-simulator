@@ -11,11 +11,13 @@ export function CommandResults({
   vehicleSessionIds,
   command,
   onRepeat,
+  onStartVehicle,
 }: {
   results: CommandResult;
   vehicleSessionIds?: Readonly<Record<string, string>>;
   command?: string;
   onRepeat: () => void;
+  onStartVehicle?: (vehicleId: string) => void;
 }) {
   const names = new Map(
     Object.entries(vehicleSessionIds ?? {}).map(([code, id]) => [id, code] as const),
@@ -33,6 +35,17 @@ export function CommandResults({
                 Repeat
               </button>
             )}
+            {result.outcome === 'refused' &&
+              command === 'Start' &&
+              onStartVehicle !== undefined && (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => onStartVehicle(result.vehicleId)}
+                >
+                  Start this vehicle
+                </button>
+              )}
           </li>
         ))}
       </ul>

@@ -656,11 +656,7 @@ export function MatrixTable({
       className={`matrix-panel${notCurrent ? ' is-not-current' : ''}`}
       data-not-current={notCurrent ? 'true' : undefined}
     >
-      {notCurrent && (
-        <p className="not-current-note" role="status">
-          {words.linkReconnecting}
-        </p>
-      )}
+      {notCurrent && <p className="not-current-note">{words.linkReconnecting}</p>}
       <div className="matrix-scroll">
         <table
           className="matrix"

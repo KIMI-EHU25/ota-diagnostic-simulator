@@ -67,6 +67,6 @@ export const LIVE_WORDS: SourceWords = {
   downloadNotStarted: 'Download not started.',
   linkLive: 'Live link',
   linkReconnecting: 'Reconnecting — values are not current',
-  linkRestartPaused: 'Paused by a backend restart — continue to go on',
+  linkRestartPaused: 'Paused by a backend restart — press Play to go on',
   linkEnded: 'Ended',
 };

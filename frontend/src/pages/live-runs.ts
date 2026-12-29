@@ -50,7 +50,9 @@ export class AddressKeeper {
     write: (search: string) => void,
   ): void {
     this.source = source;
-    this.written = ids !== null && ids !== undefined && ids.length === 3 ? runAddress(ids) : null;
+    const next = ids !== null && ids !== undefined && ids.length === 3 ? runAddress(ids) : null;
+    // Known ids count as written only when the address already carries them.
+    this.written = next === currentSearch ? next : null;
     this.sync(source, ids, currentSearch, write);
   }
 

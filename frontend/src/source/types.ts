@@ -68,6 +68,8 @@ export interface SourceState {
   vehicleSessionIds?: Readonly<Record<SyntheticVehicleCode, string>>;
   /** The three session ids of this run, known as soon as the run is created/opened. */
   runIds?: readonly string[] | null;
+  /** True while some session of the present run is still CREATED. */
+  hasUnstarted?: boolean;
   /** Results of a start made by the source itself (click, retry, automatic retry). */
   lastResults?: CommandResult | null;
   lastCommand?: string | null;
@@ -84,5 +86,7 @@ export interface ComparisonSource {
   setSpeed(multiplier: number): CommandResult | Promise<CommandResult> | void;
   restart(): CommandResult | Promise<CommandResult> | void;
   retry(): CommandResult | Promise<CommandResult> | void;
+  /** Start only one vehicle that is still CREATED (a refused start can be made up for). */
+  startVehicle?(vehicleId: string): Promise<CommandResult>;
   dispose(): void;
 }

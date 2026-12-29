@@ -861,3 +861,40 @@ describe('502/504 are not confirmed, and run ids are in state before starts', ()
     source.dispose();
   });
 });
+
+describe('failed replacement and single start', () => {
+  it('a failed new comparison leaves the open run and its streams alone', async () => {
+    const w = world(barrier);
+    const source = createLiveSource({ baseUrl: base, fetchImpl: w.fetchImpl, sessionIds: ids });
+    await source.startComparison();
+    await vi.waitFor(() => expect(source.getState().vehicles.length).toBe(3));
+    const before = source.getState().runIds;
+    w.createReturns([json(429, { message: 'Limit live_sessions reached: 10 of 10.' })]);
+    const result = await source.startComparison();
+    expect(result).toEqual([]);
+    expect(source.getState().error).toContain('Limit live_sessions reached');
+    expect(source.getState().runIds).toEqual(before);
+    expect(source.getState().vehicles).toHaveLength(3);
+    expect(source.getState().link).not.toBe('none');
+    source.dispose();
+  });
+
+  it('startVehicle starts only the CREATED vehicle and asks no other', async () => {
+    const created = barrier.map((snapshot, i) => {
+      const copy = structuredClone(snapshot);
+      if (i === 0) {
+        (copy.session as Record<string, unknown>).runner_state = 'CREATED';
+      }
+      return copy;
+    });
+    const w = world(created);
+    const source = createLiveSource({ baseUrl: base, fetchImpl: w.fetchImpl, sessionIds: ids });
+    await source.startComparison();
+    await vi.waitFor(() => expect(source.getState().vehicles.length).toBe(3));
+    expect(source.getState().hasUnstarted).toBe(true);
+    const result = await source.startVehicle!(ids[0]);
+    expect(result[0].outcome).toBe('done');
+    expect(w.started).toEqual({ [ids[0]]: 1, [ids[1]]: 0, [ids[2]]: 0 });
+    source.dispose();
+  });
+});

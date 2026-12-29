@@ -261,6 +261,15 @@ export function ComparisonPage({
                   vehicleSessionIds={state.vehicleSessionIds}
                   command={commandName ?? state.lastCommand ?? undefined}
                   onRepeat={() => void run(() => repeatCommand(source), 'Repeat')}
+                  onStartVehicle={
+                    source.startVehicle === undefined
+                      ? undefined
+                      : (vehicleId) =>
+                          void run(
+                            () => source.startVehicle?.(vehicleId) ?? Promise.resolve([]),
+                            'Start',
+                          )
+                  }
                 />
               )}
             <TransportDock

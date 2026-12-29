@@ -32,7 +32,7 @@ export function TransportDock({
   onNewRun,
 }: TransportDockProps) {
   const ready = state.status === 'ready';
-  const canPlay = ready && state.paused && !state.ended;
+  const canPlay = ready && !state.ended && (state.paused || state.hasUnstarted === true);
   const canPause = ready && !state.paused && !state.ended;
   const canSpeed = ready && !state.ended && state.capabilities.speeds.length > 0;
   const canSeek = ready && state.capabilities.seek;

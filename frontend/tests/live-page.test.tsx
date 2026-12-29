@@ -617,10 +617,16 @@ describe('address keeper, chart and small points', () => {
     expect(writes).toHaveLength(1);
     keeper.sync(b, ids, '', write);
     expect(writes).toHaveLength(2);
+    // known ids are written when the address does not carry them
+    const c = {};
+    keeper.setSource(c, ids, '', write);
+    expect(writes).toContain(runAddress(ids));
+    writes.length = 0;
     // a new run from the same source changes the address
+    keeper.setSource(b, ids, '', write);
     const other = [ids[1], ids[2], ids[0]];
     keeper.sync(b, other, runAddress(ids), write);
-    expect(writes).toEqual([runAddress(ids), runAddress(ids), runAddress(other)]);
+    expect(writes).toContain(runAddress(other));
   });
 
   it('a refused start is shown with its source results', () => {
@@ -726,5 +732,47 @@ describe('address keeper, chart and small points', () => {
     expect(html).not.toContain('NaN');
     expect(html).not.toContain('Infinity');
     expect(html).not.toContain('negative');
+  });
+});
+
+describe('five small fixes', () => {
+  it('a refused start keeps a button that starts only that vehicle', () => {
+    const state = stateWith();
+    const names = state.vehicleSessionIds ?? {};
+    const resultIds = Object.values(names);
+    const html = renderToStaticMarkup(
+      <CommandResults
+        command="Start"
+        results={[
+          { vehicleId: resultIds[0], outcome: 'refused', reason: 'Limit reached.' },
+          { vehicleId: resultIds[1], outcome: 'done', reason: null },
+          { vehicleId: resultIds[2], outcome: 'done', reason: null },
+        ]}
+        vehicleSessionIds={names}
+        onRepeat={() => undefined}
+        onStartVehicle={() => undefined}
+      />,
+    );
+    expect(html).toContain('Start this vehicle');
+    expect(html).toContain('Limit reached.');
+  });
+
+  it('the Play button is available while a refused vehicle is still CREATED', () => {
+    const html = renderToStaticMarkup(
+      <ComparisonPage
+        source={sourceFor(stateWith({ paused: false, hasUnstarted: true, link: 'restart-paused' }))}
+      />,
+    );
+    const play = html.match(/<button[^>]*>Play<\/button>/)?.[0] ?? '';
+    expect(play).not.toContain('disabled');
+    expect(html).toContain('Paused by a backend restart — press Play');
+  });
+
+  it('Reconnecting has exactly one live status role', () => {
+    const html = renderToStaticMarkup(
+      <ComparisonPage source={sourceFor(stateWith({ link: 'reconnecting' }))} />,
+    );
+    expect((html.match(/role="status"/g) ?? []).length).toBe(1);
+    expect(html).toContain('data-not-current="true"');
   });
 });
