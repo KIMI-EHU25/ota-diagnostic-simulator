@@ -16,3 +16,5 @@ package-lock.json
 *.woff2
 *.tsbuildinfo
 tests/fixtures/engine_cases.json
+tests/fixtures/live/live-streams.json
+tests/fixtures/live/live-expected.json

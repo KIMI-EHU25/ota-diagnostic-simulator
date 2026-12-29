@@ -1,6 +1,6 @@
 """Remove one live-client rule at a time; the TypeScript tests must turn red.
 
-Run from frontend/: ../..?  python3 tests/fixtures/live_mutations.py
+Run from frontend/: `python3 tests/fixtures/live_mutations.py`.
 The file is restored after every mutation.  Prints one line per rule and a summary.
 """
 from __future__ import annotations
@@ -23,7 +23,7 @@ MUTATIONS = [
     ("client.ts", "the log ring holds 500 lines", "    if (this.log.length > LIMITS.log) this.log.splice(0, this.log.length - LIMITS.log);", "    void 0;"),
     ("client.ts", "an invalid answer is never stored", "    const event = parseEvent(raw);\n    if (event === null) return 'invalid';", "    const event = parseEvent(raw);\n    if (event === null) return null;"),
     ("client.ts", "a hole is loaded behind the rings", "      this.p = this.S - LIMITS.points;", "      this.p = this.S;"),
-    ("types.ts", "OPERATOR_PAUSED is a public state", "'OPERATOR_PAUSED', ", ""),
+    ("types.ts", "OPERATOR_PAUSED is a public state", "  'OPERATOR_PAUSED',\n", ""),
     ("validate.ts", "a null clock speed and age are valid", "(value.achieved_speed !== null && !num(value.achieved_speed)) ||", "!num(value.achieved_speed) ||"),
     ("validate.ts", "only public event kinds are accepted", "    !(EVENT_TYPES as readonly string[]).includes(value.event_type) ||\n", ""),
     ("sse.ts", "a stopped SSE reader closes the connection", "    await reader.cancel();\n", ""),
