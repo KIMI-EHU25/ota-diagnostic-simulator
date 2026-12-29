@@ -769,10 +769,33 @@ describe('corrections', () => {
     await vi.waitFor(() => expect(source.getState().status).toBe('error'));
     expect(source.getState().error).toContain('503');
     expect(source.getState().error).toContain('busy');
+    expect(source.getState().error).not.toContain('Trying again. Trying again.');
     await vi.waitFor(() => expect(source.getState().status).toBe('ready'), { timeout: 9000 });
     expect(times.length).toBeGreaterThanOrEqual(4);
     expect(times[3] - times[2]).toBeGreaterThan(700);
     expect(times.length).toBeGreaterThanOrEqual(4);
+    source.dispose();
+  });
+});
+
+describe('a replaced run does not leave a second set of streams', () => {
+  it('after a new run and a retry, only the new three streams are open', async () => {
+    const w0 = world(barrier, { streamResponses: { [ids[0]]: [sse([], undefined, false)] } });
+    let streams = 0;
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes('/stream')) streams += 1;
+      return w0.fetchImpl(input, init);
+    }) as typeof fetch;
+    const source = createLiveSource({ baseUrl: base, fetchImpl, sessionIds: ids });
+    await source.startComparison();
+    await vi.waitFor(() => expect(streams).toBe(3));
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    await source.startComparison();
+    await vi.waitFor(() => expect(streams).toBe(6));
+    await new Promise((resolve) => setTimeout(resolve, 1150));
+    await source.retry();
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    expect(streams).toBe(6);
     source.dispose();
   });
 });

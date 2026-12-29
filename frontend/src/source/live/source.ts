@@ -110,6 +110,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     failed: Set<string>;
   } | null = null;
   let following = false;
+  let followEpoch = 0;
   let creating: Promise<CommandResult> | null = null;
 
   function emit(): void {
@@ -348,7 +349,9 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
       const error =
         info?.kind === 'not-found'
           ? 'This run does not exist on this backend.'
-          : `${info?.message ?? 'The backend could not be reached. Trying again.'} Trying again.`;
+          : info?.kind === 'failed'
+            ? `${info.message} Trying again.`
+            : (info?.message ?? 'The backend could not be reached. Trying again.');
       state = { ...state, status: 'error', error, link: 'none' };
       emit();
       if (info?.kind !== 'not-found') scheduleAuto();
@@ -519,8 +522,9 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
   function followAll(): void {
     if (following || disposed) return;
     following = true;
+    const epoch = followEpoch;
     void Promise.all(clients.map((client) => followOne(client))).finally(() => {
-      following = false;
+      if (epoch === followEpoch) following = false;
     });
   }
 
@@ -637,6 +641,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     if (clients.length > 0 || following) {
       runAbort.abort();
       runAbort = new AbortController();
+      followEpoch += 1;
       following = false;
       clients = [];
       knownIds = [];
