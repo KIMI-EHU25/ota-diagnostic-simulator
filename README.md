@@ -100,6 +100,16 @@ Run **one** backend process. A second one does not start its own simulations; on
 
 Executed 200 deterministic regression sessions across four predefined OTA scenarios, validating 2,400 expected conditions. Each scenario runs 50 times with identical results; this is a regression test, not 200 operating conditions and not a concurrency test. It shows that results can be reproduced, not how accurate a diagnosis would be. See [docs/batch-run.md](docs/batch-run.md).
 
+## Engineering case studies
+
+Three problems found while building this, each with the assumption that proved incorrect, the correction and what remains open:
+
+- **[A number that said too much](docs/case-studies/event-numbering.md).** Hidden events were filtered out, but the event number still showed when something hidden happened.
+- **[Refused, and carried out all the same](docs/case-studies/incomplete-requests.md).** A request was answered with 400 although its command had been stored.
+- **["Nothing found" is not "normal"](docs/case-studies/nothing-found-is-not-normal.md).** A rule can be silent for four reasons, and only one of them supports "normal".
+
+[Each page](docs/case-studies/README.md) separates tests that anybody can run from this repository from private review experiments that cannot be repeated from it.
+
 ## Limitations
 
 - Everything is synthetic, and the thresholds are design choices. Nothing here measures real vehicles, networks or technicians, and diagnostic accuracy has not been measured.
@@ -127,7 +137,7 @@ Long updates can be normal: an [older Model 3 owner's manual](https://www.manual
 
 ## Documentation
 
-[Quick start](docs/quick-start.md) · [architecture](docs/architecture.md) · [diagnostic policy](docs/diagnostic-policy.md) · [database](docs/database.md) · [runner recovery](docs/runner-recovery.md) · [state machine](docs/state-machine.md) · [clock and tick](docs/clock-and-tick.md) · [comparison page](docs/frontend.md) · [test matrix](docs/test-matrix.md) · [batch run](docs/batch-run.md) · [changelog](CHANGELOG.md)
+[Quick start](docs/quick-start.md) · [architecture](docs/architecture.md) · [diagnostic policy](docs/diagnostic-policy.md) · [database](docs/database.md) · [runner recovery](docs/runner-recovery.md) · [state machine](docs/state-machine.md) · [clock and tick](docs/clock-and-tick.md) · [comparison page](docs/frontend.md) · [test matrix](docs/test-matrix.md) · [batch run](docs/batch-run.md) · [case studies](docs/case-studies/README.md) · [changelog](CHANGELOG.md)
 
 ## License and disclaimer
 
