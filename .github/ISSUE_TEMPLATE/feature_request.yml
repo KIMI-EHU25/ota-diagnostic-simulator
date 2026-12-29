@@ -1,0 +1,35 @@
+name: Feature request
+description: Suggest something new or a change
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please do not include credentials, tokens, VINs, personal vehicle identifiers, private telemetry or personal information.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Which problem would it solve?
+    validations:
+      required: true
+  - type: textarea
+    id: wish
+    attributes:
+      label: What should be possible afterwards?
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Other ways you thought about
+  - type: textarea
+    id: done
+    attributes:
+      label: How would we see that it is done?
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Scope
+      options:
+        - label: I know that this project uses synthetic data and controls no real vehicle.
+          required: true

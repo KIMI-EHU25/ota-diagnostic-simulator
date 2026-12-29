@@ -1,0 +1,44 @@
+name: Diagnostic scenario
+description: A situation in which the reports allow more than one explanation
+labels: ["diagnostics"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Describe the situation in general words. Please do not include credentials, tokens, VINs, personal vehicle identifiers, private telemetry or personal information.
+  - type: textarea
+    id: symptom
+    attributes:
+      label: Observable symptom
+      placeholder: What does the owner or technician see?
+    validations:
+      required: true
+  - type: textarea
+    id: available
+    attributes:
+      label: Available reports
+      description: Which values arrive, how often?
+    validations:
+      required: true
+  - type: textarea
+    id: missing
+    attributes:
+      label: Missing information
+    validations:
+      required: true
+  - type: textarea
+    id: uncertainty
+    attributes:
+      label: What should the diagnosis say it does not know?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Synthetic reproduction
+      description: For example "bytes stop at second 400, reports go on"
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Which result at which second would be right?
