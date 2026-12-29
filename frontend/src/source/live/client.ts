@@ -14,6 +14,7 @@ import type {
   ChartPoint,
   ClockMessage,
   LiveEvent,
+  LiveSample,
   LiveSnapshot,
   LiveState,
   LogEntry,
@@ -39,6 +40,8 @@ export class LiveClient {
   p = 0;
   stage: LiveEvent[] = [];
   chart: ChartPoint[] = [];
+  /** The delivered samples of the seen telemetry events, for the live cards' history. */
+  samples: LiveSample[] = [];
   log: LogEntry[] = [];
   hole: readonly [number, number] | null = null;
   stale = false;
@@ -139,8 +142,11 @@ export class LiveClient {
         sample.displayed_progress_pct,
         sample.throughput_mbps,
       ]);
+      this.samples.push(sample);
       if (this.chart.length > LIMITS.points)
         this.chart.splice(0, this.chart.length - LIMITS.points);
+      if (this.samples.length > LIMITS.points)
+        this.samples.splice(0, this.samples.length - LIMITS.points);
     }
   }
 
