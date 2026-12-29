@@ -188,6 +188,7 @@ export class LiveClient {
   clock(raw: unknown): boolean {
     const d: ClockMessage | null = parseClock(raw);
     if (d === null) return false;
+    if (d.session_id !== this.sessionId) return false;
     if (d.last_event_id !== this.S || d.sim_ms <= this.T) return true;
     this.T = d.sim_ms;
     if (this.view !== null) {

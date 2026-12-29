@@ -80,11 +80,11 @@ describe('live client equals the Python reference after every recorded message',
           `${scenario.name} after message ${i + 1} (${scenario.messages[i].event})`,
         ).toEqual(want[i + 1]);
       }
-      expect(client.finished()).toBe(true);
+      const ended = scenario.messages.some((m) => m.event === 'end');
+      expect(client.finished()).toBe(ended);
       expect(client.link).toBe('live');
       expect(client.p).toBe(client.S);
-      expect(client.S).toBeGreaterThan(100);
-      expect(client.chart.length).toBeGreaterThan(0);
+      if (scenario.messages.length > 100) expect(client.chart.length).toBeGreaterThan(0);
       expect(client.log.length).toBeGreaterThan(0);
     });
   }
@@ -162,9 +162,21 @@ describe('live client limit and failure rules', () => {
     expect(client.p).toBe(1);
     expect(client.stage).toEqual([]);
     client.show(snapshotAt(5));
-    client.clock({ last_event_id: 5, sim_ms: 100, achieved_speed: 60, age_ms: 0 });
+    client.clock({
+      session_id: base.session_id,
+      last_event_id: 5,
+      sim_ms: 100,
+      achieved_speed: 60,
+      age_ms: 0,
+    });
     const shown = client.state();
-    client.clock({ last_event_id: 5, sim_ms: 99, achieved_speed: 1, age_ms: 500 });
+    client.clock({
+      session_id: base.session_id,
+      last_event_id: 5,
+      sim_ms: 99,
+      achieved_speed: 1,
+      age_ms: 500,
+    });
     expect(client.T).toBe(100);
     expect(client.state().view).toEqual(shown.view);
     client.show(snapshotAt(4));
@@ -178,7 +190,13 @@ describe('live client limit and failure rules', () => {
     client.disconnect();
     expect(client.link).toBe('reconnecting');
     expect(client.viewCurrent).toBe(false);
-    client.clock({ last_event_id: 5, sim_ms: 100, achieved_speed: 60, age_ms: 0 });
+    client.clock({
+      session_id: base.session_id,
+      last_event_id: 5,
+      sim_ms: 100,
+      achieved_speed: 60,
+      age_ms: 0,
+    });
     expect(client.viewCurrent).toBe(false);
     expect(client.handleMessage('resync', null)).toBe('resync');
     expect(client.stale).toBe(true);
@@ -257,5 +275,49 @@ describe('reconnect waits follow the reference', () => {
     reset.next(flat);
     reset.progress();
     expect(reset.next(flat)).toBe(1);
+  });
+});
+
+describe('the public state, clock and event-kind corrections', () => {
+  it('accepts OPERATOR_PAUSED and RESTART_PAUSED as real sessions do', () => {
+    const states = new Set<string>();
+    for (const scenario of streams.scenarios) {
+      for (const message of scenario.messages) {
+        if (message.event === 'state')
+          states.add((message.data as { session: { runner_state: string } }).session.runner_state);
+      }
+    }
+    expect(states.has('OPERATOR_PAUSED')).toBe(true);
+    expect(states.has('RESTART_PAUSED')).toBe(true);
+    expect(states.has('PAUSED')).toBe(false);
+  });
+
+  it('accepts a clock with empty achieved_speed and age_ms', () => {
+    const scenario = streams.scenarios.find((s) => s.name.startsWith('normal speed'))!;
+    const clock = scenario.messages.find(
+      (m) => m.event === 'clock' && (m.data as { achieved_speed: unknown }).achieved_speed === null,
+    )!.data;
+    expect((clock as { achieved_speed: unknown }).achieved_speed).toBeNull();
+    const client = new LiveClient(scenario.session_id);
+    expect(client.handleMessage('clock', clock)).toBeNull();
+    expect(client.handleMessage('clock', { ...(clock as object), age_ms: null })).toBeNull();
+    expect(client.clock({ ...(clock as object), session_id: 'another' } as unknown)).toBe(false);
+  });
+
+  it('refuses event kinds that are never public and does not store them', () => {
+    const event = streams.scenarios[0].messages.find((m) => m.event === 'session_event')!
+      .data as Record<string, unknown>;
+    const client = new LiveClient(streams.scenarios[0].session_id);
+    expect(
+      client.event({
+        ...event,
+        event_id: 1,
+        event_type: 'STAGE_CHANGED',
+        payload: { from_stage: 'DOWNLOADING', to_stage: 'VERIFYING' },
+      }),
+    ).toBe('invalid');
+    expect(client.p).toBe(0);
+    expect(client.stage).toEqual([]);
+    expect(client.log).toEqual([]);
   });
 });

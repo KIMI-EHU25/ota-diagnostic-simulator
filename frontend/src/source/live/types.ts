@@ -3,12 +3,42 @@
  * Everything arriving over the wire is `unknown` until validate.ts accepts it.
  */
 
+export const RUNNER_STATES = [
+  'CREATED',
+  'RUNNING',
+  'OPERATOR_PAUSED',
+  'RESTART_PAUSED',
+  'FINISHED',
+  'CANCELLED',
+] as const;
+export type RunnerState = (typeof RUNNER_STATES)[number];
+
+export const EVENT_TYPES = [
+  'SESSION_CREATED',
+  'SESSION_STARTED',
+  'SESSION_PAUSED',
+  'SESSION_RESUMED',
+  'SPEED_CHANGED',
+  'RESTART_PAUSED',
+  'SESSION_FINISHED',
+  'SESSION_CANCELLED',
+  'RESOURCE_LIMIT',
+  'TELEMETRY_RECEIVED',
+  'FINDING_OPENED',
+  'FINDING_SUSPENDED',
+  'FINDING_RESUMED',
+  'FINDING_RECOVERED',
+  'FINDING_ENDED_UNRESOLVED',
+  'ASSESSMENT_CHANGED',
+] as const;
+export type EventType = (typeof EVENT_TYPES)[number];
+
 export type LinkState = 'live' | 'reconnecting';
 
 export interface LiveSession {
   id: string;
   event_numbering: 'public-1';
-  runner_state: 'CREATED' | 'RUNNING' | 'PAUSED' | 'FINISHED' | 'CANCELLED';
+  runner_state: RunnerState;
   sim_ms: number;
   achieved_speed: number | null;
   last_event_id: number;
@@ -37,7 +67,7 @@ export interface LiveEvent {
   session_id: string;
   event_id: number;
   sim_ms: number;
-  event_type: string;
+  event_type: EventType;
   schema_version: 1 | 2;
   payload: { [key: string]: unknown };
   sample: LiveSample | null;
@@ -45,10 +75,11 @@ export interface LiveEvent {
 }
 
 export interface ClockMessage {
+  session_id: string;
   last_event_id: number;
   sim_ms: number;
-  achieved_speed: number;
-  age_ms: number;
+  achieved_speed: number | null;
+  age_ms: number | null;
 }
 
 export type ChartPoint = readonly [

@@ -1,3 +1,4 @@
+import { EVENT_TYPES, RUNNER_STATES } from './types';
 import type { ClockMessage, LiveEvent, LiveSample, LiveSnapshot } from './types';
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -42,6 +43,7 @@ export function parseEvent(value: unknown): LiveEvent | null {
     !positive(value.event_id) ||
     !count(value.sim_ms) ||
     !text(value.event_type) ||
+    !(EVENT_TYPES as readonly string[]).includes(value.event_type) ||
     (value.schema_version !== 1 && value.schema_version !== 2) ||
     !record(value.payload)
   ) {
@@ -61,12 +63,11 @@ export function parseSnapshot(value: unknown): LiveSnapshot | null {
   if (!record(value)) return null;
   const session = value.session;
   if (!record(session)) return null;
-  const states = ['CREATED', 'RUNNING', 'PAUSED', 'FINISHED', 'CANCELLED'];
   if (
     !text(session.id) ||
     session.event_numbering !== 'public-1' ||
     typeof session.runner_state !== 'string' ||
-    !states.includes(session.runner_state) ||
+    !(RUNNER_STATES as readonly string[]).includes(session.runner_state) ||
     !count(session.sim_ms) ||
     (session.achieved_speed !== null && !num(session.achieved_speed)) ||
     !count(session.last_event_id) ||
@@ -87,10 +88,11 @@ export function parseSnapshot(value: unknown): LiveSnapshot | null {
 export function parseClock(value: unknown): ClockMessage | null {
   if (!record(value)) return null;
   if (
+    !text(value.session_id) ||
     !count(value.last_event_id) ||
     !count(value.sim_ms) ||
-    !num(value.achieved_speed) ||
-    !count(value.age_ms)
+    (value.achieved_speed !== null && !num(value.achieved_speed)) ||
+    (value.age_ms !== null && !count(value.age_ms))
   ) {
     return null;
   }

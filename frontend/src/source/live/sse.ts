@@ -43,6 +43,9 @@ export async function* readSse(body: ReadableStream<Uint8Array>): AsyncGenerator
       if (done) return;
     }
   } finally {
+    // A caller that stops reading must close the HTTP connection; releaseLock alone
+    // leaves the request open and a browser has only six connections.
+    await reader.cancel();
     reader.releaseLock();
   }
 }
