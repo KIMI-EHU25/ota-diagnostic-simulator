@@ -1,7 +1,6 @@
 import type { CSSProperties, ReactNode } from 'react';
 import type { FindingView, VehicleAtPosition } from '@/contracts';
 import type { SourceWords } from '@/source/words';
-import { RECORDED_WORDS } from '@/source/words';
 import type { Assessment, ConclusionKind, KeyRow } from '@/diagnosis';
 import {
   NO_CAUSE_NOTE,
@@ -43,7 +42,7 @@ interface MatrixTableProps {
   rulesOpen: boolean;
   onToggleRules: () => void;
   provenance: { policyVersion: string; policyHash: string; engineVersion: string } | null;
-  words?: SourceWords;
+  words: SourceWords;
 }
 
 type RowKey =
@@ -103,15 +102,11 @@ function keyMark(assessment: Assessment, row: RowKey): ReactNode {
   ) : null;
 }
 
-function NoReport({ words = RECORDED_WORDS }: { words?: SourceWords }) {
+function NoReport({ words }: { words: SourceWords }) {
   return <span className="muted">{words.noReport}</span>;
 }
 
-function renderOwner(
-  entry: VehicleEntry,
-  t0: number,
-  words: SourceWords = RECORDED_WORDS,
-): ReactNode {
+function renderOwner(entry: VehicleEntry, t0: number, words: SourceWords): ReactNode {
   const { assessment } = entry;
   if (!assessment.hasReport) return <NoReport words={words} />;
   const reading = assessment.ownerDisplay;
@@ -141,11 +136,7 @@ function renderOwner(
   );
 }
 
-function renderReceived(
-  entry: VehicleEntry,
-  t0: number,
-  words: SourceWords = RECORDED_WORDS,
-): ReactNode {
+function renderReceived(entry: VehicleEntry, t0: number, words: SourceWords): ReactNode {
   const { assessment } = entry;
   if (!assessment.hasReport) return <NoReport words={words} />;
   const reading = assessment.receivedProgress;
@@ -188,11 +179,7 @@ function renderReceived(
   );
 }
 
-function renderMoving(
-  entry: VehicleEntry,
-  t0: number,
-  words: SourceWords = RECORDED_WORDS,
-): ReactNode {
+function renderMoving(entry: VehicleEntry, t0: number, words: SourceWords): ReactNode {
   const { assessment } = entry;
   if (!assessment.hasReport) return <NoReport words={words} />;
   const reading = assessment.throughput;
@@ -225,11 +212,7 @@ function renderMoving(
   );
 }
 
-function renderAge(
-  entry: VehicleEntry,
-  t0: number,
-  words: SourceWords = RECORDED_WORDS,
-): ReactNode {
+function renderAge(entry: VehicleEntry, t0: number, words: SourceWords): ReactNode {
   const { assessment } = entry;
   const report = entry.vehicle.latest_report;
   if (!assessment.hasReport || !report) return <NoReport words={words} />;
@@ -255,11 +238,7 @@ function renderAge(
   );
 }
 
-function renderLast(
-  entry: VehicleEntry,
-  t0: number,
-  words: SourceWords = RECORDED_WORDS,
-): ReactNode {
+function renderLast(entry: VehicleEntry, t0: number, words: SourceWords): ReactNode {
   const { assessment } = entry;
   if (!assessment.hasReport) return <NoReport words={words} />;
   const reading = assessment.lastStage;
@@ -457,7 +436,7 @@ export function MatrixTable({
   rulesOpen,
   onToggleRules,
   provenance,
-  words = RECORDED_WORDS,
+  words,
 }: MatrixTableProps) {
   const simAt = (entry: VehicleEntry): number | null => {
     const at = vehiclePositionMs?.[entry.vehicle.vehicle.synthetic_code];
@@ -491,7 +470,11 @@ export function MatrixTable({
       )}${extraClass ? ` ${extraClass}` : ''}`}
     >
       {keyMark(entry.assessment, key)}
-      {content}
+      {vehiclePositionMs?.[entry.vehicle.vehicle.synthetic_code] === null ? (
+        <span className="muted">{words.downloadNotStarted}</span>
+      ) : (
+        content
+      )}
     </td>
   );
 
@@ -676,10 +659,10 @@ export function MatrixTable({
         >
           <caption className="vh">
             Comparison of {n} vehicles at engine result{' '}
-            {entries[0]?.vehicle.result
-              ? formatAt(entries[0].vehicle.result.sim_ms, t0SimMs)
-              : positionMs === null
-                ? 'the current position'
+            {positionMs === null
+              ? 'different vehicle times'
+              : entries[0]?.vehicle.result
+                ? formatAt(entries[0].vehicle.result.sim_ms, t0SimMs)
                 : `t = ${Math.round(positionMs / 1000)} s`}
             . Each row asks one question of every vehicle; cells follow the vehicle, not the column
             position.

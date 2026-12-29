@@ -52,7 +52,8 @@ function endedHeadline(entries: readonly VehicleEntry[]): string | null {
 export function buildHeadline(
   entries: readonly VehicleEntry[],
   ended: boolean,
-  comparisonTitle = 'Recorded comparison',
+  comparisonTitle: string,
+  sameClock = true,
 ): Headline {
   const count = entries.length;
   const samePackage =
@@ -61,9 +62,10 @@ export function buildHeadline(
       (entry) =>
         entry.vehicle.vehicle.package_size_bytes === entries[0].vehicle.vehicle.package_size_bytes,
     );
-  const subtitle = samePackage
-    ? 'Same package, same virtual clock. t counts from the start of each download.'
-    : 'Each vehicle is shown from its own delivered reports. t counts from the start of each download.';
+  const subtitle =
+    samePackage && sameClock
+      ? 'Same package, same virtual clock. t counts from the start of each download.'
+      : 'Each vehicle is shown from its own delivered reports. t counts from the start of each download.';
 
   if (count === 0) return { title: comparisonTitle, subtitle };
 

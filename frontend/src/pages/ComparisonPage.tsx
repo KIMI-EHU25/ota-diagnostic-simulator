@@ -6,6 +6,7 @@ import { TransportDock } from '@/components/TransportDock';
 import { CommandResults } from '@/components/CommandResults';
 import { formatAt } from '@/format';
 import { buildHeadline } from './headline';
+import { commandResultOf, repeatCommand } from './commands';
 
 function permutationsOf(count: number): number[][] {
   if (count <= 0) return [[]];
@@ -39,18 +40,28 @@ export function ComparisonPage({ source }: { source: ComparisonSource }) {
   const words = state.words;
   const hasData = state.vehicles.length > 0;
   const origin = state.timeOriginSimMs;
-  const timingKnown = origin !== null && state.positionMs !== null;
+  const timedVehicleCount = state.vehicles.filter((vehicle) => {
+    const at = state.vehiclePositionMs[vehicle.vehicle.synthetic_code];
+    return at !== null && at !== undefined;
+  }).length;
+  const timingKnown = origin !== null && timedVehicleCount > 0;
   const positionSimMs =
     origin !== null && state.positionMs !== null ? origin + state.positionMs : null;
 
   const allEntries = useMemo<VehicleEntry[]>(() => {
     if (origin === null) return [];
-    return state.vehicles.flatMap((vehicle) => {
+    return state.vehicles.map((vehicle) => {
       const vehiclePosition = state.vehiclePositionMs[vehicle.vehicle.synthetic_code];
-      if (vehiclePosition === null || vehiclePosition === undefined) return [];
-      return [{ vehicle, assessment: assessVehicle(vehicle, origin + vehiclePosition, origin) }];
+      return {
+        vehicle,
+        assessment: assessVehicle(vehicle, origin + (vehiclePosition ?? 0), origin),
+      };
     });
   }, [state.vehicles, state.vehiclePositionMs, origin]);
+  const timedEntries = allEntries.filter((entry) => {
+    const at = state.vehiclePositionMs[entry.vehicle.vehicle.synthetic_code];
+    return at !== null && at !== undefined;
+  });
 
   const permutations = useMemo(() => permutationsOf(allEntries.length), [allEntries.length]);
   const currentOrder = permutations[orderIndex % permutations.length] ?? [];
@@ -61,7 +72,12 @@ export function ComparisonPage({ source }: { source: ComparisonSource }) {
     permutations.length > 1
       ? `${(orderIndex % permutations.length) + 1} of ${permutations.length}`
       : null;
-  const headline = buildHeadline(entries, state.ended, words.comparisonTitle);
+  const headline = buildHeadline(
+    timedEntries,
+    state.ended,
+    words.comparisonTitle,
+    state.positionMs !== null,
+  );
   const resultSimMs = allEntries[0]?.vehicle.result?.sim_ms ?? null;
   const playback = state.ended ? 'ended' : state.paused ? 'paused' : 'playing';
   const linkWord =
@@ -76,8 +92,8 @@ export function ComparisonPage({ source }: { source: ComparisonSource }) {
             : null;
 
   async function run(action: () => ReturnType<ComparisonSource['play']>): Promise<void> {
-    const result = await action();
-    if (Array.isArray(result)) setCommandResults(result);
+    const result = commandResultOf(await action());
+    if (result !== null) setCommandResults(result);
   }
 
   const actions = {
@@ -188,31 +204,29 @@ export function ComparisonPage({ source }: { source: ComparisonSource }) {
                   <h1>{headline.title}</h1>
                   <p className="sub">
                     {headline.subtitle}
-                    {resultSimMs !== null && (
+                    {resultSimMs !== null && state.positionMs !== null && (
                       <> Engine result at {formatAt(resultSimMs, origin)}.</>
                     )}
                   </p>
                 </div>
-                {allEntries.length === state.vehicles.length && (
-                  <MatrixTable
-                    entries={entries}
-                    positionMs={state.positionMs}
-                    vehiclePositionMs={state.vehiclePositionMs}
-                    axisMaxMs={state.axisMaxMs}
-                    t0SimMs={origin}
-                    rulesOpen={rulesOpen}
-                    onToggleRules={() => setRulesOpen((value) => !value)}
-                    provenance={state.provenance}
-                    words={words}
-                  />
-                )}
+                <MatrixTable
+                  entries={entries}
+                  positionMs={state.positionMs}
+                  vehiclePositionMs={state.vehiclePositionMs}
+                  axisMaxMs={state.axisMaxMs}
+                  t0SimMs={origin}
+                  rulesOpen={rulesOpen}
+                  onToggleRules={() => setRulesOpen((value) => !value)}
+                  provenance={state.provenance}
+                  words={words}
+                />
               </>
             )}
             {commandResults !== null && (
               <CommandResults
                 results={commandResults}
                 vehicleSessionIds={state.vehicleSessionIds}
-                onRepeat={() => void run(() => source.retry())}
+                onRepeat={() => void run(() => repeatCommand(source))}
               />
             )}
             <TransportDock

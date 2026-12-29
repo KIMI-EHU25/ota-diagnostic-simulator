@@ -1,5 +1,4 @@
 import type { SourceState } from '@/source';
-import { RECORDED_WORDS } from '@/source/words';
 import { formatT } from '@/format';
 
 export interface DockActions {
@@ -30,7 +29,7 @@ export function TransportDock({ state, actions, canChangeOrder, orderLabel }: Tr
   const canPause = ready && !state.paused && !state.ended;
   const canSpeed = ready && !state.ended && state.capabilities.speeds.length > 0;
   const canSeek = ready && state.capabilities.seek;
-  const words = state.words ?? RECORDED_WORDS;
+  const words = state.words;
   const statusName = state.ended
     ? words.endedWord
     : state.paused

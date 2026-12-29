@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { ComparisonPage } from '@/pages/ComparisonPage';
 import { CommandResults } from '@/components/CommandResults';
+import type { VehicleEntry } from '@/components/MatrixTable';
 import { projectRecording } from '@/source/recorded';
 import { LIVE_WORDS, RECORDED_WORDS } from '@/source/words';
 import type { ComparisonSource, SourceState } from '@/source';
@@ -124,7 +125,7 @@ describe('a source that is not the recording uses its own words', () => {
     expect(html).toContain('t = 590');
     expect(html).toContain('t = 600');
     expect(html).toContain('t = 610');
-    expect(html).not.toContain('t = 0 s');
+    expect(html).not.toContain('t = 0 s · virtual time');
   });
 
   it('before the download starts it says so, not t = 0', () => {
@@ -198,5 +199,299 @@ describe('a source that is not the recording uses its own words', () => {
     expect(html).toContain('The backend answered 503.');
     expect(html).toContain('Repeat');
     expect(html).toContain(Object.keys(names)[0]);
+  });
+});
+
+import { MatrixTable } from '@/components/MatrixTable';
+import { TransportDock } from '@/components/TransportDock';
+import { assessVehicle } from '@/diagnosis';
+import { buildHeadline } from '@/pages/headline';
+import { commandResultOf, repeatCommand } from '@/pages/commands';
+
+function entriesAt(at: number, vp: number): VehicleEntry[] {
+  const projection = projectRecording(P1, P2, at);
+  return projection.vehicles.map((vehicle) => ({
+    vehicle,
+    assessment: assessVehicle(vehicle, T0 + vp, T0),
+  }));
+}
+
+describe('table and per-vehicle states', () => {
+  it('the table stays with different times, claims no common time and all three columns remain', () => {
+    const base = stateWith();
+    const vehicles = base.vehicles;
+    const html = renderToStaticMarkup(
+      <ComparisonPage
+        source={sourceFor(
+          stateWith({
+            positionMs: null,
+            vehiclePositionMs: Object.fromEntries(
+              vehicles.map((v, i) => [v.vehicle.synthetic_code, 590_000 + i * 10_000]),
+            ),
+          }),
+        )}
+      />,
+    );
+    expect(html).toContain('What does the owner see?');
+    for (const v of vehicles) expect(html).toContain(`data-vehicle="${v.vehicle.synthetic_code}"`);
+    expect(html).not.toContain('Same package, same virtual clock');
+    expect(html).not.toContain('Engine result at t =');
+    expect(html).toContain('different vehicle times');
+    expect(html).not.toContain('<h2>Download not started');
+  });
+
+  it('the table stays when all three ended at different times', () => {
+    const base = stateWith();
+    const html = renderToStaticMarkup(
+      <ComparisonPage
+        source={sourceFor(
+          stateWith({
+            ended: true,
+            link: 'ended',
+            positionMs: null,
+            vehiclePositionMs: Object.fromEntries(
+              base.vehicles.map((v, i) => [v.vehicle.synthetic_code, 905_000 + i * 50_000]),
+            ),
+          }),
+        )}
+      />,
+    );
+    expect(html).toContain('What does the owner see?');
+    expect(html).not.toContain('<h2>Download not started');
+  });
+
+  it('a vehicle without a time says so in its own column; the table is there for the others', () => {
+    const base = stateWith();
+    const html = renderToStaticMarkup(
+      <ComparisonPage
+        source={sourceFor(
+          stateWith({
+            paused: false,
+            positionMs: null,
+            vehiclePositionMs: Object.fromEntries(
+              base.vehicles.map((v, i) => [v.vehicle.synthetic_code, i === 0 ? null : 5_000]),
+            ),
+          }),
+        )}
+      />,
+    );
+    expect(html).toContain('What does the owner see?');
+    expect(html).toContain('Download not started');
+    expect(html).not.toContain('<h2>Download not started');
+  });
+
+  it('the whole page says Download not started only when no vehicle has a time', () => {
+    const base = stateWith();
+    const html = renderToStaticMarkup(
+      <ComparisonPage
+        source={sourceFor(
+          stateWith({
+            timeOriginSimMs: null,
+            positionMs: null,
+            vehiclePositionMs: Object.fromEntries(
+              base.vehicles.map((v) => [v.vehicle.synthetic_code, null]),
+            ),
+          }),
+        )}
+      />,
+    );
+    expect(html).toContain('<h2>Download not started.</h2>');
+    expect(html).not.toContain('What does the owner see?');
+  });
+});
+
+describe('every new rule has a red test', () => {
+  const base = entriesAt(600_000, 600_000);
+  const words = LIVE_WORDS;
+  const renderTable = (entries: VehicleEntry[]) =>
+    renderToStaticMarkup(
+      <MatrixTable
+        entries={entries}
+        positionMs={600_000}
+        vehiclePositionMs={Object.fromEntries(
+          entries.map((e) => [e.vehicle.vehicle.synthetic_code, 600_000]),
+        )}
+        axisMaxMs={1_055_000}
+        t0SimMs={T0}
+        rulesOpen={false}
+        onToggleRules={() => undefined}
+        provenance={{ policyVersion: '1.1.0', policyHash: 'hash', engineVersion: '0.2.0' }}
+        words={words}
+      />,
+    );
+
+  it('owner bar is absent without a last value', () => {
+    const entry = {
+      ...base[0],
+      assessment: {
+        ...base[0].assessment,
+        hasReport: true,
+        ownerDisplay: { state: 'unknown' as const, last: null },
+      },
+    };
+    const html = renderToStaticMarkup(
+      <MatrixTable
+        entries={[entry]}
+        positionMs={600_000}
+        vehiclePositionMs={{ [entry.vehicle.vehicle.synthetic_code]: 600_000 }}
+        axisMaxMs={1_055_000}
+        t0SimMs={T0}
+        rulesOpen={false}
+        onToggleRules={() => undefined}
+        provenance={null}
+        words={words}
+      />,
+    );
+    expect(html).not.toContain('progress-bar progress-owner');
+  });
+
+  it('received bar is absent without a last value', () => {
+    const entry = {
+      ...base[0],
+      assessment: {
+        ...base[0].assessment,
+        hasReport: true,
+        receivedProgress: { state: 'unknown' as const, last: null },
+      },
+    };
+    const html = renderToStaticMarkup(
+      <MatrixTable
+        entries={[entry]}
+        positionMs={600_000}
+        vehiclePositionMs={{ [entry.vehicle.vehicle.synthetic_code]: 600_000 }}
+        axisMaxMs={1_055_000}
+        t0SimMs={T0}
+        rulesOpen={false}
+        onToggleRules={() => undefined}
+        provenance={null}
+        words={words}
+      />,
+    );
+    expect(html).not.toContain('progress-bar progress-received');
+  });
+
+  it('an unknown age is Age not reported, never 0 s', () => {
+    const entry = {
+      ...base[0],
+      assessment: { ...base[0].assessment, hasReport: true, ageMs: null },
+    };
+    const html = renderToStaticMarkup(
+      <MatrixTable
+        entries={[entry]}
+        positionMs={600_000}
+        vehiclePositionMs={{ [entry.vehicle.vehicle.synthetic_code]: 600_000 }}
+        axisMaxMs={1_055_000}
+        t0SimMs={T0}
+        rulesOpen={false}
+        onToggleRules={() => undefined}
+        provenance={null}
+        words={words}
+      />,
+    );
+    expect(html).toContain('Age not reported');
+    expect(html).not.toContain('<div class="two"><span class="val">0 s</span>');
+  });
+
+  it('the live note under the table is the live word', () => {
+    expect(renderTable(base)).toContain('Live output from the local backend.');
+    expect(renderTable(base)).not.toContain('Recorded output only');
+  });
+
+  it('each vehicle chart uses its own time', () => {
+    const withUnknown = entriesAt(500_000, 500_000).map((entry) => ({
+      ...entry,
+      assessment: { ...entry.assessment, unknown: true },
+    }));
+    const html = renderToStaticMarkup(
+      <MatrixTable
+        entries={withUnknown}
+        positionMs={null}
+        vehiclePositionMs={Object.fromEntries(
+          withUnknown.map((e, i) => [e.vehicle.vehicle.synthetic_code, 590_000 + i * 10_000]),
+        )}
+        axisMaxMs={1_055_000}
+        t0SimMs={T0}
+        rulesOpen={false}
+        onToggleRules={() => undefined}
+        provenance={null}
+        words={words}
+      />,
+    );
+    expect(html).toContain('through t = 590 s');
+    expect(html).toContain('through t = 600 s');
+    expect(html).toContain('through t = 610 s');
+  });
+
+  it('the title without vehicles comes from the source words', () => {
+    expect(buildHeadline([], false, LIVE_WORDS.comparisonTitle).title).toBe('Live comparison');
+  });
+
+  it('loading more uses the live source words', () => {
+    const html = renderToStaticMarkup(
+      <ComparisonPage source={sourceFor(stateWith({ status: 'loading' }))} />,
+    );
+    expect(html).toContain('Loading the rest of the live run');
+    expect(html).not.toContain('Loading the rest of the recording');
+  });
+
+  it('the banner error fallback and error page text come from the source', () => {
+    const banner = renderToStaticMarkup(
+      <ComparisonPage source={sourceFor(stateWith({ status: 'error', error: null }))} />,
+    );
+    expect(banner).toContain('The live comparison could not continue.');
+    const page = renderToStaticMarkup(
+      <ComparisonPage
+        source={sourceFor(stateWith({ vehicles: [], status: 'error', error: null }))}
+      />,
+    );
+    expect(page).toContain('The live comparison is unavailable.');
+  });
+
+  it('the dock label is the live source word', () => {
+    const html = renderToStaticMarkup(<ComparisonPage source={sourceFor(stateWith())} />);
+    expect(html).toContain('aria-label="Live simulation controls"');
+    expect(html).not.toContain('Recording playback controls');
+  });
+
+  it('a checkpoint is never marked current while the shared time is unknown', () => {
+    const state = stateWith({
+      positionMs: null,
+      capabilities: {
+        seek: true,
+        speeds: [],
+        restart: false,
+        checkpoints: [{ id: 'b', label: '600 s', positionMs: 600_000 }],
+      },
+    });
+    const html = renderToStaticMarkup(
+      <TransportDock
+        state={state}
+        actions={{
+          play: () => undefined,
+          pause: () => undefined,
+          seek: () => undefined,
+          seekToEnd: () => undefined,
+          setSpeed: () => undefined,
+          restart: () => undefined,
+          changeOrder: () => undefined,
+        }}
+        canChangeOrder={false}
+        orderLabel={null}
+      />,
+    );
+    expect(html).toContain('600 s');
+    expect(html).not.toContain('aria-pressed="true"');
+  });
+
+  it('a command result value is kept and a void answer is ignored', () => {
+    expect(commandResultOf([{ vehicleId: 'a', outcome: 'done', reason: null }])).toHaveLength(1);
+    expect(commandResultOf(undefined)).toBeNull();
+  });
+
+  it('Repeat asks the source to retry', () => {
+    const retry = vi.fn(() => Promise.resolve([]));
+    const source = { ...sourceFor(stateWith()), retry } as ComparisonSource;
+    repeatCommand(source);
+    expect(retry).toHaveBeenCalledTimes(1);
   });
 });

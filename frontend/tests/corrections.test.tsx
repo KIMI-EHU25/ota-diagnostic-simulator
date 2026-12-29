@@ -224,6 +224,7 @@ describe('the age and evaluation time come from the engine result shown', () => 
           rulesOpen
           onToggleRules={() => undefined}
           provenance={null}
+          words={RECORDED_WORDS}
         />,
       ),
     );
@@ -258,6 +259,7 @@ describe('a positive assessment does not promise normal operation', () => {
           rulesOpen
           onToggleRules={() => undefined}
           provenance={null}
+          words={RECORDED_WORDS}
         />,
       ),
     );

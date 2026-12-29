@@ -244,7 +244,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
       vehiclePositionMs,
       vehicleSessionIds,
       link: linkOf(),
-      timeOriginSimMs: reads[0]?.originSimMs ?? null,
+      timeOriginSimMs: reads.find((read) => read.originSimMs !== null)?.originSimMs ?? null,
       paused: paused || ended,
       ended,
       speed,

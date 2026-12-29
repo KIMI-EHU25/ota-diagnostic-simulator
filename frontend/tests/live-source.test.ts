@@ -169,6 +169,9 @@ describe('createLiveSource at the common stop', () => {
       ),
     );
     expect(state.vehicles.map((v) => v.vehicle.synthetic_code)).not.toContain('A');
+    expect(state.vehicleSessionIds).toEqual(
+      Object.fromEntries(state.vehicles.map((v, i) => [v.vehicle.synthetic_code, ids[i]])),
+    );
     const [a, b, c] = state.vehicles;
     expect(a.latest_report).toMatchObject({
       displayed_progress_pct: '50',
