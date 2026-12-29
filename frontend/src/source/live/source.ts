@@ -91,7 +91,12 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
   const listeners = new Set<() => void>();
   let runAbort = new AbortController();
   let disposed = false;
-  const diagErrors = new Map<string, 'not-found' | 'unreachable' | 'failed'>();
+  const diagErrors = new Map<
+    string,
+    { kind: 'not-found' | 'unreachable' | 'failed'; message: string }
+  >();
+  const autoWait = new RetryWait();
+  let usedSessionIds = false;
   const wakes = new Map<string, () => void>();
   let autoTimer: ReturnType<typeof setTimeout> | null = null;
   let state: SourceState = emptyState(chosenSpeed);
@@ -125,7 +130,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     autoTimer = setTimeout(() => {
       autoTimer = null;
       if (!disposed) void retry();
-    }, 1500);
+    }, autoWait.next() * 1000);
   }
 
   async function diagnostics(client: LiveClient): Promise<boolean> {
@@ -135,7 +140,11 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
         signal: runAbort.signal,
       });
       if (!response.ok) {
-        diagErrors.set(client.sessionId, response.status === 404 ? 'not-found' : 'failed');
+        const message = await serverWords(response);
+        diagErrors.set(client.sessionId, {
+          kind: response.status === 404 ? 'not-found' : 'failed',
+          message: `The backend answered ${response.status}: ${message}`,
+        });
         return false;
       }
       const body = await readJson(response);
@@ -143,11 +152,15 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
       if (ok) {
         diagErrors.delete(client.sessionId);
         clearAuto();
+        autoWait.progress();
         if (state.error !== null) state = { ...state, error: null };
       }
       return ok;
     } catch {
-      diagErrors.set(client.sessionId, 'unreachable');
+      diagErrors.set(client.sessionId, {
+        kind: 'unreachable',
+        message: 'The backend could not be reached. Trying again.',
+      });
       return false;
     }
   }
@@ -197,9 +210,10 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     }
     const allThree = reads.length === clients.length && clients.length === 3;
     const times = reads.map((read) => read.positionMs);
-    const shared = allThree && times.every((value) => value === times[0]) ? times[0] : null;
+    const shared =
+      allThree && times[0] !== null && times.every((value) => value === times[0]) ? times[0] : null;
     const vehicles: VehicleAtPosition[] = reads.map((read) => read.vehicle);
-    const vehiclePositionMs: Record<string, number> = {};
+    const vehiclePositionMs: Record<string, number | null> = {};
     for (const read of reads)
       vehiclePositionMs[read.vehicle.vehicle.synthetic_code] = read.positionMs;
     const views = clients
@@ -223,7 +237,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
       paused: paused || ended,
       ended,
       speed,
-      axisMaxMs: times.length > 0 ? Math.max(...times) : 0,
+      axisMaxMs: Math.max(0, ...times.filter((value): value is number => value !== null)),
       vehicles,
       provenance:
         first === undefined
@@ -274,7 +288,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
           const reason = await serverWords(response);
           await diagnostics(client);
           publish();
-          failed.add(client.sessionId);
+          if (response.status === 503) failed.add(client.sessionId);
           return outcome(
             client.sessionId,
             response.status === 503 ? 'not-confirmed' : 'refused',
@@ -330,14 +344,14 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     await readAll();
     const missing = clients.find((client) => client.view === null);
     if (missing !== undefined) {
-      const kind = diagErrors.get(missing.sessionId);
+      const info = diagErrors.get(missing.sessionId);
       const error =
-        kind === 'not-found'
+        info?.kind === 'not-found'
           ? 'This run does not exist on this backend.'
-          : 'The backend could not be reached. Trying again.';
+          : `${info?.message ?? 'The backend could not be reached. Trying again.'} Trying again.`;
       state = { ...state, status: 'error', error, link: 'none' };
       emit();
-      if (kind === 'unreachable') scheduleAuto();
+      if (info?.kind !== 'not-found') scheduleAuto();
       return [];
     }
     publish();
@@ -376,8 +390,13 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     }
     if (!response.ok) {
       const reason = await serverWords(response);
-      state = { ...state, status: 'error', error: reason };
+      state = {
+        ...state,
+        status: 'error',
+        error: `The backend answered ${response.status}: ${reason}`,
+      };
       emit();
+      if (response.status >= 500) scheduleAuto();
       return [];
     }
     let body: unknown;
@@ -512,15 +531,18 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     );
   }
 
-  function command(
+  async function command(
     kind: 'play' | 'pause' | 'seekToEnd' | 'setSpeed',
     speed?: number,
     targets?: LiveClient[],
   ): Promise<CommandResult> {
     if (clients.length === 0) {
-      return kind === 'play' ? startComparison() : Promise.resolve([]);
+      return kind === 'play' ? startComparison() : [];
     }
     lastFailed = null;
+    if (clients.some((client) => client.stale || client.view === null)) {
+      await readAll();
+    }
     if (kind === 'setSpeed') {
       const value = speed ?? state.speed;
       if (!(LIVE_SPEEDS as readonly number[]).includes(value)) {
@@ -550,6 +572,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     const pre = new Map<string, VehicleCommandResult>();
     const eligible: LiveClient[] = [];
     for (const client of clients) {
+      if (targets !== undefined && !targets.includes(client)) continue;
       const runner = client.view?.session.runner_state;
       if (runner === undefined) {
         pre.set(client.sessionId, outcome(client.sessionId, 'refused', 'does not run'));
@@ -623,11 +646,9 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
       state = emptyState(chosenSpeed);
       emit();
     }
-    creating = (
-      options.sessionIds !== undefined && clients.length === 0
-        ? openKnown(options.sessionIds)
-        : create()
-    ).finally(() => {
+    const openAddress = options.sessionIds !== undefined && !usedSessionIds;
+    if (openAddress) usedSessionIds = true;
+    creating = (openAddress ? openKnown(options.sessionIds ?? []) : create()).finally(() => {
       creating = null;
     });
     return creating;
@@ -657,7 +678,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     return (async () => {
       await readAll();
       if (clients.some((client) => client.view === null)) {
-        if ([...diagErrors.values()].includes('unreachable')) scheduleAuto();
+        if (diagErrors.size > 0) scheduleAuto();
         return clients.map((client) =>
           outcome(client.sessionId, 'not-confirmed', 'The backend could not be reached.'),
         );

@@ -36,7 +36,11 @@ function segmentsOf(reports: readonly RecordedReport[]): RecordedReport[][] {
   const segments: RecordedReport[][] = [];
   let previous: RecordedReport | null = null;
   for (const report of reports) {
-    const continues = previous !== null && report.source_sequence === previous.source_sequence + 1;
+    const continues =
+      previous !== null &&
+      report.source_sequence !== null &&
+      previous.source_sequence !== null &&
+      report.source_sequence === previous.source_sequence + 1;
     if (!continues) segments.push([]);
     segments[segments.length - 1].push(report);
     previous = report;
@@ -65,10 +69,16 @@ function alternativeText(
       `No report arrived after ${formatAt(last.source_sim_ms, t0SimMs)}; the state is unknown through ${formatAt(currentSimMs, t0SimMs)} (hatched).`,
     );
   }
-  const gap = reports.find(
-    (report, index) =>
-      index > 0 && report.source_sequence !== reports[index - 1].source_sequence + 1,
-  );
+  const gap = reports.find((report, index) => {
+    const previous = reports[index - 1];
+    return (
+      index > 0 &&
+      previous !== undefined &&
+      report.source_sequence !== null &&
+      previous.source_sequence !== null &&
+      report.source_sequence !== previous.source_sequence + 1
+    );
+  });
   if (gap) parts.push('The line is broken where reports are missing.');
   return parts.join(' ');
 }

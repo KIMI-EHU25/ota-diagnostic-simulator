@@ -91,6 +91,14 @@ const CHECK_REASONS = [
 const CLASSIFICATIONS = ['OBSERVED_SYMPTOM', 'POSSIBLE_CONTRIBUTOR', 'OBSERVABILITY_GAP'] as const;
 const SEVERITIES = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'INFO'] as const;
 const FINDING_STATUSES = ['OPEN', 'SUSPENDED', 'RESOLVED', 'ENDED_UNRESOLVED'] as const;
+const FINDING_CODES = [
+  'TELEMETRY_STALE',
+  'DOWNLOAD_STALLED',
+  'NETWORK_THROUGHPUT_LOW',
+  'PROGRESS_REPORTING_MISMATCH',
+  'EXCESSIVE_RETRIES',
+  'VERIFICATION_FAILED',
+] as const;
 const RESOLUTIONS = ['RECOVERED', 'ENDED_UNRESOLVED'] as const;
 const PHASES = [
   'FINDING_OPENED',
@@ -200,7 +208,7 @@ function findingList(value: unknown, path: string): FindingView[] {
     const f = rec(item, `${path}[${index}]`);
     return {
       occurrence_id: str(f.occurrence_id, `${path}[${index}].occurrence_id`),
-      code: str(f.code, `${path}[${index}].code`),
+      code: oneOf(f.code, FINDING_CODES, `${path}[${index}].code`),
       scope: str(f.scope, `${path}[${index}].scope`),
       classification: oneOf(f.classification, CLASSIFICATIONS, `${path}[${index}].classification`),
       severity: oneOf(f.severity, SEVERITIES, `${path}[${index}].severity`),
@@ -282,7 +290,7 @@ function sampleReport(sample: LiveSample, code: string): RecordedReport {
 export interface LiveVehicleRead {
   vehicle: VehicleAtPosition;
   originSimMs: number | null;
-  positionMs: number;
+  positionMs: number | null;
 }
 
 /** Read one snapshot + the client's samples into the page's vehicle shape. */
@@ -330,8 +338,11 @@ export function readLiveVehicle(snapshot: LiveSnapshot, client: LiveClient): Liv
     return undefined;
   };
   const packageKnown = known(packageSize);
-  const packageBytes =
-    typeof packageKnown === 'number' ? integer(packageKnown, 'readings.package_size_bytes') : 0;
+  const packageBytes: number | null =
+    typeof packageKnown === 'number' ? integer(packageKnown, 'readings.package_size_bytes') : null;
+  if (hasReport && packageBytes === null) {
+    throw new MissingField('The snapshot is missing readings.package_size_bytes.');
+  }
   const stageValue = hasReport
     ? oneOf(shown(stage, 'readings.stage'), STAGES, 'readings.stage')
     : null;
@@ -339,16 +350,15 @@ export function readLiveVehicle(snapshot: LiveSnapshot, client: LiveClient): Liv
   if (hasReport && lastSource !== null && lastDelivered !== null && stageValue !== null) {
     latestReport = {
       synthetic_code: code,
-      source_sequence:
-        lastSample !== null ? lastSample.source_sequence : (null as unknown as number),
+      source_sequence: lastSample !== null ? lastSample.source_sequence : null,
       source_sim_ms: lastSource,
       delivered_sim_ms: lastDelivered,
-      heartbeat: lastSample !== null ? lastSample.heartbeat : (null as unknown as boolean),
+      heartbeat: lastSample !== null ? lastSample.heartbeat : null,
       terminal_report:
         stageValue === 'COMPLETED' || stageValue === 'FAILED' || stageValue === 'CANCELLED',
       reported_stage: stageValue,
       retained_bytes: shownInteger(retained, 'readings.retained_bytes'),
-      package_size_bytes: packageBytes,
+      package_size_bytes: packageBytes ?? 0,
       displayed_progress_pct: shownString(owner, 'readings.owner_display_pct'),
       throughput_mbps: shownString(throughput, 'readings.throughput_mbps'),
       connected: shownBool(connected, 'readings.connected'),
@@ -363,7 +373,7 @@ export function readLiveVehicle(snapshot: LiveSnapshot, client: LiveClient): Liv
       failure_code:
         lastSample !== null && typeof lastSample.failure_code === 'string'
           ? lastSample.failure_code
-          : (null as unknown as string),
+          : null,
     } as RecordedReport;
   }
 
@@ -413,5 +423,9 @@ export function readLiveVehicle(snapshot: LiveSnapshot, client: LiveClient): Liv
     findings,
     observed_outcome: observed,
   };
-  return { vehicle, originSimMs: origin, positionMs: Math.max(0, simMs - (origin ?? 0)) };
+  return {
+    vehicle,
+    originSimMs: origin,
+    positionMs: origin === null ? null : Math.max(0, simMs - origin),
+  };
 }

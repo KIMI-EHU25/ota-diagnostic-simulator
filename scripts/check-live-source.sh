@@ -19,9 +19,10 @@ with socket.socket() as s:
 PY
 )"
     BASE="http://127.0.0.1:${PORT}/api/v1"
-    .venv/bin/python -m uvicorn ota_sim.api.app:app --host 127.0.0.1 --port "$PORT" >/tmp/ota-live-source-real.log 2>&1 &
+    LOG="$(mktemp)"
+    .venv/bin/python -m uvicorn ota_sim.api.app:app --host 127.0.0.1 --port "$PORT" >"$LOG" 2>&1 &
     PID=$!
-    trap "kill $PID 2>/dev/null || true" EXIT
+    trap "kill $PID 2>/dev/null || true; rm -f $LOG" EXIT
     for _ in $(seq 1 150); do
         if curl -sf "$BASE/health/ready" >/dev/null; then break; fi
         sleep 0.1

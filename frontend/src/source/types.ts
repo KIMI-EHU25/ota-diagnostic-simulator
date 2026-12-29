@@ -48,7 +48,7 @@ export interface SourceState {
   /** The shared position; null while the vehicles are at different virtual times. */
   positionMs: number | null;
   /** Virtual time of each vehicle, keyed by synthetic code (same as positionMs for the recording). */
-  vehiclePositionMs: Readonly<Record<SyntheticVehicleCode, number>>;
+  vehiclePositionMs: Readonly<Record<SyntheticVehicleCode, number | null>>;
   /** Whether the link is live. Independent of the age of a vehicle's reports. */
   link: SourceLink;
   /** Engine simulation ms at which t = 0 starts. */

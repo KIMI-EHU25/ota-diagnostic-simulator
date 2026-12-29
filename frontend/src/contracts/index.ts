@@ -106,15 +106,15 @@ export interface VehicleView {
   profile: string;
   starting_version: string;
   target_version: string;
-  package_size_bytes: number;
+  package_size_bytes: number | null;
 }
 
 /** The delivered-report columns of the technician telemetry view. */
 export interface TelemetrySampleView {
-  source_sequence: number;
+  source_sequence: number | null;
   source_sim_ms: number;
   delivered_sim_ms: number;
-  heartbeat: boolean;
+  heartbeat: boolean | null;
   terminal_report: boolean;
   reported_stage: string;
   retained_bytes: number;

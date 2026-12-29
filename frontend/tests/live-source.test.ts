@@ -69,6 +69,8 @@ function world(
     onStream?: (id: string, signal: AbortSignal | undefined) => void;
     streamResponses?: Record<string, Response[]>;
     speedResponses?: Record<string, Response[]>;
+    pauseResponses?: Record<string, Response[]>;
+    resumeResponses?: Record<string, Response[]>;
   } = {},
 ) {
   const calls: string[] = [];
@@ -82,6 +84,12 @@ function world(
   );
   const streamResponses: Record<string, Response[]> = Object.fromEntries(
     Object.entries(options.streamResponses ?? {}).map(([k, v]) => [k, [...v]]),
+  );
+  const pauseResponses: Record<string, Response[]> = Object.fromEntries(
+    Object.entries(options.pauseResponses ?? {}).map(([k, v]) => [k, [...v]]),
+  );
+  const resumeResponses: Record<string, Response[]> = Object.fromEntries(
+    Object.entries(options.resumeResponses ?? {}).map(([k, v]) => [k, [...v]]),
   );
   const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
@@ -99,6 +107,12 @@ function world(
       started[id] += 1;
       return startResponses[id]?.shift() ?? new Response(null, { status: 200 });
     }
+    const pause = /^\/sessions\/([^/]+)\/pause$/.exec(path);
+    if (method === 'POST' && pause !== null)
+      return pauseResponses[pause[1]]?.shift() ?? new Response(null, { status: 200 });
+    const resume = /^\/sessions\/([^/]+)\/resume$/.exec(path);
+    if (method === 'POST' && resume !== null)
+      return resumeResponses[resume[1]]?.shift() ?? new Response(null, { status: 200 });
     if (method === 'GET' && /^\/sessions\/[^/]+\/diagnostics$/.test(path)) {
       const id = path.split('/')[2];
       const index = ids.indexOf(id);
@@ -443,7 +457,12 @@ describe('corrections', () => {
     expect(source.getState().error).toBeNull();
     expect(source.getState().vehicles.every((v) => v.latest_report === null)).toBe(true);
     expect(source.getState().vehicles.every((v) => v.result === null)).toBe(true);
+    expect(source.getState().vehicles.every((v) => v.vehicle.package_size_bytes === null)).toBe(
+      true,
+    );
     expect(source.getState().timeOriginSimMs).toBeNull();
+    expect(source.getState().positionMs).toBeNull();
+    expect(Object.values(source.getState().vehiclePositionMs).every((p) => p === null)).toBe(true);
     source.dispose();
   });
 
@@ -640,6 +659,120 @@ describe('a new command replaces the waiting repeat', () => {
     const again = await source.retry();
     expect(again.map((r) => r.outcome)).toEqual(['done', 'done', 'done']);
     expect(w.patchBodies).toEqual([]);
+    source.dispose();
+  });
+});
+
+describe('corrections', () => {
+  const clone = <T>(value: T): T => structuredClone(value);
+  const running = barrier.map((snapshot) => {
+    const copy = clone(snapshot);
+    (copy.session as Record<string, unknown>).runner_state = 'RUNNING';
+    return copy;
+  });
+  const restarting = barrier.map((snapshot) => {
+    const copy = clone(snapshot);
+    (copy.session as Record<string, unknown>).runner_state = 'RESTART_PAUSED';
+    return copy;
+  });
+
+  it('a run opened by its address can be replaced by a new comparison', async () => {
+    const w = world(barrier);
+    const source = createLiveSource({ baseUrl: base, fetchImpl: w.fetchImpl, sessionIds: ids });
+    await source.startComparison();
+    await vi.waitFor(() => expect(source.getState().vehicles.length).toBe(3));
+    expect(w.started).toEqual({ [ids[0]]: 0, [ids[1]]: 0, [ids[2]]: 0 });
+    const made = await source.startComparison();
+    expect(made.map((r) => r.outcome)).toEqual(['done', 'done', 'done']);
+    expect(w.keys).toHaveLength(1);
+    expect(w.started).toEqual({ [ids[0]]: 1, [ids[1]]: 1, [ids[2]]: 1 });
+    await vi.waitFor(() => expect(source.getState().vehicles.length).toBe(3));
+    source.dispose();
+  });
+
+  it('a command reads the state when the old view is not current, then plays all three after a restart', async () => {
+    const resync = sse([{ event: 'resync', id: null, data: null }], undefined, false);
+    const w = world(running, {
+      streamResponses: Object.fromEntries(ids.map((id) => [id, [resync]])),
+    });
+    const diag = new Map<string, number>();
+    let phase = false;
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith('/diagnostics')) {
+        const url = String(input);
+        const index = ids.findIndex((id) => url.includes(`/sessions/${id}/`));
+        const id = index < 0 ? '' : ids[index];
+        const count = (diag.get(id) ?? 0) + 1;
+        diag.set(id, count);
+        if (phase) return json(200, restarting[index < 0 ? 0 : index]);
+        if (count === 1) return json(200, running[index < 0 ? 0 : index]);
+        if (count === 2) return json(503, { message: 'busy' });
+        return json(200, restarting[index < 0 ? 0 : index]);
+      }
+      return w.fetchImpl(input, init);
+    }) as typeof fetch;
+    const source = createLiveSource({ baseUrl: base, fetchImpl, sessionIds: ids });
+    await source.startComparison();
+    await vi.waitFor(() => expect(source.getState().link).toBe('reconnecting'));
+    phase = true;
+    const results = await source.play();
+    expect(results.map((r) => r.outcome)).toEqual(['done', 'done', 'done']);
+    expect(['live', 'restart-paused']).toContain(source.getState().link);
+    source.dispose();
+  });
+
+  it('a refusal is a result, so retry does not send a 409 pause again', async () => {
+    const w = world(running, {
+      pauseResponses: { [ids[0]]: [json(409, { message: 'not running now' })] },
+    });
+    const source = createLiveSource({ baseUrl: base, fetchImpl: w.fetchImpl, sessionIds: ids });
+    await source.startComparison();
+    await vi.waitFor(() => expect(source.getState().vehicles.length).toBe(3));
+    const first = await source.pause();
+    expect(first[0]).toMatchObject({ outcome: 'refused', reason: 'not running now' });
+    const pauses = w.calls.filter((c) => c.includes('/pause')).length;
+    const again = await source.retry();
+    expect(again.map((r) => r.outcome)).toEqual(['done', 'done', 'done']);
+    expect(w.calls.filter((c) => c.includes('/pause')).length).toBe(pauses);
+    source.dispose();
+  });
+
+  it('retrying one not-confirmed resume leaves the two confirmed vehicles done', async () => {
+    const w = world(restarting, {
+      resumeResponses: {
+        [ids[1]]: [json(503, { message: 'busy' }), new Response(null, { status: 200 })],
+      },
+    });
+    const source = createLiveSource({ baseUrl: base, fetchImpl: w.fetchImpl, sessionIds: ids });
+    await source.startComparison();
+    await vi.waitFor(() => expect(source.getState().vehicles.length).toBe(3));
+    const first = await source.play();
+    expect(first.map((r) => r.outcome)).toEqual(['done', 'not-confirmed', 'done']);
+    const again = await source.retry();
+    expect(again.map((r) => r.outcome)).toEqual(['done', 'done', 'done']);
+    expect(w.calls.filter((c) => c.endsWith('/resume')).length).toBe(4);
+    source.dispose();
+  });
+
+  it('a 503 while opening is named and retried with the growing RetryWait', async () => {
+    const w = world(barrier);
+    const times: number[] = [];
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith('/diagnostics')) {
+        times.push(Date.now());
+        if (times.length <= 3) return json(503, { message: 'busy' });
+      }
+      return w.fetchImpl(input, init);
+    }) as typeof fetch;
+    const source = createLiveSource({ baseUrl: base, fetchImpl, sessionIds: ids });
+    await source.startComparison();
+    await vi.waitFor(() => expect(source.getState().status).toBe('error'));
+    expect(source.getState().error).toContain('503');
+    expect(source.getState().error).toContain('busy');
+    await vi.waitFor(() => expect(source.getState().status).toBe('ready'), { timeout: 9000 });
+    expect(times.length).toBeGreaterThanOrEqual(4);
+    expect(times[3] - times[2]).toBeGreaterThan(700);
+    expect(times.length).toBeGreaterThanOrEqual(4);
     source.dispose();
   });
 });

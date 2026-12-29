@@ -71,13 +71,18 @@ test('live source against the real backend: create, stop, speed, resume, kill -9
     expect(await until(async () => (await fetch(`${BASE}/health/ready`)).ok, 30000)).toBe(true);
     expect(await until(() => source.getState().link !== 'reconnecting', 30000)).toBe(true);
     await sleep(150);
+    const beforePlay = Math.max(
+      ...Object.values(source.getState().vehiclePositionMs).filter((p): p is number => p !== null),
+    );
     const afterRestart = await source.play();
+    expect(afterRestart.map((r) => r.outcome)).toEqual(['done', 'done', 'done']);
     expect(
-      afterRestart.every(
-        (r) =>
-          r.outcome === 'done' ||
-          r.outcome === 'not-confirmed' ||
-          (r.outcome === 'refused' && r.reason === 'is already running'),
+      await until(
+        () =>
+          Object.values(source.getState().vehiclePositionMs).every(
+            (p) => p !== null && p > beforePlay + 500,
+          ),
+        12000,
       ),
     ).toBe(true);
     await source.setSpeed(120);
