@@ -234,6 +234,9 @@ describe('table and per-vehicle states', () => {
     );
     expect(html).toContain('What does the owner see?');
     for (const v of vehicles) expect(html).toContain(`data-vehicle="${v.vehicle.synthetic_code}"`);
+    expect(html).toContain('vehicle-time');
+    expect(html).toContain('t = 590 s');
+    expect(html).toContain('t = 610 s');
     expect(html).not.toContain('Same package, same virtual clock');
     expect(html).not.toContain('Engine result at t =');
     expect(html).toContain('different vehicle times');

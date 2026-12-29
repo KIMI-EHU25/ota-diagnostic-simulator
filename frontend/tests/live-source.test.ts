@@ -898,3 +898,41 @@ describe('failed replacement and single start', () => {
     source.dispose();
   });
 });
+
+describe('502 start, opened ids and old results', () => {
+  it('a 502 start is not confirmed, leaves the start pending and repeats', async () => {
+    const w = world(barrier);
+    w.startResponses({
+      [ids[0]]: [json(502, { message: 'Bad gateway' }), new Response(null, { status: 200 })],
+    });
+    const source = createLiveSource({ baseUrl: base, fetchImpl: w.fetchImpl });
+    const first = await source.play();
+    expect(first[0].outcome).toBe('not-confirmed');
+    expect(first[1].outcome).toBe('done');
+    expect(source.getState().lastResults?.[0].outcome).toBe('not-confirmed');
+    const again = await source.retry();
+    expect(again.map((r) => r.outcome)).toEqual(['done', 'done', 'done']);
+    source.dispose();
+  });
+
+  it('opening known ids puts them in state before reading', async () => {
+    const w = world(barrier);
+    const source = createLiveSource({ baseUrl: base, fetchImpl: w.fetchImpl, sessionIds: ids });
+    const pending = source.startComparison();
+    expect(source.getState().runIds).toEqual(ids);
+    await pending;
+    expect(source.getState().runIds).toEqual(ids);
+    source.dispose();
+  });
+
+  it('a new run drops the old start results', async () => {
+    const w = world(barrier);
+    w.startResponses({ [ids[0]]: [json(429, { message: 'Limit reached.' })] });
+    const source = createLiveSource({ baseUrl: base, fetchImpl: w.fetchImpl });
+    await source.play();
+    expect(source.getState().lastResults?.[0].outcome).toBe('refused');
+    await source.startComparison();
+    expect(source.getState().lastResults?.[0].outcome).toBe('done');
+    source.dispose();
+  });
+});

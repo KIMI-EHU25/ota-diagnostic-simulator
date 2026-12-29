@@ -78,3 +78,25 @@ describe('a silent connection is broken after 35 s', () => {
     vi.useRealTimers();
   });
 });
+
+describe('a message sets the 35 s wait back', () => {
+  it('a message at 20 s keeps the reader open past 35 s and ends at 55 s', async () => {
+    vi.useFakeTimers();
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        controller = c;
+      },
+    });
+    const iterator = readSse(body);
+    const first = iterator.next();
+    await vi.advanceTimersByTimeAsync(20_000);
+    controller.enqueue(new TextEncoder().encode('event: keepalive\ndata: null\n\n'));
+    expect((await first).value?.event).toBe('keepalive');
+    const second = iterator.next();
+    await vi.advanceTimersByTimeAsync(34_000);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect((await second).done).toBe(true);
+    vi.useRealTimers();
+  });
+});
