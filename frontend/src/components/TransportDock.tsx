@@ -36,7 +36,7 @@ export function TransportDock({ state, actions, canChangeOrder, orderLabel }: Tr
       <div className="dock-state">
         <b>{statusName}</b>
         <small>
-          t = {formatT(state.positionMs, 0)} · virtual time · {state.speed}x
+          t = {formatT(state.positionMs ?? 0, 0)} · virtual time · {state.speed}x
         </small>
       </div>
       <div className="dock-controls">
@@ -73,7 +73,7 @@ export function TransportDock({ state, actions, canChangeOrder, orderLabel }: Tr
               const atEnd = checkpoint.positionMs === null;
               const current = atEnd
                 ? state.ended
-                : sameCheckpoint(state.positionMs, checkpoint.positionMs);
+                : sameCheckpoint(state.positionMs ?? 0, checkpoint.positionMs);
               return (
                 <button
                   key={checkpoint.id}

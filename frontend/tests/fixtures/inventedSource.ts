@@ -214,6 +214,10 @@ export function createInventedSource(): InventedSource {
       status,
       error,
       positionMs,
+      vehiclePositionMs: Object.fromEntries(
+        vehicles.map((vehicle) => [vehicle.vehicle.synthetic_code, positionMs]),
+      ),
+      link: 'none',
       timeOriginSimMs: 0,
       paused: true,
       ended,

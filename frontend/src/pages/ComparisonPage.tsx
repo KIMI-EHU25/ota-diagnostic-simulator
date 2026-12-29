@@ -35,15 +35,23 @@ export function ComparisonPage({ source }: { source: ComparisonSource }) {
   const [rulesOpen, setRulesOpen] = useState(false);
 
   const hasData = state.vehicles.length > 0;
-  const positionSimMs = state.timeOriginSimMs + state.positionMs;
+  const positionSimMs = state.timeOriginSimMs + (state.positionMs ?? 0);
 
   const allEntries = useMemo<VehicleEntry[]>(
     () =>
-      state.vehicles.map((vehicle) => ({
-        vehicle,
-        assessment: assessVehicle(vehicle, positionSimMs, state.timeOriginSimMs),
-      })),
-    [state.vehicles, positionSimMs, state.timeOriginSimMs],
+      state.vehicles.map((vehicle) => {
+        const vehiclePosition =
+          state.vehiclePositionMs[vehicle.vehicle.synthetic_code] ?? state.positionMs ?? 0;
+        return {
+          vehicle,
+          assessment: assessVehicle(
+            vehicle,
+            state.timeOriginSimMs + vehiclePosition,
+            state.timeOriginSimMs,
+          ),
+        };
+      }),
+    [state.vehicles, state.vehiclePositionMs, state.positionMs, state.timeOriginSimMs],
   );
 
   const permutations = useMemo(() => permutationsOf(allEntries.length), [allEntries.length]);
@@ -151,7 +159,7 @@ export function ComparisonPage({ source }: { source: ComparisonSource }) {
             </div>
             <MatrixTable
               entries={entries}
-              positionMs={state.positionMs}
+              positionMs={state.positionMs ?? 0}
               axisMaxMs={state.axisMaxMs}
               t0SimMs={state.timeOriginSimMs}
               rulesOpen={rulesOpen}

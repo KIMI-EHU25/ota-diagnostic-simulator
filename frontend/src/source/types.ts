@@ -5,9 +5,21 @@
  * adapter and a live adapter (later) implement the same small interface.
  */
 
-import type { VehicleAtPosition } from '@/contracts';
+import type { SyntheticVehicleCode, VehicleAtPosition } from '@/contracts';
 
 export type SourceStatus = 'loading' | 'error' | 'ready';
+
+/** The recorded page is offline; a live source reports the link separately from report age. */
+export type SourceLink = 'none' | 'live' | 'reconnecting' | 'restart-paused';
+
+export type CommandOutcome = 'done' | 'refused' | 'not-confirmed';
+
+export interface VehicleCommandResult {
+  vehicleId: string;
+  outcome: CommandOutcome;
+  reason: string | null;
+}
+export type CommandResult = readonly VehicleCommandResult[];
 
 export interface SourceCheckpoint {
   id: string;
@@ -33,7 +45,12 @@ export interface SourceState {
   status: SourceStatus;
   /** A safe, human-readable failure message. Never a URL, SQL or stack trace. */
   error: string | null;
-  positionMs: number;
+  /** The shared position; null while the vehicles are at different virtual times. */
+  positionMs: number | null;
+  /** Virtual time of each vehicle, keyed by synthetic code (same as positionMs for the recording). */
+  vehiclePositionMs: Readonly<Record<SyntheticVehicleCode, number>>;
+  /** Whether the link is live. Independent of the age of a vehicle's reports. */
+  link: SourceLink;
   /** Engine simulation ms at which t = 0 starts. */
   timeOriginSimMs: number;
   paused: boolean;
@@ -50,12 +67,12 @@ export interface ComparisonSource {
   subscribe(listener: () => void): () => void;
   getState(): SourceState;
 
-  play(): void;
-  pause(): void;
-  seek(positionMs: number): void;
-  seekToEnd(): void;
-  setSpeed(multiplier: number): void;
-  restart(): void;
-  retry(): void;
+  play(): CommandResult | Promise<CommandResult> | void;
+  pause(): CommandResult | Promise<CommandResult> | void;
+  seek(positionMs: number): CommandResult | Promise<CommandResult> | void;
+  seekToEnd(): CommandResult | Promise<CommandResult> | void;
+  setSpeed(multiplier: number): CommandResult | Promise<CommandResult> | void;
+  restart(): CommandResult | Promise<CommandResult> | void;
+  retry(): CommandResult | Promise<CommandResult> | void;
   dispose(): void;
 }

@@ -39,6 +39,10 @@ function sourceFor(vehicles: VehicleAtPosition[], positionMs: number, t0 = T0): 
     status: 'ready',
     error: null,
     positionMs,
+    vehiclePositionMs: Object.fromEntries(
+      vehicles.map((vehicle) => [vehicle.vehicle.synthetic_code, positionMs]),
+    ),
+    link: 'none',
     timeOriginSimMs: t0,
     paused: true,
     ended: false,

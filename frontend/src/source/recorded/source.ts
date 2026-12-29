@@ -83,6 +83,8 @@ export function createRecordedSource(options: RecordedSourceOptions = {}): Compa
     status: 'loading',
     error: null,
     positionMs: 0,
+    vehiclePositionMs: {},
+    link: 'none',
     timeOriginSimMs: 0,
     paused: true,
     ended: false,
@@ -100,6 +102,13 @@ export function createRecordedSource(options: RecordedSourceOptions = {}): Compa
       status,
       error,
       positionMs: clampPosition(positionMs, 0, projection?.axisMaxMs ?? barrierMs),
+      vehiclePositionMs: Object.fromEntries(
+        (projection?.vehicles ?? []).map((vehicle) => [
+          vehicle.vehicle.synthetic_code,
+          clampPosition(positionMs, 0, projection?.axisMaxMs ?? barrierMs),
+        ]),
+      ),
+      link: 'none',
       timeOriginSimMs: part1?.t0_sim_ms ?? 0,
       paused,
       ended: projection?.ended ?? false,
