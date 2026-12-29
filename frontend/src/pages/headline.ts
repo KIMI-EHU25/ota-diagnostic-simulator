@@ -49,7 +49,11 @@ function endedHeadline(entries: readonly VehicleEntry[]): string | null {
  * The headline describes only what is true at this position. It is rebuilt from
  * observations and assessments, never from a vehicle code or a scenario name.
  */
-export function buildHeadline(entries: readonly VehicleEntry[], ended: boolean): Headline {
+export function buildHeadline(
+  entries: readonly VehicleEntry[],
+  ended: boolean,
+  comparisonTitle = 'Recorded comparison',
+): Headline {
   const count = entries.length;
   const samePackage =
     count > 0 &&
@@ -61,7 +65,7 @@ export function buildHeadline(entries: readonly VehicleEntry[], ended: boolean):
     ? 'Same package, same virtual clock. t counts from the start of each download.'
     : 'Each vehicle is shown from its own delivered reports. t counts from the start of each download.';
 
-  if (count === 0) return { title: 'Recorded comparison', subtitle };
+  if (count === 0) return { title: comparisonTitle, subtitle };
 
   if (ended) {
     const endedTitle = endedHeadline(entries);

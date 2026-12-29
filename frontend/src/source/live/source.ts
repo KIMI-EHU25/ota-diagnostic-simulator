@@ -18,6 +18,7 @@ import { LiveClient } from './client';
 import { RetryWait } from './backoff';
 import { MissingField, readLiveVehicle, type LiveVehicleRead } from './read';
 import { readSse } from './sse';
+import { LIVE_WORDS } from '@/source/words';
 
 export interface LiveSourceOptions {
   baseUrl?: string;
@@ -81,6 +82,7 @@ function emptyState(speed: number): SourceState {
     vehicles: [],
     capabilities: CAPABILITIES,
     provenance: null,
+    words: LIVE_WORDS,
   };
 }
 
@@ -215,8 +217,15 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
       allThree && times[0] !== null && times.every((value) => value === times[0]) ? times[0] : null;
     const vehicles: VehicleAtPosition[] = reads.map((read) => read.vehicle);
     const vehiclePositionMs: Record<string, number | null> = {};
-    for (const read of reads)
+    const vehicleSessionIds: Record<string, string> = {};
+    for (const read of reads) {
       vehiclePositionMs[read.vehicle.vehicle.synthetic_code] = read.positionMs;
+      const view = clients.find(
+        (item) => item.view?.session.synthetic_code === read.vehicle.vehicle.synthetic_code,
+      )?.view;
+      if (view !== undefined && view !== null)
+        vehicleSessionIds[read.vehicle.vehicle.synthetic_code] = String(view.session.id);
+    }
     const views = clients
       .map((client) => client.view)
       .filter((view): view is NonNullable<typeof view> => view !== null);
@@ -233,6 +242,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
       status: state.error === null ? 'ready' : 'error',
       positionMs: shared,
       vehiclePositionMs,
+      vehicleSessionIds,
       link: linkOf(),
       timeOriginSimMs: reads[0]?.originSimMs ?? null,
       paused: paused || ended,

@@ -7,6 +7,7 @@
 import type { RecordingPart } from '@/contracts';
 import { PlaybackClock, clampPosition } from '@/playback';
 import type { SourceState, ComparisonSource, SourceCapabilities } from '@/source/types';
+import { RECORDED_WORDS } from '@/source/words';
 import { projectRecording } from './project';
 
 const BARRIER_MS = 600_000;
@@ -93,6 +94,7 @@ export function createRecordedSource(options: RecordedSourceOptions = {}): Compa
     vehicles: [],
     capabilities: CAPABILITIES,
     provenance: null,
+    words: RECORDED_WORDS,
   };
 
   function setStateAndNotify(): void {
@@ -116,6 +118,7 @@ export function createRecordedSource(options: RecordedSourceOptions = {}): Compa
       axisMaxMs: projection?.axisMaxMs ?? barrierMs,
       vehicles: projection?.vehicles ?? [],
       capabilities: CAPABILITIES,
+      words: RECORDED_WORDS,
       provenance: part1
         ? {
             policyVersion: part1.policy_version,

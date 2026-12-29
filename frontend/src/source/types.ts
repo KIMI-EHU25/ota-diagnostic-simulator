@@ -6,6 +6,7 @@
  */
 
 import type { SyntheticVehicleCode, VehicleAtPosition } from '@/contracts';
+import type { SourceWords } from './words';
 
 export type SourceStatus = 'loading' | 'error' | 'ready';
 
@@ -61,6 +62,10 @@ export interface SourceState {
   vehicles: readonly VehicleAtPosition[];
   capabilities: SourceCapabilities;
   provenance: SourceProvenance | null;
+  /** Every word that differs between the recorded page and a live page. */
+  words: SourceWords;
+  /** Session ids behind the vehicle cards; only a live source has them. */
+  vehicleSessionIds?: Readonly<Record<SyntheticVehicleCode, string>>;
 }
 
 export interface ComparisonSource {

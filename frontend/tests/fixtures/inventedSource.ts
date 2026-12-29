@@ -15,6 +15,7 @@ import type {
   VehicleView,
 } from '@/contracts';
 import type { ComparisonSource, SourceState } from '@/source';
+import { RECORDED_WORDS } from '@/source/words';
 
 const CODES = ['INV-A1', 'INV-B2', 'INV-C3'] as const;
 const THRESHOLD = 'made-up threshold: value > 5';
@@ -231,6 +232,7 @@ export function createInventedSource(): InventedSource {
         checkpoints: [],
       },
       provenance: null,
+      words: RECORDED_WORDS,
     };
   }
 

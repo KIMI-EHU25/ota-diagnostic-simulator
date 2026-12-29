@@ -1,4 +1,5 @@
 import type { SourceState } from '@/source';
+import { RECORDED_WORDS } from '@/source/words';
 import { formatT } from '@/format';
 
 export interface DockActions {
@@ -29,14 +30,42 @@ export function TransportDock({ state, actions, canChangeOrder, orderLabel }: Tr
   const canPause = ready && !state.paused && !state.ended;
   const canSpeed = ready && !state.ended && state.capabilities.speeds.length > 0;
   const canSeek = ready && state.capabilities.seek;
-  const statusName = state.ended ? 'Ended' : state.paused ? 'Paused' : 'Playing';
+  const words = state.words ?? RECORDED_WORDS;
+  const statusName = state.ended
+    ? words.endedWord
+    : state.paused
+      ? words.pausedWord
+      : words.playingWord;
+  const times = state.vehicles.map((vehicle) => ({
+    code: vehicle.vehicle.synthetic_code,
+    position: state.vehiclePositionMs[vehicle.vehicle.synthetic_code],
+  }));
+  const shared = state.positionMs;
 
   return (
-    <footer className="dock" aria-label="Recording playback controls">
+    <footer className="dock" aria-label={words.dockLabel}>
       <div className="dock-state">
         <b>{statusName}</b>
         <small>
-          t = {formatT(state.positionMs ?? 0, 0)} · virtual time · {state.speed}x
+          {state.timeOriginSimMs === null ? (
+            words.downloadNotStarted
+          ) : shared !== null ? (
+            <>
+              t = {formatT(shared, 0)} · virtual time · {state.speed}x
+            </>
+          ) : (
+            <>
+              {times.map((item) => (
+                <span key={item.code}>
+                  {item.code}:{' '}
+                  {item.position === null || item.position === undefined
+                    ? words.noReport
+                    : `t = ${formatT(item.position, 0)}`}{' '}
+                </span>
+              ))}
+              · virtual time · {state.speed}x
+            </>
+          )}
         </small>
       </div>
       <div className="dock-controls">
@@ -73,7 +102,8 @@ export function TransportDock({ state, actions, canChangeOrder, orderLabel }: Tr
               const atEnd = checkpoint.positionMs === null;
               const current = atEnd
                 ? state.ended
-                : sameCheckpoint(state.positionMs ?? 0, checkpoint.positionMs);
+                : state.positionMs !== null &&
+                  sameCheckpoint(state.positionMs, checkpoint.positionMs);
               return (
                 <button
                   key={checkpoint.id}

@@ -1,5 +1,7 @@
 import type { CSSProperties, ReactNode } from 'react';
 import type { FindingView, VehicleAtPosition } from '@/contracts';
+import type { SourceWords } from '@/source/words';
+import { RECORDED_WORDS } from '@/source/words';
 import type { Assessment, ConclusionKind, KeyRow } from '@/diagnosis';
 import {
   NO_CAUSE_NOTE,
@@ -34,12 +36,14 @@ export interface VehicleEntry {
 
 interface MatrixTableProps {
   entries: readonly VehicleEntry[];
-  positionMs: number;
+  positionMs: number | null;
+  vehiclePositionMs?: Readonly<Record<string, number | null>>;
   axisMaxMs: number;
   t0SimMs: number;
   rulesOpen: boolean;
   onToggleRules: () => void;
   provenance: { policyVersion: string; policyHash: string; engineVersion: string } | null;
+  words?: SourceWords;
 }
 
 type RowKey =
@@ -99,13 +103,17 @@ function keyMark(assessment: Assessment, row: RowKey): ReactNode {
   ) : null;
 }
 
-function NoReport() {
-  return <span className="muted">No report yet</span>;
+function NoReport({ words = RECORDED_WORDS }: { words?: SourceWords }) {
+  return <span className="muted">{words.noReport}</span>;
 }
 
-function renderOwner(entry: VehicleEntry, t0: number): ReactNode {
+function renderOwner(
+  entry: VehicleEntry,
+  t0: number,
+  words: SourceWords = RECORDED_WORDS,
+): ReactNode {
   const { assessment } = entry;
-  if (!assessment.hasReport) return <NoReport />;
+  if (!assessment.hasReport) return <NoReport words={words} />;
   const reading = assessment.ownerDisplay;
   if (reading.state === 'unknown') {
     const last = reading.last;
@@ -119,7 +127,7 @@ function renderOwner(entry: VehicleEntry, t0: number): ReactNode {
               : 'no last report'}
           </small>
         </div>
-        <ProgressBar kind="owner" value={last?.value ?? 0} hatched />
+        {last !== null && <ProgressBar kind="owner" value={last.value} hatched />}
       </>
     );
   }
@@ -133,12 +141,16 @@ function renderOwner(entry: VehicleEntry, t0: number): ReactNode {
   );
 }
 
-function renderReceived(entry: VehicleEntry, t0: number): ReactNode {
+function renderReceived(
+  entry: VehicleEntry,
+  t0: number,
+  words: SourceWords = RECORDED_WORDS,
+): ReactNode {
   const { assessment } = entry;
-  if (!assessment.hasReport) return <NoReport />;
+  if (!assessment.hasReport) return <NoReport words={words} />;
   const reading = assessment.receivedProgress;
   const owner = assessment.ownerDisplay;
-  const ownerValue = owner.state === 'current' ? owner.value : (owner.last?.value ?? 0);
+  const ownerValue = owner.state === 'current' ? owner.value : owner.last?.value;
   if (reading.state === 'unknown') {
     const last = reading.last;
     return (
@@ -151,12 +163,14 @@ function renderReceived(entry: VehicleEntry, t0: number): ReactNode {
               : 'no last report'}
           </small>
         </div>
-        <ProgressBar
-          kind="received"
-          value={last?.value.progress_pct ?? 0}
-          marker={ownerValue}
-          hatched
-        />
+        {last !== null && (
+          <ProgressBar
+            kind="received"
+            value={last.value.progress_pct}
+            marker={ownerValue}
+            hatched
+          />
+        )}
       </>
     );
   }
@@ -174,9 +188,13 @@ function renderReceived(entry: VehicleEntry, t0: number): ReactNode {
   );
 }
 
-function renderMoving(entry: VehicleEntry, t0: number): ReactNode {
+function renderMoving(
+  entry: VehicleEntry,
+  t0: number,
+  words: SourceWords = RECORDED_WORDS,
+): ReactNode {
   const { assessment } = entry;
-  if (!assessment.hasReport) return <NoReport />;
+  if (!assessment.hasReport) return <NoReport words={words} />;
   const reading = assessment.throughput;
   if (reading.state === 'unknown') {
     return (
@@ -207,10 +225,14 @@ function renderMoving(entry: VehicleEntry, t0: number): ReactNode {
   );
 }
 
-function renderAge(entry: VehicleEntry, t0: number): ReactNode {
+function renderAge(
+  entry: VehicleEntry,
+  t0: number,
+  words: SourceWords = RECORDED_WORDS,
+): ReactNode {
   const { assessment } = entry;
   const report = entry.vehicle.latest_report;
-  if (!assessment.hasReport || !report) return <NoReport />;
+  if (!assessment.hasReport || !report) return <NoReport words={words} />;
   if (assessment.terminal) {
     return (
       <>
@@ -224,16 +246,22 @@ function renderAge(entry: VehicleEntry, t0: number): ReactNode {
   return (
     <>
       <div className="two">
-        <span className="val">{formatSecondsValue(assessment.ageMs ?? 0)}</span>
+        <span className="val">
+          {assessment.ageMs === null ? 'Age not reported' : formatSecondsValue(assessment.ageMs)}
+        </span>
         <small>Received at {formatAt(report.source_sim_ms, t0)}</small>
       </div>
     </>
   );
 }
 
-function renderLast(entry: VehicleEntry, t0: number): ReactNode {
+function renderLast(
+  entry: VehicleEntry,
+  t0: number,
+  words: SourceWords = RECORDED_WORDS,
+): ReactNode {
   const { assessment } = entry;
-  if (!assessment.hasReport) return <NoReport />;
+  if (!assessment.hasReport) return <NoReport words={words} />;
   const reading = assessment.lastStage;
   if (reading.state === 'unknown') {
     return (
@@ -423,13 +451,18 @@ function checksCell(entry: VehicleEntry): ReactNode {
 export function MatrixTable({
   entries,
   positionMs,
+  vehiclePositionMs,
   axisMaxMs,
   t0SimMs,
   rulesOpen,
   onToggleRules,
   provenance,
+  words = RECORDED_WORDS,
 }: MatrixTableProps) {
-  const currentSimMs = t0SimMs + positionMs;
+  const simAt = (entry: VehicleEntry): number | null => {
+    const at = vehiclePositionMs?.[entry.vehicle.vehicle.synthetic_code];
+    return at === null || at === undefined ? null : t0SimMs + at;
+  };
   const n = entries.length;
   const gridStyle = { '--vehicle-count': Math.max(1, n) } as CSSProperties;
 
@@ -473,31 +506,31 @@ export function MatrixTable({
       key: 'owner',
       title: 'What does the owner see?',
       note: 'Owner display, reported by the vehicle',
-      render: (entry) => renderOwner(entry, t0SimMs),
+      render: (entry) => renderOwner(entry, t0SimMs, words),
     },
     {
       key: 'received',
       title: 'What did we receive?',
       note: 'Received progress, reconstructed from delivered bytes',
-      render: (entry) => renderReceived(entry, t0SimMs),
+      render: (entry) => renderReceived(entry, t0SimMs, words),
     },
     {
       key: 'moving',
       title: 'Is data arriving now?',
       note: 'Throughput in the last report',
-      render: (entry) => renderMoving(entry, t0SimMs),
+      render: (entry) => renderMoving(entry, t0SimMs, words),
     },
     {
       key: 'age',
       title: 'How old is the last report?',
       note: 'Time since the last delivered report',
-      render: (entry) => renderAge(entry, t0SimMs),
+      render: (entry) => renderAge(entry, t0SimMs, words),
     },
     {
       key: 'last',
       title: 'What was reported last?',
       note: 'Stage and connection',
-      render: (entry) => renderLast(entry, t0SimMs),
+      render: (entry) => renderLast(entry, t0SimMs, words),
     },
     {
       key: 'trace',
@@ -509,16 +542,21 @@ export function MatrixTable({
           <span>Hatching: state unknown.</span>
         </span>
       ),
-      render: (entry) => (
-        <TraceChart
-          reports={entry.vehicle.reports}
-          unknown={entry.assessment.unknown}
-          currentSimMs={currentSimMs}
-          axisMaxMs={axisMaxMs}
-          t0SimMs={t0SimMs}
-          vehicleLabel={entry.vehicle.vehicle.synthetic_code}
-        />
-      ),
+      render: (entry) => {
+        const currentSimMs = simAt(entry);
+        return currentSimMs === null ? (
+          <span className="muted">{words.noReport}</span>
+        ) : (
+          <TraceChart
+            reports={entry.vehicle.reports}
+            unknown={entry.assessment.unknown}
+            currentSimMs={currentSimMs}
+            axisMaxMs={axisMaxMs}
+            t0SimMs={t0SimMs}
+            vehicleLabel={entry.vehicle.vehicle.synthetic_code}
+          />
+        );
+      },
     },
     {
       key: 'conclusion',
@@ -640,7 +678,9 @@ export function MatrixTable({
             Comparison of {n} vehicles at engine result{' '}
             {entries[0]?.vehicle.result
               ? formatAt(entries[0].vehicle.result.sim_ms, t0SimMs)
-              : `t = ${Math.round(positionMs / 1000)} s`}
+              : positionMs === null
+                ? 'the current position'
+                : `t = ${Math.round(positionMs / 1000)} s`}
             . Each row asks one question of every vehicle; cells follow the vehicle, not the column
             position.
           </caption>
@@ -690,7 +730,7 @@ export function MatrixTable({
       {provenance && (
         <p className="provenance">
           Policy {provenance.policyVersion} · {provenance.policyHash} · Engine{' '}
-          {provenance.engineVersion}. Recorded output only; not live monitoring.
+          {provenance.engineVersion}. {words.tableNote}
         </p>
       )}
     </div>

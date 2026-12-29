@@ -14,6 +14,7 @@ import { assessVehicle } from '@/diagnosis';
 import { ComparisonPage } from '@/pages/ComparisonPage';
 import { MatrixTable } from '@/components/MatrixTable';
 import type { ComparisonSource, SourceState } from '@/source';
+import { RECORDED_WORDS } from '@/source/words';
 import { projectRecording } from '@/source/recorded';
 
 const part1 = rawPart1 as unknown as RecordingPart;
@@ -51,6 +52,7 @@ function sourceFor(vehicles: VehicleAtPosition[], positionMs: number, t0 = T0): 
     vehicles,
     capabilities: { seek: false, speeds: [], restart: false, checkpoints: [] },
     provenance: null,
+    words: RECORDED_WORDS,
   };
   return {
     subscribe: () => () => undefined,
