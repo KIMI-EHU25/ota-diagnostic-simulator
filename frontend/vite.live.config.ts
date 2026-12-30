@@ -1,6 +1,7 @@
 import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vite';
 import type { ProxyOptions } from 'vite';
+import { wordsFirst } from './words-first.ts';
 
 const srcDir = decodeURIComponent(new URL('./src/', import.meta.url).pathname).replace(/\/$/, '');
 const env =
@@ -38,7 +39,12 @@ const proxy: Record<string, ProxyOptions> = {
 export default defineConfig({
   base: './',
   publicDir: false,
-  plugins: [react()],
+  plugins: [
+    react(),
+    wordsFirst(
+      'Loading the live comparison. On a slow connection this takes a while. If nothing changes, reload the page.',
+    ),
+  ],
   resolve: { alias: [{ find: /^@\//, replacement: `${srcDir}/` }] },
   server: {
     host: '127.0.0.1',
