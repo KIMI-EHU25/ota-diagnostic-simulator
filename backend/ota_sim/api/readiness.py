@@ -1,7 +1,8 @@
-"""Readiness: both pools usable and the database at the Alembic head revision.
+"""Readiness: both pools usable, the schema at the Alembic head, the default policy there.
 
 Liveness never touches this module. Readiness calls both pools on every request,
-so a database restart, a repaired login or a restored revision needs no restart.
+so a database restart, a repaired login, a restored revision or a late ``seed`` needs no
+restart.
 """
 
 from __future__ import annotations
@@ -13,8 +14,10 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncConnection
 
-from ota_sim.persistence.errors import SchemaMismatch, is_schema_mismatch
+from ota_sim.diagnostics.policy import load_default_policy
+from ota_sim.persistence.errors import DefaultPolicyMissing, SchemaMismatch, is_schema_mismatch
 from ota_sim.persistence.pools import ApplicationPool, TechnicianPool
 
 
@@ -36,12 +39,28 @@ def head_revisions() -> frozenset[str]:
     return frozenset(directory.get_heads())
 
 
+async def require_default_policy(conn: AsyncConnection) -> None:
+    """Raise DefaultPolicyMissing while ``seed`` has not added the default policy.
+
+    ``migrate`` alone does not add it, and a new session cannot be stored without it.
+    A stored session names its own policy and does not need this row.
+    """
+
+    found = await conn.scalar(
+        text("SELECT 1 FROM observed.diagnostic_policies WHERE hash = :hash"),
+        {"hash": load_default_policy().policy_hash},
+    )
+    if found is None:
+        raise DefaultPolicyMissing("the default policy is not stored")
+
+
 async def check_ready(app_pool: ApplicationPool, technician_pool: TechnicianPool) -> None:
-    """Raise DatabaseUnavailable or SchemaMismatch when the service is not ready.
+    """Raise DatabaseUnavailable, SchemaMismatch or DefaultPolicyMissing if not ready.
 
     Connection-level failures propagate and are classified by the API boundary as
     503 DATABASE_UNAVAILABLE. A missing or different ``runner.alembic_version``
-    becomes 503 SCHEMA_MISMATCH. Both pools are exercised on every call.
+    becomes 503 SCHEMA_MISMATCH, a missing default policy 503 DEFAULT_POLICY_MISSING.
+    Both pools are exercised on every call.
     """
 
     async with app_pool.connect() as conn:
@@ -62,3 +81,5 @@ async def check_ready(app_pool: ApplicationPool, technician_pool: TechnicianPool
     expected = head_revisions()
     if not expected or revisions != expected:
         raise SchemaMismatch("database revision does not match the expected head")
+    async with app_pool.connect() as conn:
+        await require_default_policy(conn)

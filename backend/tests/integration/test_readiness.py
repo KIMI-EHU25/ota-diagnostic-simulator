@@ -5,9 +5,13 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import functools
+import io
+import pathlib
 import subprocess
 import sys
+import tarfile
 import time
+import uuid
 
 import asyncpg
 import httpx
@@ -19,6 +23,7 @@ from .support import DatabaseUrls, assert_error, connected, wait_for_ready
 pytestmark = pytest.mark.integration
 
 ROLES = ("ota_app", "ota_technician")
+MISSING_POLICY = "DEFAULT_POLICY_MISSING"
 
 
 def _run(coroutine):
@@ -155,8 +160,10 @@ def test_live_without_database_ready_503_and_recovery_without_restart(
             result = support.run_manage(command, outage_urls)
             assert result.returncode == 0, (command, result.stderr[-800:])
 
-        ready = wait_for_ready(server.base_url, expected_status=200, timeout=25.0)
-        assert ready.json() == {"status": "ready"}
+        # The schema is there and can be read; new sessions still need `seed`.
+        wait_for_ready(
+            server.base_url, expected_status=503, expected_code=MISSING_POLICY, timeout=25.0
+        )
         assert server.process.poll() is None
         assert httpx.get(server.api_url + "/sessions", timeout=20.0).json() == {
             "items": [],
@@ -166,6 +173,18 @@ def test_live_without_database_ready_503_and_recovery_without_restart(
             "items": [],
             "next_cursor": None,
         }
+        bundle = httpx.post(
+            server.api_url + "/comparisons/50",
+            json={"speed": 60},
+            headers={"Idempotency-Key": str(uuid.uuid4())},
+            timeout=20.0,
+        )
+        assert_error(bundle, 503, MISSING_POLICY)
+        seeded = support.run_manage("seed", outage_urls)
+        assert seeded.returncode == 0, seeded.stderr[-800:]
+        ready = wait_for_ready(server.base_url, expected_status=200, timeout=25.0)
+        assert ready.json() == {"status": "ready"}
+        assert server.process.poll() is None
         assert httpx.get(server.api_url + "/health/live", timeout=10.0).status_code == 200
     finally:
         server.stop()
@@ -394,6 +413,145 @@ def test_sixty_concurrent_reads_use_at_most_twenty_five_connections(
 
     # Every response was read with one of the two bounded pools.
     assert api_client.get("/health/ready").status_code == 200
+
+
+# --------------------------------------------------------------------------------------
+# An update without the `seed` step
+# --------------------------------------------------------------------------------------
+
+OLD_RELEASE = "v0.2.0-beta.1"
+SEED_STEP = "python -m ota_sim.manage seed"
+
+
+def _old_release(target: pathlib.Path) -> pathlib.Path:
+    """The released code itself, so that its own commands make the old database."""
+
+    archive = subprocess.run(
+        ["git", "archive", "--format=tar", OLD_RELEASE, "backend", "alembic.ini"],
+        cwd=support.REPO_ROOT,
+        capture_output=True,
+        timeout=60,
+    )
+    assert archive.returncode == 0, (
+        f"this test needs the tag {OLD_RELEASE}; in a shallow clone run "
+        f"`git fetch --depth 1 origin tag {OLD_RELEASE}`"
+    )
+    with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tar:
+        tar.extractall(target, filter="data")
+    return target
+
+
+def _run_old(root: pathlib.Path, urls: DatabaseUrls, *arguments: str) -> subprocess.Popen[bytes]:
+    env = support.manage_env(urls) | {"PYTHONPATH": str(root / "backend")}
+    return subprocess.Popen(
+        [sys.executable, "-m", *arguments],
+        cwd=root,
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _old_sessions(root: pathlib.Path, urls: DatabaseUrls) -> dict[str, str]:
+    """One finished session and one that was never started, made by the old backend."""
+
+    port = support.free_port()
+    server = _run_old(
+        root, urls, "uvicorn", "ota_sim.api.app:app", "--host", "127.0.0.1", "--port", str(port)
+    )
+    try:
+        base = f"http://127.0.0.1:{port}"
+        wait_for_ready(base, expected_status=200, timeout=50)
+        with httpx.Client(base_url=base + support.API_PREFIX, timeout=30) as client:
+            vehicle = support.seeded_vehicle(client)["id"]
+            scenario = support.scenario_id_by_slug(client, "actual_stall")
+            body = {"vehicle_id": vehicle, "scenario_id": scenario, "target_version": "SYN-1.5.0"}
+            ids = {}
+            for name, speed in (("finished", "instant"), ("created", 60)):
+                created = client.post("/sessions", json=body | {"speed": speed})
+                assert created.status_code == 201, created.text
+                ids[name] = created.json()["id"]
+            assert client.post(f"/sessions/{ids['finished']}/start").status_code == 200
+            deadline = time.monotonic() + 30
+            while client.get(f"/sessions/{ids['finished']}").json()["runner_state"] != "FINISHED":
+                assert time.monotonic() < deadline, "the old session did not finish"
+                time.sleep(0.1)
+        return ids
+    finally:
+        server.terminate()
+        server.wait(timeout=20)
+
+
+def _what_is_stored(client: httpx.Client, session_id: str) -> dict[str, object]:
+    session = client.get(f"/sessions/{session_id}")
+    events = client.get(f"/sessions/{session_id}/events", params={"limit": 200})
+    report = client.get(f"/sessions/{session_id}/report")
+    page = client.get(f"/sessions/{session_id}/report", params={"format": "html"})
+    assert [r.status_code for r in (session, events, report, page)] == [200] * 4
+    assert events.json()["next_cursor"] is None
+    # The report names the moment at which it was made; everything else is its content.
+    return {
+        "session": session.json(),
+        "events": events.json()["items"],
+        "report": report.json()["content"],
+        "report_hash": report.json()["content_sha256"],
+    }
+
+
+def test_an_update_without_seed_is_noticed_and_seed_repairs_it_without_a_restart(
+    db_urls: DatabaseUrls, tmp_path: pathlib.Path
+) -> None:
+    urls = db_urls.with_database(support.derived_database_name(db_urls, "old_release"))
+    support.drop_database(db_urls, urls.database)
+    server = None
+    try:
+        old = _old_release(tmp_path / "old")
+        for command in ("bootstrap", "migrate", "seed"):
+            assert _run_old(old, urls, "ota_sim.manage", command).wait(timeout=120) == 0, command
+        ids = _old_sessions(old, urls)
+
+        migrated = support.run_manage("migrate", urls)
+        assert migrated.returncode == 0, migrated.stderr
+        server = support.start_api_server(urls, tmp_path / "server.log", wait_ready=False)
+        with httpx.Client(base_url=server.api_url, timeout=30) as client:
+            before = {name: _what_is_stored(client, session) for name, session in ids.items()}
+            stored = support.snapshot_database(urls)
+
+            vehicle = support.seeded_vehicle(client)["id"]
+            scenario = support.scenario_id_by_slug(client, "healthy")
+            session = {"vehicle_id": vehicle, "scenario_id": scenario} | {
+                "target_version": "SYN-1.5.0"
+            }
+            key = {"Idempotency-Key": str(uuid.uuid4())}
+
+            def ask() -> list[httpx.Response]:
+                return [
+                    client.get("/health/ready"),
+                    client.post("/sessions", json=session),
+                    client.post("/comparisons/50", json={"speed": 60}, headers=key),
+                ]
+
+            wait_for_ready(
+                server.base_url, expected_status=503, expected_code=MISSING_POLICY, timeout=5
+            )
+            for answer in ask():
+                assert SEED_STEP in assert_error(answer, 503, MISSING_POLICY)["message"]
+            assert support.snapshot_database(urls) == stored, "a refused request stored something"
+            assert before == {name: _what_is_stored(client, one) for name, one in ids.items()}
+            # A session names its own policy, so starting an old one needs no new row.
+            started = client.post(f"/sessions/{ids['created']}/start")
+            assert started.status_code == 200, started.text
+            assert client.post(f"/sessions/{ids['created']}/cancel").status_code == 200
+            assert _what_is_stored(client, ids["finished"]) == before["finished"]
+
+            seeded = support.run_manage("seed", urls)
+            assert seeded.returncode == 0, seeded.stderr
+            assert [answer.status_code for answer in ask()] == [200, 201, 201]
+            assert _what_is_stored(client, ids["finished"]) == before["finished"]
+    finally:
+        if server is not None:
+            server.stop()
+        support.drop_database(db_urls, urls.database)
 
 
 def test_missing_database_setting_stops_startup_and_names_the_variable(

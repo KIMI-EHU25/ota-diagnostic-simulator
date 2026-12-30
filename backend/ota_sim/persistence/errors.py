@@ -1,6 +1,6 @@
 """Persistence boundary errors and safe classification of driver failures.
 
-The API maps these two categories to 503 responses. Everything else is an internal
+The API maps these three categories to 503 responses. Everything else is an internal
 error. Classification only looks at exception types and SQLSTATE codes; it never
 inspects a driver message, so a marker or submitted value cannot reach a response.
 """
@@ -26,6 +26,10 @@ class DatabaseUnavailable(PersistenceError):
 
 class SchemaMismatch(PersistenceError):
     """The connected database does not have the schema revision the API needs."""
+
+
+class DefaultPolicyMissing(PersistenceError):
+    """``seed`` has not added the policy that every new session names."""
 
 
 # SQLSTATE classes and codes that mean "cannot use this connection right now".

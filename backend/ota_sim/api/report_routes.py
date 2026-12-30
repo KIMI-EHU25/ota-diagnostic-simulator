@@ -1138,6 +1138,15 @@ _ERROR_503 = {
     "model": schemas.ErrorEnvelope,
     "description": ("The database is unavailable or its schema is not at the expected revision."),
 }
+# Only readiness and the two routes that create sessions need the default policy.
+NEW_SESSION_503 = {
+    "model": schemas.ErrorEnvelope,
+    "description": (
+        "The database is unavailable, its schema is not at the expected revision, or the "
+        "default policy is missing (`DEFAULT_POLICY_MISSING`: run "
+        "`python -m ota_sim.manage seed`)."
+    ),
+}
 _ERROR_404 = {"model": schemas.ErrorEnvelope, "description": "Unknown id."}
 _ERROR_403 = {"model": schemas.ErrorEnvelope, "description": "Evaluator access is required."}
 _ERROR_409 = {

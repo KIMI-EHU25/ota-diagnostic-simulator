@@ -17,6 +17,7 @@ from sqlalchemy import text
 
 from ota_sim import ENGINE_VERSION
 from ota_sim.api.errors import ApiError
+from ota_sim.api.readiness import require_default_policy
 from ota_sim.diagnostics.policy import load_default_policy
 from ota_sim.persistence.events import SessionCreatedPayload, append_event
 from ota_sim.persistence.pools import ApplicationPool
@@ -170,6 +171,7 @@ async def create_session(
         # fixed transaction advisory lock that serializes the limit count and insert.
         await conn.execute(text("SELECT epoch FROM runner.runner_ownership FOR SHARE"))
         await conn.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": LIMIT_LOCK_KEY})
+        await require_default_policy(conn)
         stored = int(
             (await conn.execute(text("SELECT count(*) FROM runner.update_sessions"))).scalar_one()
         )

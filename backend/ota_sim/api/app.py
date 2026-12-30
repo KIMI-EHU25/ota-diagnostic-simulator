@@ -41,6 +41,7 @@ from ota_sim.api.errors import (
     install_exception_handlers,
 )
 from ota_sim.api.pagination import InvalidCursor, ScenarioCursor, SessionCursor, VehicleCursor
+from ota_sim.api.report_routes import NEW_SESSION_503
 from ota_sim.api.shutdown import ConnectionAbortMiddleware, ConnectionRegistry
 from ota_sim.persistence.pools import ApplicationPool, TechnicianPool, create_pools
 from ota_sim.persistence.settings import Settings, load_settings
@@ -320,12 +321,12 @@ def create_app(
         responses={
             408: _REQUEST_TIMEOUT_RESPONSE,
             413: _PAYLOAD_TOO_LARGE_RESPONSE,
-            503: _ERROR_RESPONSES[503],
+            503: NEW_SESSION_503,
         },
         tags=["health"],
     )
     async def health_ready() -> schemas.ReadyOut:
-        """Both pools reachable and Alembic at the head revision; recovers on its own."""
+        """Both pools, the Alembic head and the default policy; recovers on its own."""
 
         if not runner.ready:
             raise ApiError(503, "DATABASE_UNAVAILABLE")
@@ -463,7 +464,7 @@ def create_app(
         "/api/v1/sessions",
         response_model=schemas.SessionOut,
         status_code=201,
-        responses=_responses(limit=_STORED_SESSION_LIMIT),
+        responses=_responses(limit=_STORED_SESSION_LIMIT) | {503: NEW_SESSION_503},
         tags=["sessions"],
     )
     async def create_session(request: Request, body: schemas.SessionCreate) -> schemas.SessionOut:

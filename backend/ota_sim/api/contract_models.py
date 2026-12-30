@@ -1886,6 +1886,7 @@ class Problem(M):
         "METHOD_NOT_ALLOWED",
         "DATABASE_UNAVAILABLE",
         "SCHEMA_MISMATCH",
+        "DEFAULT_POLICY_MISSING",
         "INTERNAL_ERROR",
     ]
     message: Text

@@ -24,6 +24,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ota_sim.persistence.errors import (
     DatabaseUnavailable,
+    DefaultPolicyMissing,
     SchemaMismatch,
     is_database_unavailable,
     is_schema_mismatch,
@@ -53,6 +54,10 @@ ERROR_MESSAGES: dict[str, str] = {
     "CONFLICT": "The resource already exists.",
     "DATABASE_UNAVAILABLE": "The database is unavailable.",
     "SCHEMA_MISMATCH": "The database schema is not at the expected revision.",
+    "DEFAULT_POLICY_MISSING": (
+        "The default diagnostic policy is missing. Run `python -m ota_sim.manage seed`; "
+        "no restart is needed."
+    ),
     "INTERNAL_ERROR": "An unexpected error occurred.",
     "METHOD_NOT_ALLOWED": "The method is not allowed for this resource.",
     "PAYLOAD_TOO_LARGE": PAYLOAD_TOO_LARGE_MESSAGE,
@@ -258,6 +263,8 @@ def _classify(exc: BaseException) -> tuple[int, str, str]:
         return exc.status_code, exc.code, exc.message
     if isinstance(exc, SchemaMismatch) or is_schema_mismatch(exc):
         return 503, "SCHEMA_MISMATCH", ERROR_MESSAGES["SCHEMA_MISMATCH"]
+    if isinstance(exc, DefaultPolicyMissing):
+        return 503, "DEFAULT_POLICY_MISSING", ERROR_MESSAGES["DEFAULT_POLICY_MISSING"]
     if isinstance(exc, DatabaseUnavailable) or is_database_unavailable(exc):
         return 503, "DATABASE_UNAVAILABLE", ERROR_MESSAGES["DATABASE_UNAVAILABLE"]
     return 500, "INTERNAL_ERROR", ERROR_MESSAGES["INTERNAL_ERROR"]

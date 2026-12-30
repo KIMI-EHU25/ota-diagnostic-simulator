@@ -86,6 +86,10 @@ CONTRACT_UNAVAILABLE = (
 )
 # The comparison/report/truth routes keep the earlier wording with "The database is".
 R14_UNAVAILABLE = "The database is unavailable or its schema is not at the expected revision."
+NEW_SESSION_UNAVAILABLE = (
+    "The database is unavailable, its schema is not at the expected revision, or the default "
+    "policy is missing (`DEFAULT_POLICY_MISSING`: run `python -m ota_sim.manage seed`)."
+)
 
 EXPECTED_ANSWERS: dict[tuple[str, str], dict[str, str]] = {
     ("/api/v1/health/live", "get"): {
@@ -95,7 +99,7 @@ EXPECTED_ANSWERS: dict[tuple[str, str], dict[str, str]] = {
     ("/api/v1/health/ready", "get"): {
         "200": SUCCESSFUL,
         "413": PAYLOAD_TOO_LARGE,
-        "503": UNAVAILABLE,
+        "503": NEW_SESSION_UNAVAILABLE,
     },
     ("/api/v1/vehicles", "get"): {
         "200": SUCCESSFUL,
@@ -148,7 +152,7 @@ EXPECTED_ANSWERS: dict[tuple[str, str], dict[str, str]] = {
         "422": VALIDATION,
         "429": STORED_SESSION_LIMIT,
         "500": INTERNAL,
-        "503": UNAVAILABLE,
+        "503": NEW_SESSION_UNAVAILABLE,
     },
     ("/api/v1/sessions/{session_id}", "get"): {
         "200": SUCCESSFUL,
@@ -255,7 +259,7 @@ EXPECTED_ANSWERS: dict[tuple[str, str], dict[str, str]] = {
         "422": CONTRACT_VALIDATION,
         "429": LIMIT_REACHED,
         "500": CONTRACT_INTERNAL,
-        "503": R14_UNAVAILABLE,
+        "503": NEW_SESSION_UNAVAILABLE,
     },
     ("/api/v1/sessions/{session_id}/report", "get"): {
         "200": "JSON, or with format=html one self-contained page",

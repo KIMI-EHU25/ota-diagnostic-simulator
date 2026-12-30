@@ -35,7 +35,8 @@ from ota_sim.api import contract_models as contract
 from ota_sim.api import schemas, writes
 from ota_sim.api import technician_views as views
 from ota_sim.api.errors import ApiError
-from ota_sim.api.report_routes import BASE_ERRORS
+from ota_sim.api.readiness import require_default_policy
+from ota_sim.api.report_routes import BASE_ERRORS, NEW_SESSION_503
 from ota_sim.persistence.pools import ApplicationPool, TechnicianPool
 from ota_sim.persistence.settings import Settings
 from ota_sim.runner.config import LIMIT_LOCK_KEY
@@ -297,6 +298,7 @@ async def create_bundle(
             )
             return _bundle_out(existing, sessions), True
 
+        await require_default_policy(conn)
         current = int(
             (await conn.execute(text("SELECT count(*) FROM runner.update_sessions"))).scalar_one()
         )
@@ -439,7 +441,7 @@ def build_router(
         responses=_responses(
             conflict=True,
             limit=True,
-            extra={200: _ERROR_200_BUNDLE},
+            extra={200: _ERROR_200_BUNDLE, 503: NEW_SESSION_503},
         ),
         tags=["comparison"],
     )
