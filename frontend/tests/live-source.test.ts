@@ -872,7 +872,8 @@ describe('failed replacement and single start', () => {
     w.createReturns([json(429, { message: 'Limit live_sessions reached: 10 of 10.' })]);
     const result = await source.startComparison();
     expect(result).toEqual([]);
-    expect(source.getState().error).toContain('Limit live_sessions reached');
+    expect(source.getState().notice).toContain('Limit live_sessions reached');
+    expect(source.getState().status).toBe('ready');
     expect(source.getState().runIds).toEqual(before);
     expect(source.getState().vehicles).toHaveLength(3);
     expect(source.getState().link).not.toBe('none');

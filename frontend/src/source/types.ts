@@ -73,6 +73,8 @@ export interface SourceState {
   /** Results of a start made by the source itself (click, retry, automatic retry). */
   lastResults?: CommandResult | null;
   lastCommand?: string | null;
+  /** A refusal of a new run beside the still-usable open run. */
+  notice?: string | null;
 }
 
 export interface ComparisonSource {
@@ -88,5 +90,6 @@ export interface ComparisonSource {
   retry(): CommandResult | Promise<CommandResult> | void;
   /** Start only one vehicle that is still CREATED (a refused start can be made up for). */
   startVehicle?(vehicleId: string): Promise<CommandResult>;
+  dismissNotice?(): void;
   dispose(): void;
 }

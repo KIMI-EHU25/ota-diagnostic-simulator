@@ -314,6 +314,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
       }),
     );
     lastFailed = failed.size > 0 ? { kind, value, failed } : null;
+    if (results.some((r) => r.outcome === 'done')) state = { ...state, notice: null };
     publish();
     return results;
   }
@@ -388,6 +389,21 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
       state = { ...state, status: 'loading', error: null, link: 'none', vehicles: [] };
       emit();
     }
+    const failCreate = (message: string, httpStatus: number | undefined): CommandResult => {
+      if (replacing) {
+        const retryable = httpStatus === undefined || httpStatus >= 500;
+        replacementPending = retryable;
+        if (!retryable) attemptKey = null;
+        state = { ...previousState, status: 'ready', error: null, notice: message };
+        emit();
+        if (retryable) scheduleAuto();
+      } else {
+        state = { ...state, status: 'error', error: message };
+        emit();
+        if (httpStatus !== undefined && httpStatus >= 500) scheduleAuto();
+      }
+      return [];
+    };
     let response: Response;
     try {
       response = await fetchImpl(`${base}/comparisons/50`, {
@@ -401,40 +417,17 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
         signal: runAbort.signal,
       });
     } catch {
-      if (replacing) replacementPending = true;
-      state = {
-        ...(replacing ? previousState : state),
-        status: 'error',
-        error: 'The backend could not be reached. Trying again.',
-      };
-      emit();
-      scheduleAuto();
-      return [];
+      return failCreate('The backend could not be reached. Trying again.', undefined);
     }
     if (!response.ok) {
       const reason = await serverWords(response);
-      if (replacing) replacementPending = true;
-      state = {
-        ...(replacing ? previousState : state),
-        status: 'error',
-        error: `The backend answered ${response.status}: ${reason}`,
-      };
-      emit();
-      if (response.status >= 500) scheduleAuto();
-      return [];
+      return failCreate(`The backend answered ${response.status}: ${reason}`, response.status);
     }
     let body: unknown;
     try {
       body = await readJson(response);
     } catch {
-      if (replacing) replacementPending = true;
-      state = {
-        ...(replacing ? previousState : state),
-        status: 'error',
-        error: 'The comparison answer could not be read.',
-      };
-      emit();
-      return [];
+      return failCreate('The comparison answer could not be read.', 400);
     }
     const ids = isObject(body) && Array.isArray(body.session_ids) ? body.session_ids : null;
     if (
@@ -443,14 +436,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
       ids.some((id) => typeof id !== 'string') ||
       new Set(ids).size !== 3
     ) {
-      if (replacing) replacementPending = true;
-      state = {
-        ...(replacing ? previousState : state),
-        status: 'error',
-        error: 'The comparison did not name three different sessions.',
-      };
-      emit();
-      return [];
+      return failCreate('The comparison did not name three different sessions.', 400);
     }
     attemptKey = null;
     clearAuto();
@@ -465,6 +451,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     state = {
       ...state,
       error: null,
+      notice: null,
       runIds: [...(ids as string[])],
       lastResults: null,
       lastCommand: null,
@@ -587,6 +574,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
       return kind === 'play' ? startComparison() : [];
     }
     lastFailed = null;
+    replacementPending = false;
     if (clients.some((client) => client.stale || client.view === null)) {
       await readAll();
     }
@@ -624,10 +612,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
         ? clients.filter((client) => client.view?.session.runner_state === 'CREATED')
         : null;
     for (const client of clients) {
-      if (kind === 'play' && playTargets !== null && !playTargets.includes(client)) {
-        pre.set(client.sessionId, outcome(client.sessionId, 'refused', 'was not asked'));
-        continue;
-      }
+      if (kind === 'play' && playTargets !== null && !playTargets.includes(client)) continue;
       if (targets !== undefined && !targets.includes(client)) continue;
       const runner = client.view?.session.runner_state;
       if (runner === undefined) {
@@ -678,6 +663,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
       return Promise.resolve(new Response(null, { status: 200 }));
     };
     return allVehicles(kind, fetchFor, undefined, eligible).then((results) => {
+      if (kind === 'play' && anyCreated) return results;
       const byId = new Map([
         ...pre,
         ...results.map((result) => [result.vehicleId, result] as const),
@@ -701,14 +687,9 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
       undefined,
       [target],
     );
-    const byId = new Map(result.map((item) => [item.vehicleId, item] as const));
-    const all = clients.map(
-      (client) =>
-        byId.get(client.sessionId) ?? outcome(client.sessionId, 'refused', 'was not asked'),
-    );
-    state = { ...state, lastResults: all, lastCommand: 'Start' };
+    state = { ...state, lastResults: result, lastCommand: 'Start' };
     publish();
-    return all;
+    return result;
   }
 
   function startComparison(): Promise<CommandResult> {
@@ -723,6 +704,12 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
 
   function retry(): Promise<CommandResult> {
     if (disposed) return Promise.resolve([]);
+    if (lastFailed !== null) {
+      const failed = lastFailed;
+      lastFailed = null;
+      const targets = clients.filter((client) => failed.failed.has(client.sessionId));
+      return command(failed.kind, failed.value, targets);
+    }
     if (replacementPending) return startComparison();
     if (clients.length === 0) return startComparison();
     if (pendingStarts.length > 0) {
@@ -736,12 +723,6 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
           (client) => byId.get(client.sessionId) ?? outcome(client.sessionId, 'done', null),
         );
       })();
-    }
-    if (lastFailed !== null) {
-      const failed = lastFailed;
-      lastFailed = null;
-      const targets = clients.filter((client) => failed.failed.has(client.sessionId));
-      return command(failed.kind, failed.value, targets);
     }
     return (async () => {
       await readAll();
@@ -784,6 +765,12 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     },
     retry,
     startVehicle,
+    dismissNotice: () => {
+      if (state.notice) {
+        state = { ...state, notice: null };
+        emit();
+      }
+    },
     dispose(): void {
       disposed = true;
       clearAuto();

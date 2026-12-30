@@ -199,6 +199,16 @@ export function ComparisonPage({
 
         {hasData && (
           <>
+            {state.notice !== null && state.notice !== undefined && (
+              <div className="banner banner-notice" role="alert">
+                <div>
+                  <b>{state.notice}</b>
+                </div>
+                <button type="button" className="btn" onClick={() => source.dismissNotice?.()}>
+                  Close
+                </button>
+              </div>
+            )}
             {state.status === 'error' && (
               <div className="banner banner-error" role="alert">
                 <div>

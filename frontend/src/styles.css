@@ -1212,7 +1212,7 @@ main {
   font-size: 13px;
 }
 .matrix-panel.is-not-current .data-cell {
-  opacity: 0.78;
+  opacity: 0.92;
 }
 .command-results {
   margin: 12px 0;
