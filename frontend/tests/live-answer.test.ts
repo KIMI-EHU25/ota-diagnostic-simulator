@@ -62,6 +62,8 @@ function backend(runner: string) {
   }) as typeof fetch;
   return { fetchImpl, control, keys, log, states, take: () => log.splice(0).sort() };
 }
+const PERHAPS =
+  'It is not known whether a new run was created. Press Compare 50% Conditions again: the same request is used.';
 const outcomes = (lines: readonly { outcome: string }[]) => lines.map((line) => line.outcome);
 /** What was asked of the vehicles, without the reads. */
 const sent = (log: string[]) => log.filter((line) => !/ (diagnostics|stream)$/.test(line));
@@ -197,16 +199,23 @@ describe('nothing waits longer than 10 s without words', () => {
     source.dispose();
   });
 
-  it('a creation beside an open run: the message after 10 s, the run stays, nothing is sent alone', async () => {
+  it('a creation beside an open run: after 10 s nobody knows, the run stays, nothing is sent alone', async () => {
     const server = backend('RUNNING');
     const source = await opened(server);
     server.control.silent = (line) => line === 'create';
     void source.startComparison();
     await vi.advanceTimersByTimeAsync(10_100);
-    expect(source.getState().notice).toContain('No new run was created.');
+    expect(source.getState().notice).toContain(PERHAPS);
+    expect(source.getState().notice).not.toContain('No new run was created.');
     expect(source.getState().runIds).toEqual(ids);
     await vi.advanceTimersByTimeAsync(30_000);
     expect(server.keys).toHaveLength(1);
+    // the words promise the same request
+    server.control.silent = () => false;
+    await source.startComparison();
+    expect(server.keys).toHaveLength(2);
+    expect(server.keys[0]).toBe(server.keys[1]);
+    expect(source.getState().notice).toBeNull();
     source.dispose();
   });
 

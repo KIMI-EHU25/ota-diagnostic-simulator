@@ -319,6 +319,33 @@ describe('what the timer, "Try again", "Repeat" and "Play" may send', () => {
     });
   }
 
+  for (const [answer, known] of [
+    [409, true],
+    [429, true],
+    [500, false],
+    [503, false],
+    ['reset', false],
+    ['no JSON', false],
+    ['two ids', false],
+  ] as const) {
+    it(`a new run beside an open one fails (${answer}): the page says only what is known`, async () => {
+      const server = backend('RUNNING');
+      const odd = { 'no JSON': 'made', 'two ids': JSON.stringify({ session_ids: ids.slice(1) }) };
+      const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) =>
+        typeof answer === 'string' && answer in odd && String(input).endsWith('/comparisons/50')
+          ? new Response(odd[answer as keyof typeof odd], { status: 201 })
+          : server.fetchImpl(input, init)) as typeof fetch;
+      const source = createLiveSource({ baseUrl: base, fetchImpl, sessionIds: ids });
+      await source.startComparison();
+      if (typeof answer === 'number' || answer === 'reset') server.fail('create', answer);
+      await source.startComparison();
+      const { notice } = source.getState();
+      expect(notice?.includes('No new run was created.')).toBe(known);
+      expect(notice?.includes('It is not known whether a new run was created.')).toBe(!known);
+      source.dispose();
+    });
+  }
+
   it('a command pressed before the refusal does not take the message away', async () => {
     const server = backend();
     let release: () => void = () => undefined;

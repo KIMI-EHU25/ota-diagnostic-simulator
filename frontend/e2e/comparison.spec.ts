@@ -752,5 +752,19 @@ test.describe('responsive geometry', () => {
       expect(overflow).toBe(false);
       expect(await page.evaluate(() => window.scrollY)).toBe(0);
     });
+
+    test('open rules and limits stay inside the screen, and a value is not one letter wide', async ({
+      page,
+    }) => {
+      await gotoReady(page);
+      await page.getByRole('button', { name: 'Show rules and limits' }).click();
+      await expect(page.locator('.evidence-list').first()).toBeVisible();
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+      const widths = await page
+        .locator('.evidence-list dd')
+        .evaluateAll((values) => values.map((value) => value.getBoundingClientRect().width));
+      expect(widths.length).toBeGreaterThan(10);
+      expect(Math.min(...widths)).toBeGreaterThan(60);
+    });
   });
 });

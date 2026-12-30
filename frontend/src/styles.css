@@ -723,6 +723,16 @@ main {
   overflow-wrap: anywhere;
 }
 
+/* Side by side, a label leaves its value no more than the width of one letter here. */
+@media (max-width: 760px) {
+  .evidence-list {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .evidence-list > div + div dt {
+    margin-top: 4px;
+  }
+}
+
 .history-list {
   padding-left: 18px;
   margin: 0;

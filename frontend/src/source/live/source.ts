@@ -49,6 +49,9 @@ export interface LiveComparisonSource extends ComparisonSource {
 const LIVE_SPEEDS = [10, 30, 60, 120] as const;
 const TERMINAL = new Set(['FINISHED', 'CANCELLED']);
 const PAUSED = new Set(['OPERATOR_PAUSED', 'RESTART_PAUSED']);
+const NOT_CREATED = 'No new run was created.';
+const PERHAPS_CREATED =
+  'It is not known whether a new run was created. Press Compare 50% Conditions again: the same request is used.';
 const NO_ANSWER = `No answer after ${ANSWER_MS / 1000} s.`;
 /** After a command the state is read; this long at least, also when the command took all the time. */
 const READ_AFTER_MS = 1_000;
@@ -497,11 +500,13 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
           // beside an open run: change only the message, never the run, and never retry by itself
           const clean = message.replace(' Trying again.', '');
           noticeSeq += 1;
+          // Only a refusal says that nothing was created; everything else leaves it open.
+          const refused = httpStatus !== undefined && httpStatus >= 400 && httpStatus < 500;
           state = {
             ...state,
             status: 'ready',
             error: null,
-            notice: `No new run was created. ${clean}`,
+            notice: `${refused ? NOT_CREATED : PERHAPS_CREATED} ${clean}`,
           };
           emit();
         } else {
@@ -539,7 +544,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
         try {
           return { ok, status, reason: null, body: JSON.parse(text) as unknown };
         } catch {
-          return { ok: false, status: 400, reason: null, body: null };
+          return { ok: false, status, reason: null, body: null };
         }
       });
     } catch {
@@ -561,7 +566,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
       ids.some((id) => typeof id !== 'string') ||
       new Set(ids).size !== 3
     ) {
-      return failCreate('The comparison did not name three different sessions.', 400);
+      return failCreate('The comparison did not name three different sessions.', answer.status);
     }
     attemptKey = null;
     createPending = false;
