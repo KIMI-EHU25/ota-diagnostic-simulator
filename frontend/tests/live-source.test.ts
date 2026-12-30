@@ -894,6 +894,7 @@ describe('failed replacement and single start', () => {
     await vi.waitFor(() => expect(source.getState().vehicles.length).toBe(3));
     expect(source.getState().hasUnstarted).toBe(true);
     const result = await source.startVehicle!(ids[0]);
+    expect(result).toHaveLength(1);
     expect(result[0].outcome).toBe('done');
     expect(w.started).toEqual({ [ids[0]]: 1, [ids[1]]: 0, [ids[2]]: 0 });
     source.dispose();

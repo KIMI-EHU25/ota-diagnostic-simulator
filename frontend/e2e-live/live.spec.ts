@@ -38,7 +38,7 @@ function requests(page: Page): string[] {
 const posts = (log: string[]) => log.filter((x) => x.startsWith('POST')).sort();
 const runIds = (page: Page) => new URL(page.url()).searchParams.get('run')?.split(',') ?? [];
 
-async function contrastViolations(page: Page): Promise<string[]> {
+async function contrastViolations(page: Page): Promise<{ count: number; violations: string[] }> {
   return page.evaluate(() => {
     const rgb = (c: string) => (c.match(/[\d.]+/g) ?? []).slice(0, 3).map(Number);
     const lum = (c: number[]) => {
@@ -62,11 +62,22 @@ async function contrastViolations(page: Page): Promise<string[]> {
       return bg;
     };
     const out: string[] = [];
-    const nodes = document.querySelectorAll<HTMLElement>(
-      'main h1, main h2, main .link-state, main .not-current-note, main td .val, main .vehicle-head b, main .command-results li, main .dock-state b, main .dock-state small',
-    );
-    for (const el of nodes) {
+    const parents: HTMLElement[] = [];
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    let node = walker.nextNode();
+    while (node !== null) {
+      if ((node.textContent ?? '').trim().length > 0) {
+        const el = node.parentElement;
+        if (el !== null && !['SCRIPT', 'STYLE', 'NOSCRIPT'].includes(el.tagName)) parents.push(el);
+      }
+      node = walker.nextNode();
+    }
+    let count = 0;
+    for (const el of parents) {
       if (el.offsetParent === null) continue;
+      if (el.closest('button:disabled, [aria-disabled="true"]') !== null) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0) continue;
       const style = getComputedStyle(el);
       const bg = background(el);
       let opacity = 1;
@@ -79,9 +90,13 @@ async function contrastViolations(page: Page): Promise<string[]> {
       const a = lum(fg);
       const b = lum(bg);
       const ratio = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
-      if (ratio < 4.5) out.push(`${el.tagName}.${el.className} ${ratio.toFixed(2)}`);
+      count += 1;
+      if (ratio < 4.5)
+        out.push(
+          `${el.tagName}.${el.className} ${ratio.toFixed(2)} ${(el.textContent ?? '').trim().slice(0, 30)}`,
+        );
     }
-    return out;
+    return { count, violations: out };
   });
 }
 
@@ -108,6 +123,24 @@ async function rows(page: Page): Promise<Record<string, Record<string, string>>>
   });
 }
 
+async function headTimes(page: Page): Promise<Record<string, number>> {
+  return page.evaluate(() => {
+    const out: Record<string, number> = {};
+    const shared = document.querySelector('.dock-state small')?.textContent ?? '';
+    const sharedAt = shared.match(/^t = ([\d,]+) s/);
+    for (const th of document.querySelectorAll<HTMLElement>('th.vehicle-head')) {
+      const text = th.querySelector('.vehicle-time')?.textContent ?? shared;
+      const at = text.match(/t = ([\d,]+) s/);
+      out[th.dataset.vehicle!] = at
+        ? Number(at[1].replace(/,/g, ''))
+        : sharedAt
+          ? Number(sharedAt[1].replace(/,/g, ''))
+          : -1;
+    }
+    return out;
+  });
+}
+
 test('way of a person: create, stop at 600, values, play, three ends', async ({ browser }) => {
   const page = await browser.newPage();
   const log = requests(page);
@@ -123,24 +156,52 @@ test('way of a person: create, stop at 600, values, play, three ends', async ({ 
   await expect(page.getByText('All three owners last saw 50 %')).toBeVisible();
   const atStop = await rows(page);
   expect(Object.keys(atStop)).toHaveLength(3);
-  const owners = Object.values(atStop).map((r) => r.owner);
-  expect(owners.filter((x) => x.startsWith('50 %'))).toHaveLength(2);
-  expect(owners.filter((x) => x.startsWith('Unknown now'))).toHaveLength(1);
-  expect(Object.values(atStop).some((r) => r.received.includes('750 of 1,000 MB'))).toBe(true);
-  expect(Object.values(atStop).some((r) => r.received.includes('500 of 1,000 MB'))).toBe(true);
-  expect(Object.values(atStop).some((r) => r.received.startsWith('Unknown now'))).toBe(true);
-  expect(Object.values(atStop).some((r) => r.moving.includes('0 Mbps'))).toBe(true);
+  const tuple = Object.values(atStop).map((r) => `${r.owner}|${r.received}|${r.moving}|${r.age}`);
+  expect(tuple).toHaveLength(3);
   expect(
-    Object.values(atStop).some(
-      (r) => r.moving.includes('10 Mbps') && !r.moving.startsWith('Unknown'),
+    tuple.some(
+      (x) =>
+        x.startsWith('Unknown now was 50 %') &&
+        x.includes('Unknown now was 50 %, 500 MB') &&
+        x.includes('Unknown now was 10 Mbps') &&
+        x.includes('200 s'),
     ),
   ).toBe(true);
-  expect(Object.values(atStop).some((r) => r.age.includes('200 s'))).toBe(true);
+  expect(
+    tuple.some(
+      (x) =>
+        x.startsWith('50 %|') &&
+        x.includes('500 of 1,000 MB') &&
+        /(?:^|\D)0 Mbps/.test(x) &&
+        x.includes('0 s Received at t = 600 s'),
+    ),
+  ).toBe(true);
+  expect(
+    tuple.some(
+      (x) =>
+        x.startsWith('50 %|') &&
+        x.includes('750 of 1,000 MB') &&
+        x.includes('10 Mbps') &&
+        x.includes('0 s Received at t = 600 s'),
+    ),
+  ).toBe(true);
+  const stopPosts = posts(log).length;
+  await page.reload();
+  await page.waitForSelector('text=What does the owner see?');
+  expect(await runIds(page)).toHaveLength(3);
+  expect(Object.keys(await rows(page))).toHaveLength(3);
+  expect(posts(log).slice(stopPosts)).toEqual([]);
   await page.getByRole('button', { name: 'Play' }).click();
   await expect(page.getByText('One failed, one completed and one unconfirmed')).toBeVisible({
     timeout: 30_000,
   });
   await expect(page.locator('.link-state')).toHaveText('Ended');
+  const endPosts = posts(log).length;
+  await page.reload();
+  await page.waitForSelector('text=What does the owner see?');
+  expect(await runIds(page)).toHaveLength(3);
+  expect(Object.keys(await rows(page))).toHaveLength(3);
+  expect(posts(log).slice(endPosts)).toEqual([]);
   await page.close();
 });
 
@@ -150,6 +211,7 @@ test('address: reload, second window, back/forward and slow starts', async ({ br
   await openLive(page);
   const first = await startRun(page);
   await page.getByRole('button', { name: 'Pause' }).click();
+  await expect(page.locator('.command-results')).toContainText('Pause:');
   const before = log.length;
   await page.reload();
   await page.waitForSelector('text=What does the owner see?');
@@ -168,6 +230,7 @@ test('address: reload, second window, back/forward and slow starts', async ({ br
   const second = runIds(page);
   expect(second).not.toEqual(first);
   await page.waitForSelector('text=What does the owner see?');
+  await expect(page.locator('.command-results')).not.toContainText('Pause:');
   await page.goBack();
   await page.waitForSelector('text=What does the owner see?');
   expect(runIds(page)).toEqual(first);
@@ -203,29 +266,39 @@ test('killed backend: reconnect at the table, paused by restart, play goes on to
   await startRun(page);
   await page.getByRole('button', { name: '120x' }).click();
   await sleep(700);
-  const before = await page.locator('.dock-state small').innerText();
+  const before = await headTimes(page);
   fs.writeFileSync(path.join(FLAGS, 'kill'), '');
   const started = Date.now();
   while (!fs.existsSync(path.join(FLAGS, 'down'))) await sleep(40);
   await expect(page.locator('.link-state')).toContainText('Reconnecting', { timeout: 3000 });
   await expect(page.locator('[data-not-current="true"]')).toHaveCount(1);
   await expect(page.locator('.not-current-note')).toContainText('values are not current');
-  expect(await contrastViolations(page)).toEqual([]);
+  const contrast = await contrastViolations(page);
+  expect(contrast.count).toBeGreaterThanOrEqual(150);
+  expect(contrast.violations).toEqual([]);
   expect(Date.now() - started).toBeLessThan(6000);
   fs.writeFileSync(path.join(FLAGS, 'up'), '');
   while (!fs.existsSync(path.join(FLAGS, 'ready'))) await sleep(40);
   await expect(page.locator('.link-state')).toContainText('Paused by a backend restart', {
     timeout: 20000,
   });
+  const paused = await headTimes(page);
+  for (const code of Object.keys(before)) {
+    expect(paused[code]).toBeGreaterThanOrEqual(before[code]);
+  }
   await page.getByRole('button', { name: 'Play' }).click();
   await expect(page.locator('.dock-state small')).toContainText('t = 600 s', { timeout: 30000 });
+  const atBarrier = await headTimes(page);
+  for (const code of Object.keys(before)) {
+    expect(atBarrier[code]).toBeGreaterThanOrEqual(before[code]);
+    expect(atBarrier[code]).toBe(600);
+  }
   await expect(page.locator('.dock-state b')).toHaveText('Paused');
   await page.getByRole('button', { name: 'Play' }).click();
   await expect(page.getByText('One failed, one completed and one unconfirmed')).toBeVisible({
     timeout: 30000,
   });
   expect(await page.locator('.link-state').innerText()).toBe('Ended');
-  expect(before).not.toBe(await page.locator('.dock-state small').innerText());
   await page.close();
 });
 
@@ -278,6 +351,7 @@ test('commands: pause, play, speed, one 503 then Repeat, one start refused then 
   await expect(p2.locator('.command-results')).toContainText('Limit reached.');
   await p2.locator('.command-results').getByRole('button', { name: 'Start this vehicle' }).click();
   await expect(p2.locator('.command-results')).toContainText('Start:');
+  await expect(p2.locator('.command-results li')).toHaveCount(1);
   await expect(p2.locator('.command-results')).not.toContainText('Limit reached. Repe');
   expect(startCalls.length).toBeGreaterThanOrEqual(4);
   await p2.unroute('**/start');
@@ -287,6 +361,7 @@ test('commands: pause, play, speed, one 503 then Repeat, one start refused then 
 test('looks, contrast, keyboard and nothing forbidden on the page or in requests', async ({
   browser,
 }) => {
+  let textCount = 0;
   for (const [width, height] of [
     [1440, 900],
     [390, 844],
@@ -304,10 +379,34 @@ test('looks, contrast, keyboard and nothing forbidden on the page or in requests
       cw: document.documentElement.clientWidth,
     }));
     expect(size.sw).toBeLessThanOrEqual(size.cw);
-    expect(await contrastViolations(page)).toEqual([]);
+    const contrast = await contrastViolations(page);
+    textCount += contrast.count;
+    expect(contrast.violations).toEqual([]);
     expect(consoleErrors).toEqual([]);
     for (const h of await page.locator('th.vehicle-head').all()) await expect(h).toBeVisible();
     expect(await page.locator('th.vehicle-head').count()).toBe(3);
+    const outside = await page.evaluate(() => {
+      const heads = Object.fromEntries(
+        [...document.querySelectorAll<HTMLElement>('th.vehicle-head')].map((h) => [
+          h.dataset.vehicle!,
+          h.getBoundingClientRect(),
+        ]),
+      );
+      const bad: string[] = [];
+      for (const td of document.querySelectorAll<HTMLElement>('td[data-row]')) {
+        const head = heads[td.dataset.vehicle!];
+        const r = td.getBoundingClientRect();
+        if (!head || r.left < head.left - 2 || r.right > head.right + 2)
+          bad.push(`cell ${td.dataset.vehicle} ${td.dataset.row}`);
+        for (const child of td.querySelectorAll<HTMLElement>('*')) {
+          const c = child.getBoundingClientRect();
+          if (c.width > 0 && (c.left < r.left - 2 || c.right > r.right + 2))
+            bad.push(`${child.tagName} ${td.dataset.row}`);
+        }
+      }
+      return bad.slice(0, 10);
+    });
+    expect(outside).toEqual([]);
     const text = await page.locator('body').innerText();
     expect(text).not.toMatch(
       /healthy|actual_stall|stale_display|missing_telemetry|ground.?truth|\/lab/i,
@@ -347,4 +446,206 @@ test('looks, contrast, keyboard and nothing forbidden on the page or in requests
       await cancelAll();
     }
   }
+  expect(textCount).toBeGreaterThanOrEqual(150);
+});
+
+async function tabTo(page: Page, name: string): Promise<void> {
+  for (let i = 0; i < 100; i += 1) {
+    await page.keyboard.press('Tab');
+    const active = await page.evaluate(() => (document.activeElement?.textContent ?? '').trim());
+    if (active === name) return;
+  }
+  throw new Error(`Tab never reached ${name}`);
+}
+
+test('the whole way is usable by keyboard alone', async ({ browser }) => {
+  const page = await browser.newPage();
+  await openLive(page);
+  await tabTo(page, 'Compare 50% Conditions');
+  await page.keyboard.press('Enter');
+  await page.waitForURL(/\?run=/);
+  await page.waitForSelector('text=What does the owner see?');
+  await tabTo(page, 'Pause');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('.command-results')).toContainText('Pause:');
+  await tabTo(page, 'Play');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('.command-results')).toContainText('Play:');
+  await tabTo(page, '120x');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('.command-results')).toContainText('Speed 120x:');
+  await page.close();
+});
+
+test('a refused new run keeps the open run usable, can be closed, and is not retried', async ({
+  browser,
+}) => {
+  const page = await browser.newPage();
+  const log = requests(page);
+  let creations = 0;
+  await page.route('**/comparisons/50', async (route) => {
+    creations += 1;
+    if (creations === 1) await route.continue();
+    else if (creations === 2)
+      await route.fulfill({
+        status: 429,
+        contentType: 'application/json',
+        body: '{"message":"Limit reached."}',
+      });
+    else
+      await route.fulfill({
+        status: 503,
+        contentType: 'application/json',
+        body: '{"message":"busy"}',
+      });
+  });
+  await openLive(page);
+  const ids = await startRun(page);
+  await page.getByRole('button', { name: 'Pause' }).click();
+  await page.getByRole('button', { name: 'Compare 50% Conditions' }).click();
+  await expect(page.locator('.banner-notice')).toContainText('No new run was created.');
+  await expect(page.locator('.banner-notice')).toContainText('Limit reached.');
+  await expect(page.locator('.banner-notice')).not.toContainText('Trying again');
+  expect(runIds(page)).toEqual(ids);
+  await expect(page.getByRole('button', { name: 'Pause' })).toBeDisabled();
+  await page.getByRole('button', { name: '120x' }).click();
+  await expect(page.locator('.command-results')).toContainText('Speed 120x:');
+  await expect(page.locator('.banner-notice')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Compare 50% Conditions' }).click();
+  await expect(page.locator('.banner-notice')).toContainText('busy');
+  const at = posts(log).filter((x) => x.includes('/comparisons/50')).length;
+  await sleep(3000);
+  expect(posts(log).filter((x) => x.includes('/comparisons/50')).length).toBe(at);
+  expect(runIds(page)).toEqual(ids);
+  await page.locator('.banner-notice').getByRole('button', { name: 'Close' }).click();
+  await expect(page.locator('.banner-notice')).toHaveCount(0);
+  expect(runIds(page)).toEqual(ids);
+  await page.close();
+});
+
+test('a refusal while the open run pauses keeps the paused state', async ({ browser }) => {
+  const page = await browser.newPage();
+  let release: () => void = () => undefined;
+  let n = 0;
+  await page.route('**/comparisons/50', async (route) => {
+    if (n++ === 0) return route.continue();
+    await new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await route.fulfill({
+      status: 429,
+      contentType: 'application/json',
+      body: '{"message":"Limit reached."}',
+    });
+  });
+  await openLive(page);
+  const ids = await startRun(page);
+  await page.getByRole('button', { name: 'Compare 50% Conditions' }).click();
+  await page.getByRole('button', { name: 'Pause' }).click();
+  await expect(page.locator('.dock-state b')).toHaveText('Paused');
+  release();
+  await expect(page.locator('.banner-notice')).toContainText('Limit reached.');
+  await expect(page.locator('.dock-state b')).toHaveText('Paused');
+  await expect(page.getByRole('button', { name: 'Play' })).toBeEnabled();
+  expect(runIds(page)).toEqual(ids);
+  await page.close();
+});
+
+test('the first creation is tried again with the same key when the connection breaks', async ({
+  browser,
+}) => {
+  const page = await browser.newPage();
+  const keys: string[] = [];
+  await page.route('**/comparisons/50', async (route) => {
+    keys.push(route.request().headers()['idempotency-key'] ?? '');
+    if (keys.length === 1) await route.abort('connectionreset');
+    else await route.continue();
+  });
+  await openLive(page);
+  await page.getByRole('button', { name: 'Compare 50% Conditions' }).click();
+  await page.waitForURL(/\?run=/, { timeout: 15000 });
+  await page.waitForSelector('text=What does the owner see?');
+  expect(keys.length).toBe(2);
+  expect(keys[0]).toBe(keys[1]);
+  expect(runIds(page)).toHaveLength(3);
+  await page.close();
+});
+
+test('a new run is tried again after the backend was away, and its ids reach the address', async ({
+  browser,
+}) => {
+  for (const f of ['kill', 'up', 'down', 'ready']) fs.rmSync(path.join(FLAGS, f), { force: true });
+  const page = await browser.newPage();
+  await openLive(page);
+  fs.writeFileSync(path.join(FLAGS, 'kill'), '');
+  while (!fs.existsSync(path.join(FLAGS, 'down'))) await sleep(40);
+  await page.getByRole('button', { name: 'Compare 50% Conditions' }).click();
+  await expect(page.getByText('Trying again')).toBeVisible({ timeout: 5000 });
+  fs.writeFileSync(path.join(FLAGS, 'up'), '');
+  while (!fs.existsSync(path.join(FLAGS, 'ready'))) await sleep(40);
+  await page.waitForURL(/\?run=/, { timeout: 20000 });
+  await page.waitForSelector('text=What does the owner see?');
+  expect(runIds(page)).toHaveLength(3);
+  await expect(page.locator('th.vehicle-head')).toHaveCount(3);
+  await page.close();
+});
+
+test('without a table, a refused new run shows its reason', async ({ browser }) => {
+  const page = await browser.newPage();
+  await openLive(
+    page,
+    `${LIVE}?run=11111111-1111-4111-8111-111111111111,22222222-2222-4222-8222-222222222222,33333333-3333-4333-8333-333333333333`,
+  );
+  await expect(page.getByText('This run does not exist on this backend.')).toBeVisible();
+  await page.route('**/comparisons/50', (route) =>
+    route.fulfill({
+      status: 429,
+      contentType: 'application/json',
+      body: '{"message":"Limit reached."}',
+    }),
+  );
+  await page.getByRole('button', { name: 'Compare 50% Conditions' }).click();
+  await expect(page.getByText('Limit reached.')).toBeVisible();
+  await expect(page.locator('h1')).toContainText('could not be loaded');
+  await page.close();
+});
+
+test('Play starts and lists only a vehicle that has not begun', async ({ browser }) => {
+  const page = await browser.newPage();
+  let n = 0;
+  await page.route('**/start', async (route) => {
+    if (n++ === 0)
+      await route.fulfill({
+        status: 429,
+        contentType: 'application/json',
+        body: '{"message":"Limit reached."}',
+      });
+    else await route.continue();
+  });
+  await openLive(page);
+  await page.getByRole('button', { name: 'Compare 50% Conditions' }).click();
+  await page.waitForURL(/\?run=/);
+  await expect(page.locator('.command-results')).toContainText('Limit reached.');
+  await page.getByRole('button', { name: 'Play', exact: true }).click();
+  await expect(page.locator('.command-results')).toContainText('Play:');
+  await expect(page.locator('.command-results li')).toHaveCount(1);
+  await expect(page.locator('.command-results')).not.toContainText('was not asked');
+  await page.close();
+});
+
+test('old command results go with their run', async ({ browser }) => {
+  const page = await browser.newPage();
+  await openLive(page);
+  const first = await startRun(page);
+  await page.getByRole('button', { name: 'Pause' }).click();
+  await expect(page.locator('.command-results')).toContainText('Pause:');
+  await page.getByRole('button', { name: 'Compare 50% Conditions' }).click();
+  await page.waitForFunction(
+    (old) => new URL(location.href).searchParams.get('run') !== old,
+    first.join(','),
+  );
+  await page.waitForSelector('text=What does the owner see?');
+  await expect(page.locator('.command-results')).toContainText('Start:');
+  await expect(page.locator('.command-results')).not.toContainText(first[0]);
+  await page.close();
 });

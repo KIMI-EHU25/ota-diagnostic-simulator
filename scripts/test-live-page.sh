@@ -24,7 +24,7 @@ exec ./scripts/test-db.sh bash -c '
   OTA_API_TARGET="http://127.0.0.1:${BPORT}" npm run preview:live -- --port "$FPORT" >"$PREVLOG" 2>&1 & PREV=$!
   BASE="http://127.0.0.1:${FPORT}/live.html"
   for i in $(seq 1 200); do curl -sf "$BASE" >/dev/null && break; sleep 0.05; done
-  LIVE_URL="$BASE" API_URL="http://127.0.0.1:${BPORT}/api/v1" FLAGS="$FLAGS" ./node_modules/.bin/playwright test --config playwright.live.config.ts &
+  LIVE_URL="$BASE" API_URL="http://127.0.0.1:${BPORT}/api/v1" FLAGS="$FLAGS" ./node_modules/.bin/playwright test --config playwright.live.config.ts ${LIVE_GREP:+--grep "$LIVE_GREP"} &
   TESTPID=$!
   while kill -0 "$TESTPID" 2>/dev/null; do
     if [ -e "$FLAGS/kill" ] && [ ! -e "$FLAGS/down" ]; then kill -9 "$BACK" 2>/dev/null || true; wait "$BACK" 2>/dev/null || true; touch "$FLAGS/down"; fi
