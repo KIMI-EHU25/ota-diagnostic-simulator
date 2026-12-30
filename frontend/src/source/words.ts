@@ -21,6 +21,10 @@ export interface SourceWords {
   linkReconnecting: string;
   linkRestartPaused: string;
   linkEnded: string;
+  /** Only a live source shares its connection with the other windows of the browser. */
+  linkElsewhere?: string;
+  continueHere?: string;
+  notCurrentElsewhere?: string;
 }
 
 export const RECORDED_WORDS: SourceWords = {
@@ -69,4 +73,7 @@ export const LIVE_WORDS: SourceWords = {
   linkReconnecting: 'Reconnecting — values are not current',
   linkRestartPaused: 'Paused by a backend restart — press Play to go on',
   linkEnded: 'Ended',
+  linkElsewhere: 'The live connection is in another window. Values here are not current.',
+  continueHere: 'Continue here',
+  notCurrentElsewhere: 'These values are not current',
 };

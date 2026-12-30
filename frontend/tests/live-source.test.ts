@@ -119,6 +119,14 @@ function world(
       if (index < 0) return json(404, { code: 'NOT_FOUND', message: 'no such session' });
       return json(200, snapshots[index]);
     }
+    const page = /^\/sessions\/([^/]+)\/events\?limit=(\d+)&after_event_id=(\d+)$/.exec(path);
+    if (method === 'GET' && page !== null) {
+      const events = (bundles.find((s) => s.session_id === page[1])?.messages ?? [])
+        .filter((m) => m.event === 'session_event')
+        .map((m) => m.data as { event_id: number });
+      const items = events.filter((e) => e.event_id > Number(page[3])).slice(0, Number(page[2]));
+      return json(200, { items, next_cursor: null, up_to_event_id: events.length });
+    }
     if (method === 'GET' && /^\/sessions\/[^/]+\/stream/.test(path)) {
       const id = path.split('/')[2];
       options.onStream?.(id, init?.signal ?? undefined);

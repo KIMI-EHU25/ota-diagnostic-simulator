@@ -45,6 +45,7 @@ interface MatrixTableProps {
   provenance: { policyVersion: string; policyHash: string; engineVersion: string } | null;
   words: SourceWords;
   notCurrent?: boolean;
+  notCurrentNote?: string;
 }
 
 type RowKey =
@@ -440,6 +441,7 @@ export function MatrixTable({
   provenance,
   words,
   notCurrent = false,
+  notCurrentNote = words.linkReconnecting,
 }: MatrixTableProps) {
   const simAt = (entry: VehicleEntry): number | null => {
     const at = vehiclePositionMs?.[entry.vehicle.vehicle.synthetic_code];
@@ -656,7 +658,7 @@ export function MatrixTable({
       className={`matrix-panel${notCurrent ? ' is-not-current' : ''}`}
       data-not-current={notCurrent ? 'true' : undefined}
     >
-      {notCurrent && <p className="not-current-note">{words.linkReconnecting}</p>}
+      {notCurrent && <p className="not-current-note">{notCurrentNote}</p>}
       <div className="matrix-scroll">
         <table
           className="matrix"

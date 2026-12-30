@@ -788,3 +788,41 @@ describe('five small fixes', () => {
     expect(html).toContain('data-not-current="true"');
   });
 });
+
+describe('the live connection is in another window', () => {
+  const elsewhere = () => ({
+    ...sourceFor(stateWith({ link: 'elsewhere' })),
+    continueHere: vi.fn(),
+  });
+
+  it('says so in words, offers to continue here and marks the values as not current', () => {
+    const html = renderToStaticMarkup(<ComparisonPage source={elsewhere()} />);
+    expect(html).toContain(
+      'The live connection is in another window. Values here are not current.',
+    );
+    expect(html).toMatch(/<button[^>]*>Continue here<\/button>/);
+    expect(html).toContain('data-not-current="true"');
+    expect(html).toContain('These values are not current');
+    expect((html.match(/role="status"/g) ?? []).length).toBe(1);
+  });
+
+  it('the shown state may be old, so Play and Pause are both left to the source', () => {
+    for (const paused of [true, false]) {
+      const source = { ...elsewhere(), getState: () => stateWith({ link: 'elsewhere', paused }) };
+      const html = renderToStaticMarkup(<ComparisonPage source={source} />);
+      for (const name of ['Play', 'Pause'])
+        expect(html.match(new RegExp(`<button[^>]*>${name}</button>`))?.[0]).not.toContain(
+          'disabled',
+        );
+    }
+  });
+
+  it('no other link offers to continue here', () => {
+    for (const link of ['live', 'reconnecting', 'restart-paused', 'ended'] as const) {
+      const source = { ...elsewhere(), getState: () => stateWith({ link }) };
+      expect(renderToStaticMarkup(<ComparisonPage source={source} />)).not.toContain(
+        'Continue here',
+      );
+    }
+  });
+});

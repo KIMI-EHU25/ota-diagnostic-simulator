@@ -1,0 +1,223 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import rawStreams from './fixtures/live/live-streams.json';
+import { createLiveSource } from '@/source/live';
+
+/** What the page says and sends when an answer does not come. */
+interface Snapshot {
+  session: { runner_state: string };
+}
+const base = 'http://live.test/api/v1';
+const bundles = (
+  rawStreams as unknown as {
+    scenarios: {
+      name: string;
+      session_id: string;
+      messages: { event: string | null; data: unknown }[];
+    }[];
+  }
+).scenarios.filter((s) => s.name.startsWith('bundle '));
+const ids = bundles.map((s) => s.session_id);
+
+/** `silent`: requests that get no answer; `works`: the backend did it all the same. */
+function backend(runner: string) {
+  const states = new Map(
+    bundles.map((s) => {
+      const state = structuredClone(s.messages.find((m) => m.event === 'state')!.data) as Snapshot;
+      state.session.runner_state = runner;
+      return [s.session_id, state];
+    }),
+  );
+  const log: string[] = [];
+  const keys: (string | null)[] = [];
+  const control = { silent: (_line: string) => false, works: false, waiting: 0 };
+  const ok = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
+  const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const path = String(input).replace(`${base}/`, '').split('?')[0];
+    const [, id, verb] = path.split('/');
+    const create = path === 'comparisons/50';
+    const line = create ? 'create' : `${'ABC'[ids.indexOf(id)]} ${verb}`;
+    log.push(line);
+    if (create) keys.push(new Headers(init?.headers).get('Idempotency-Key'));
+    const silent = control.silent(line);
+    const next = { start: 'RUNNING', resume: 'RUNNING', pause: 'OPERATOR_PAUSED' }[verb];
+    if (next !== undefined && (!silent || control.works))
+      states.get(id)!.session.runner_state = next;
+    if (silent) {
+      const { signal } = init!;
+      control.waiting += 1;
+      return new Promise((_resolve, reject) => {
+        signal!.addEventListener('abort', () => {
+          control.waiting -= 1;
+          reject(new DOMException('aborted', 'AbortError'));
+        });
+      });
+    }
+    if (verb === 'stream') {
+      const { signal } = init!;
+      const start = (controller: ReadableStreamDefaultController) =>
+        signal!.addEventListener('abort', () => controller.error(signal!.reason));
+      return new Response(new ReadableStream({ start }), { status: 200 });
+    }
+    return ok(create ? { session_ids: ids } : verb === 'diagnostics' ? states.get(id) : {});
+  }) as typeof fetch;
+  return { fetchImpl, control, keys, log, states, take: () => log.splice(0).sort() };
+}
+const outcomes = (lines: readonly { outcome: string }[]) => lines.map((line) => line.outcome);
+/** What was asked of the vehicles, without the reads. */
+const sent = (log: string[]) => log.filter((line) => !/ (diagnostics|stream)$/.test(line));
+const all = (verb: string) => ['A', 'B', 'C'].map((name) => `${name} ${verb}`);
+
+async function opened(server: ReturnType<typeof backend>, visible = true) {
+  const browserWindow = { locks: null, visible: () => visible, watch: () => () => undefined };
+  const { fetchImpl } = server;
+  const source = createLiveSource({ baseUrl: base, fetchImpl, sessionIds: ids, browserWindow });
+  await source.startComparison();
+  server.take();
+  return source;
+}
+/** The answer, or null while it is still waited for. */
+function watched<T>(promise: Promise<T>) {
+  const result: { value: T | null } = { value: null };
+  void promise.then((value) => (result.value = value));
+  return result;
+}
+
+describe('nothing waits longer than 10 s without words', () => {
+  beforeEach(() => void vi.useFakeTimers());
+  afterEach(() => void vi.useRealTimers());
+
+  it('a command: not confirmed after 10 s, the state is read, the connection is free, Repeat works', async () => {
+    const server = backend('RUNNING');
+    const source = await opened(server);
+    server.control.silent = (line) => line === 'B pause';
+    const pause = watched(source.pause());
+    await vi.advanceTimersByTimeAsync(9_900);
+    expect(pause.value).toBeNull();
+    server.take();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(outcomes(pause.value!)).toEqual(['done', 'not-confirmed', 'done']);
+    expect(pause.value![1].reason).toBe('No answer after 10 s.');
+    expect(server.take()).toEqual(['B diagnostics']);
+    expect(server.control.waiting).toBe(0);
+    server.control.silent = () => false;
+    const again = await source.retry();
+    expect(outcomes(again)).toEqual(['done', 'done', 'done']);
+    const asked = server.log.slice();
+    expect(asked.slice(0, 3).sort()).toEqual(all('diagnostics'));
+    expect(asked.filter((line) => line.endsWith('pause'))).toEqual(['B pause']);
+    source.dispose();
+  });
+
+  for (const [verb, runner] of [
+    ['pause', 'RUNNING'],
+    ['play', 'OPERATOR_PAUSED'],
+    ['play', 'CREATED'],
+  ] as const) {
+    it(`${verb} from ${runner} worked and only its answer was lost: Repeat sends nothing and says done`, async () => {
+      const server = backend(runner);
+      const source = await opened(server);
+      server.control.silent = (line) => /^A (pause|resume|start)$/.test(line);
+      server.control.works = true;
+      const first = watched(source[verb]());
+      await vi.advanceTimersByTimeAsync(10_100);
+      expect(first.value![0].outcome).toBe('not-confirmed');
+      server.take();
+      expect(outcomes(await source.retry())).toEqual(['done', 'done', 'done']);
+      expect(sent(server.take())).toEqual([]);
+      source.dispose();
+    });
+  }
+
+  it('a backend that is silent for everything: the words come all the same', async () => {
+    const server = backend('RUNNING');
+    const source = await opened(server);
+    server.control.silent = () => true;
+    const pause = watched(source.pause());
+    await vi.advanceTimersByTimeAsync(11_100);
+    expect(outcomes(pause.value!)).toEqual(ids.map(() => 'not-confirmed'));
+    server.take();
+    // Repeat reads the state first; without it nobody knows what may be sent.
+    const again = watched(source.retry());
+    await vi.advanceTimersByTimeAsync(10_100);
+    expect(outcomes(again.value!)).toEqual(ids.map(() => 'not-confirmed'));
+    expect(sent(server.take())).toEqual([]);
+    server.control.silent = () => false;
+    expect(outcomes(await source.retry())).toEqual(['done', 'done', 'done']);
+    expect(sent(server.take())).toEqual(all('pause'));
+    source.dispose();
+  });
+
+  it('without a stream and without the state nothing is sent; Repeat is the same command again', async () => {
+    const server = backend('OPERATOR_PAUSED');
+    server.states.get(ids[0])!.session.runner_state = 'CREATED';
+    const source = await opened(server, false);
+    server.control.silent = (line) => line.endsWith('diagnostics');
+    const play = watched(source.play());
+    await vi.advanceTimersByTimeAsync(10_100);
+    expect(outcomes(play.value!)).toEqual(ids.map(() => 'not-confirmed'));
+    expect(sent(server.take())).toEqual([]);
+    server.control.silent = () => false;
+    // Play starts what has not begun and leaves the others, and so does its repetition.
+    const again = await source.retry();
+    expect(sent(server.take())).toEqual(['A start']);
+    expect(again.map((line) => line.vehicleId)).toEqual([ids[0]]);
+    source.dispose();
+  });
+
+  it('a start: not confirmed after 10 s, the run is shown, Repeat starts that vehicle', async () => {
+    const server = backend('CREATED');
+    server.control.silent = (line) => line === 'C start';
+    const source = createLiveSource({ baseUrl: base, fetchImpl: server.fetchImpl });
+    const starts = watched(source.startComparison());
+    await vi.advanceTimersByTimeAsync(10_100);
+    expect(outcomes(starts.value!)).toEqual(['done', 'done', 'not-confirmed']);
+    expect(source.getState().vehicles).toHaveLength(3);
+    server.control.silent = () => false;
+    server.take();
+    expect(outcomes(await source.retry())).toEqual(['done', 'done', 'done']);
+    expect(server.take().filter((line) => line.endsWith('start'))).toEqual(['C start']);
+    source.dispose();
+  });
+
+  it('a creation: like a broken connection after 10 s, then again with the same key', async () => {
+    const server = backend('CREATED');
+    server.control.silent = (line) => line === 'create';
+    const source = createLiveSource({ baseUrl: base, fetchImpl: server.fetchImpl });
+    void source.startComparison();
+    await vi.advanceTimersByTimeAsync(9_900);
+    expect(source.getState().status).toBe('loading');
+    await vi.advanceTimersByTimeAsync(200);
+    expect(source.getState().status).toBe('error');
+    expect(source.getState().error).toContain('Trying again');
+    server.control.silent = () => false;
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(source.getState().vehicles).toHaveLength(3);
+    expect(server.keys).toHaveLength(2);
+    expect(server.keys[0]).toBe(server.keys[1]);
+    source.dispose();
+  });
+
+  it('a creation beside an open run: the message after 10 s, the run stays, nothing is sent alone', async () => {
+    const server = backend('RUNNING');
+    const source = await opened(server);
+    server.control.silent = (line) => line === 'create';
+    void source.startComparison();
+    await vi.advanceTimersByTimeAsync(10_100);
+    expect(source.getState().notice).toContain('No new run was created.');
+    expect(source.getState().runIds).toEqual(ids);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(server.keys).toHaveLength(1);
+    source.dispose();
+  });
+
+  it('a stream that does not open: reconnecting after 10 s, not live', async () => {
+    const server = backend('RUNNING');
+    server.control.silent = (line) => line.endsWith('stream');
+    const source = await opened(server);
+    const links = new Set<string>();
+    source.subscribe(() => links.add(source.getState().link));
+    await vi.advanceTimersByTimeAsync(10_100);
+    expect([...links]).toContain('reconnecting');
+    source.dispose();
+  });
+});

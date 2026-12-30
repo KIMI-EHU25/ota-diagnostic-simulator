@@ -1194,8 +1194,12 @@ main {
   border-left-color: var(--med);
   color: var(--ink);
 }
-.link-state[data-link='restart-paused'] {
+.link-state[data-link='restart-paused'],
+.link-state[data-link='elsewhere'] {
   border-left-color: var(--med);
+}
+.link-state .btn {
+  margin-left: 10px;
 }
 .link-state[data-link='ended'] {
   border-left-color: var(--edge);

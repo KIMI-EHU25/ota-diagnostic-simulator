@@ -99,11 +99,13 @@ export function ComparisonPage({
       ? words.linkLive
       : state.link === 'reconnecting'
         ? words.linkReconnecting
-        : state.link === 'restart-paused'
-          ? words.linkRestartPaused
-          : state.link === 'ended'
-            ? words.linkEnded
-            : null;
+        : state.link === 'elsewhere'
+          ? (words.linkElsewhere ?? null)
+          : state.link === 'restart-paused'
+            ? words.linkRestartPaused
+            : state.link === 'ended'
+              ? words.linkEnded
+              : null;
 
   async function run(
     action: () => ReturnType<ComparisonSource['play']>,
@@ -153,6 +155,11 @@ export function ComparisonPage({
         {linkWord !== null && (
           <div className="link-state" data-link={state.link} role="status">
             {linkWord}
+            {state.link === 'elsewhere' && source.continueHere !== undefined && (
+              <button type="button" className="btn" onClick={() => source.continueHere?.()}>
+                {words.continueHere}
+              </button>
+            )}
           </div>
         )}
 
@@ -260,7 +267,10 @@ export function ComparisonPage({
                   onToggleRules={() => setRulesOpen((value) => !value)}
                   provenance={state.provenance}
                   words={words}
-                  notCurrent={state.link === 'reconnecting'}
+                  notCurrent={state.link === 'reconnecting' || state.link === 'elsewhere'}
+                  notCurrentNote={
+                    state.link === 'elsewhere' ? words.notCurrentElsewhere : words.linkReconnecting
+                  }
                 />
               </>
             )}

@@ -10,8 +10,12 @@ import type { SourceWords } from './words';
 
 export type SourceStatus = 'loading' | 'error' | 'ready';
 
-/** The recorded page is offline; a live source reports the link separately from report age. */
-export type SourceLink = 'none' | 'live' | 'reconnecting' | 'restart-paused' | 'ended';
+/**
+ * The recorded page is offline; a live source reports the link separately from report age.
+ * 'elsewhere': another window of this browser has the live connection.
+ */
+export type SourceLink =
+  'none' | 'live' | 'reconnecting' | 'elsewhere' | 'restart-paused' | 'ended';
 
 export type CommandOutcome = 'done' | 'refused' | 'not-confirmed';
 
@@ -91,5 +95,7 @@ export interface ComparisonSource {
   /** Start only one vehicle that is still CREATED (a refused start can be made up for). */
   startVehicle?(vehicleId: string): Promise<CommandResult>;
   dismissNotice?(): void;
+  /** Take the live connection from the window that has it. */
+  continueHere?(): void;
   dispose(): void;
 }

@@ -32,8 +32,10 @@ export function TransportDock({
   onNewRun,
 }: TransportDockProps) {
   const ready = state.status === 'ready';
-  const canPlay = ready && !state.ended && (state.paused || state.hasUnstarted === true);
-  const canPause = ready && !state.paused && !state.ended;
+  // Without the live connection the shown state may be old: the source reads it, then decides.
+  const old = state.link === 'elsewhere';
+  const canPlay = ready && !state.ended && (state.paused || state.hasUnstarted === true || old);
+  const canPause = ready && !state.ended && (!state.paused || old);
   const canSpeed = ready && !state.ended && state.capabilities.speeds.length > 0;
   const canSeek = ready && state.capabilities.seek;
   const words = state.words;
