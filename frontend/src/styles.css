@@ -1214,6 +1214,16 @@ main {
 .link-state[data-link='ended'] {
   border-left-color: var(--edge);
 }
+.last-update {
+  margin: 6px 0 0;
+  color: var(--ink2);
+  font-size: 12px;
+}
+.report-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
 .timing-panel {
   margin-top: 12px;
 }

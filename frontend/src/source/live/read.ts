@@ -291,6 +291,8 @@ export interface LiveVehicleRead {
   vehicle: VehicleAtPosition;
   originSimMs: number | null;
   positionMs: number | null;
+  /** The server's estimate, in virtual time; null while it has none. */
+  remainingMs: number | null;
 }
 
 /** Read one snapshot + the client's samples into the page's vehicle shape. */
@@ -325,6 +327,7 @@ export function readLiveVehicle(snapshot: LiveSnapshot, client: LiveClient): Liv
   const latency = reading(readings, 'latency_ms');
   const storage = reading(readings, 'storage_available_bytes');
   const reportedVersion = reading(readings, 'reported_version');
+  const eta = reading(readings, 'eta_ms');
   const hasReport = lastSource !== null && lastDelivered !== null;
   const lastSample = hasReport
     ? (client.samples.find(
@@ -427,5 +430,6 @@ export function readLiveVehicle(snapshot: LiveSnapshot, client: LiveClient): Liv
     vehicle,
     originSimMs: origin,
     positionMs: origin === null ? null : Math.max(0, simMs - origin),
+    remainingMs: eta.state === 'CURRENT' ? integer(eta.value, 'readings.eta_ms.value') : null,
   };
 }

@@ -23,11 +23,27 @@ export interface BrowserWindow {
   visible(): boolean;
   /** Tells when the window is shown, hidden or used; the answer ends the listening. */
   watch(on: { shown: () => void; hidden: () => void; used: () => void }): () => void;
+  /** Hand a file to the person, as a download. */
+  save(name: string, content: Blob): void;
+}
+
+function download(name: string, content: Blob): void {
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(content);
+  link.download = name;
+  link.click();
+  // The browser has taken the file over by then; the address keeps it in memory.
+  setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
 }
 
 export function thisWindow(): BrowserWindow {
   if (typeof document === 'undefined')
-    return { locks: null, visible: () => true, watch: () => () => undefined };
+    return {
+      locks: null,
+      visible: () => true,
+      watch: () => () => undefined,
+      save: () => undefined,
+    };
   const visible = (): boolean => document.visibilityState === 'visible';
   return {
     locks: 'locks' in navigator ? navigator.locks : null,
@@ -44,6 +60,7 @@ export function thisWindow(): BrowserWindow {
         window.addEventListener(kind, on.used, options);
       return () => listening.abort();
     },
+    save: download,
   };
 }
 

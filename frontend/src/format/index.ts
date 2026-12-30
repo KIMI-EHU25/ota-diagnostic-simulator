@@ -61,6 +61,11 @@ export function formatEta(milliseconds: number): string {
   return `About ${Math.max(1, Math.ceil(milliseconds / 1000))} s of download left`;
 }
 
+/** The clock on the wall, in the zone of the person: never used for an order or a duration. */
+export function formatClock(epochMs: number): string {
+  return new Date(epochMs).toLocaleTimeString('en-GB', { hour12: false });
+}
+
 /** Simulation milliseconds are absolute; t counts from t0. */
 export function tOf(simMs: number, t0SimMs: number): number {
   return (simMs - t0SimMs) / 1000;

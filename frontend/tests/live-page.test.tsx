@@ -826,3 +826,58 @@ describe('the live connection is in another window', () => {
     }
   });
 });
+
+describe('three times and the report on the live page', () => {
+  const clock = new Date(2026, 11, 30, 17, 9, 21).getTime();
+  const page = (overrides: Partial<SourceState>, extra: Partial<ComparisonSource> = {}) =>
+    renderToStaticMarkup(
+      <ComparisonPage source={{ ...sourceFor(stateWith(overrides)), ...extra }} />,
+    );
+  const codes = stateWith().vehicles.map((vehicle) => vehicle.vehicle.synthetic_code);
+  const moving = (html: string, code: string) =>
+    html.match(new RegExp(`data-row="moving" data-vehicle="${code}".*?</td>`))?.[0];
+
+  it('virtual time, estimate and clock time each carry their name', () => {
+    const html = page({
+      lastMessageAt: clock,
+      remainingMs: Object.fromEntries(codes.map((code, i) => [code, i === 1 ? null : 200_400])),
+    });
+    expect(html).toContain('t = 600 s · virtual time · 60x');
+    expect(html).toMatch(/Last update 17:09:21, clock time<\/p>/);
+    // the second vehicle has no estimate; for the third nothing is known at present
+    expect(moving(html, codes[0])).toContain(
+      'Estimate: about 201 s of download left, virtual time',
+    );
+    expect(moving(html, codes[1])).toContain('No time estimate');
+    expect(moving(html, codes[1])).not.toContain('Estimate:');
+  });
+
+  it('an unknown throughput has no estimate either', () => {
+    const html = page({ remainingMs: Object.fromEntries(codes.map((code) => [code, null])) });
+    const unknown = codes
+      .map((code) => moving(html, code)!)
+      .filter((c) => c.includes('Unknown now'));
+    expect(unknown).toHaveLength(1);
+    expect(unknown[0]).toContain('No time estimate');
+  });
+
+  it('while values are not current the time says that they are from then', () => {
+    for (const link of ['reconnecting', 'elsewhere'] as const)
+      expect(page({ link, lastMessageAt: clock })).toContain(
+        'Last update 17:09:21, clock time. The values are from then.',
+      );
+  });
+
+  it('each vehicle has its own two buttons for the report', () => {
+    const html = page({}, { saveReport: () => Promise.resolve([]) });
+    for (const code of codes)
+      for (const format of ['HTML', 'JSON'])
+        expect(html).toContain(`${format}<span class="vh"> report of ${code}</span>`);
+  });
+
+  it('a source without them, like the recording, shows no clock time, estimate or export', () => {
+    const html = page({});
+    for (const word of ['Last update', 'clock time', 'Estimate:', 'Save the report'])
+      expect(html).not.toContain(word);
+  });
+});

@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
-import type { CommandResult, ComparisonSource } from '@/source';
+import type { CommandResult, ComparisonSource, ReportFormat } from '@/source';
 import { assessVehicle } from '@/diagnosis';
 import { MatrixTable, type VehicleEntry } from '@/components/MatrixTable';
 import { TransportDock } from '@/components/TransportDock';
 import { CommandResults } from '@/components/CommandResults';
-import { formatAt } from '@/format';
+import { formatAt, formatClock } from '@/format';
 import { buildHeadline } from './headline';
 import { commandResultOf, repeatCommand } from './commands';
 
@@ -118,6 +118,13 @@ export function ComparisonPage({
     }
   }
 
+  const notCurrent = state.link === 'reconnecting' || state.link === 'elsewhere';
+  const saveReport = (code: string, format: ReportFormat): void => {
+    const id = state.vehicleSessionIds?.[code];
+    if (id !== undefined)
+      void run(() => source.saveReport?.(id, format), `${format.toUpperCase()} report`);
+  };
+
   const actions = {
     play: () => void run(() => source.play(), 'Play'),
     pause: () => void run(() => source.pause(), 'Pause'),
@@ -161,6 +168,13 @@ export function ComparisonPage({
               </button>
             )}
           </div>
+        )}
+
+        {state.lastMessageAt !== null && state.lastMessageAt !== undefined && (
+          <p className="last-update">
+            Last update {formatClock(state.lastMessageAt)}, clock time
+            {notCurrent && '. The values are from then.'}
+          </p>
         )}
 
         {!hasData && state.status === 'loading' && (
@@ -267,10 +281,12 @@ export function ComparisonPage({
                   onToggleRules={() => setRulesOpen((value) => !value)}
                   provenance={state.provenance}
                   words={words}
-                  notCurrent={state.link === 'reconnecting' || state.link === 'elsewhere'}
+                  notCurrent={notCurrent}
                   notCurrentNote={
                     state.link === 'elsewhere' ? words.notCurrentElsewhere : words.linkReconnecting
                   }
+                  remainingMs={state.remainingMs}
+                  onSaveReport={source.saveReport === undefined ? undefined : saveReport}
                 />
               </>
             )}

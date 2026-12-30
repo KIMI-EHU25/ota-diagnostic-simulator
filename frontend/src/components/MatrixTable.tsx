@@ -1,5 +1,6 @@
 import type { CSSProperties, ReactNode } from 'react';
 import type { FindingView, VehicleAtPosition } from '@/contracts';
+import type { ReportFormat } from '@/source';
 import type { SourceWords } from '@/source/words';
 import type { Assessment, ConclusionKind, KeyRow } from '@/diagnosis';
 import {
@@ -17,6 +18,7 @@ import {
 import {
   comparedEntries,
   formatAt,
+  formatEta,
   formatMB,
   formatMbps,
   formatPercent,
@@ -46,6 +48,10 @@ interface MatrixTableProps {
   words: SourceWords;
   notCurrent?: boolean;
   notCurrentNote?: string;
+  /** Only for a source with estimates; null means that there is none for this moment. */
+  remainingMs?: Readonly<Record<string, number | null>>;
+  /** Only for a source that can save a report. */
+  onSaveReport?: (code: string, format: ReportFormat) => void;
 }
 
 type RowKey =
@@ -55,6 +61,7 @@ type RowKey =
   | 'trace'
   | 'next'
   | 'tell'
+  | 'report'
   | 'rule'
   | 'evidence'
   | 'history'
@@ -182,7 +189,12 @@ function renderReceived(entry: VehicleEntry, t0: number, words: SourceWords): Re
   );
 }
 
-function renderMoving(entry: VehicleEntry, t0: number, words: SourceWords): ReactNode {
+function renderMoving(
+  entry: VehicleEntry,
+  t0: number,
+  words: SourceWords,
+  remaining?: number | null,
+): ReactNode {
   const { assessment } = entry;
   if (!assessment.hasReport) return <NoReport words={words} />;
   const reading = assessment.throughput;
@@ -196,6 +208,7 @@ function renderMoving(entry: VehicleEntry, t0: number, words: SourceWords): Reac
               ? `was ${formatMbps(reading.last.value)} Mbps at ${formatAt(reading.last.at_sim_ms, t0)}`
               : 'no last report'}
           </small>
+          {remaining === null && <small>{movingNote(null)}</small>}
         </div>
       </>
     );
@@ -204,7 +217,10 @@ function renderMoving(entry: VehicleEntry, t0: number, words: SourceWords): Reac
     return <span className="val">Update ended</span>;
   }
   const latest = entry.vehicle.latest_report;
-  const note = movingNote(latest?.reported_stage ?? null);
+  const note =
+    typeof remaining === 'number'
+      ? `Estimate: ${formatEta(remaining).toLowerCase()}, virtual time`
+      : movingNote(latest?.reported_stage ?? null);
   return (
     <>
       <div className="two">
@@ -442,6 +458,8 @@ export function MatrixTable({
   words,
   notCurrent = false,
   notCurrentNote = words.linkReconnecting,
+  remainingMs,
+  onSaveReport,
 }: MatrixTableProps) {
   const simAt = (entry: VehicleEntry): number | null => {
     const at = vehiclePositionMs?.[entry.vehicle.vehicle.synthetic_code];
@@ -506,7 +524,8 @@ export function MatrixTable({
       key: 'moving',
       title: 'Is data arriving now?',
       note: 'Throughput in the last report',
-      render: (entry) => renderMoving(entry, t0SimMs, words),
+      render: (entry) =>
+        renderMoving(entry, t0SimMs, words, remainingMs?.[entry.vehicle.vehicle.synthetic_code]),
     },
     {
       key: 'age',
@@ -582,6 +601,32 @@ export function MatrixTable({
         ),
     },
   ];
+
+  if (onSaveReport !== undefined) {
+    rows.push({
+      key: 'report',
+      title: 'Save the report',
+      note: 'Everything up to the moment of saving',
+      render: (entry) => {
+        const code = entry.vehicle.vehicle.synthetic_code;
+        return (
+          <div className="report-buttons">
+            {(['html', 'json'] as const).map((format) => (
+              <button
+                key={format}
+                type="button"
+                className="btn btn-small"
+                onClick={() => onSaveReport(code, format)}
+              >
+                {format.toUpperCase()}
+                <span className="vh"> report of {code}</span>
+              </button>
+            ))}
+          </div>
+        );
+      },
+    });
+  }
 
   if (rulesOpen) {
     rows.push(

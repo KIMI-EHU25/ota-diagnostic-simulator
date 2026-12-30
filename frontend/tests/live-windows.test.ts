@@ -96,6 +96,7 @@ function lockManager() {
 function backend(simSeconds: number) {
   const log: string[] = [];
   const open = new Set<(message: Message) => void>();
+  const breakers = new Map<string, () => void>();
   const control = { most: 0, away: false, quiet: false, restarted: false };
   let now = simSeconds;
   const paused = new Set<string>();
@@ -118,6 +119,8 @@ function backend(simSeconds: number) {
     if (control.away) throw new TypeError('away');
     if (!ids.includes(id)) return json(404, { message: 'no such session' });
     if (verb === 'diagnostics') return json(200, stateOf(id));
+    if (verb === 'report')
+      return new Response(`{"id":"${id}","cutoff_sim_ms":0,"download_started_sim_ms":0}`);
     if (verb === 'events') return json(200, { items: eventsOf(id, after) });
     if (verb === 'pause') paused.add(id);
     if (verb === 'resume') paused.delete(id);
@@ -141,10 +144,11 @@ function backend(simSeconds: number) {
         open.add(news);
         control.most = Math.max(control.most, open.size);
         if (!control.quiet) news();
-        init?.signal?.addEventListener('abort', () => {
-          open.delete(news);
-          controller.error(new DOMException('aborted', 'AbortError'));
-        });
+        const end = () => {
+          if (open.delete(news)) controller.error(new DOMException('aborted', 'AbortError'));
+        };
+        init?.signal?.addEventListener('abort', end);
+        breakers.set(id, end);
       },
     });
     return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
@@ -155,6 +159,8 @@ function backend(simSeconds: number) {
     log,
     open,
     take: () => log.splice(0),
+    /** The connection of one vehicle breaks. */
+    cut: (id: string) => breakers.get(id)!(),
     /** The run goes on; everyone who listens hears of it. */
     at(seconds: number) {
       now = seconds;
@@ -185,6 +191,7 @@ function browserWindow(locks: BrowserWindow['locks'], visible = true) {
           on = null;
         };
       },
+      save: () => undefined,
     } satisfies BrowserWindow,
   };
 }
@@ -270,6 +277,21 @@ describe('one window of the browser has the streams', () => {
     server.take();
     expect((await first.source.pause()).map((line) => line.outcome)).toEqual(ids.map(() => 'done'));
     expect(server.take().slice(0, 3)).toEqual(reads);
+    first.source.dispose();
+    second.source.dispose();
+  });
+
+  it('a report can be saved from a window without streams, and takes nothing', async () => {
+    const server = backend(100);
+    const locks = lockManager();
+    const first = await openRun(server, locks);
+    const second = await openRun(server, locks);
+    await vi.waitFor(() => expect(first.link()).toBe('elsewhere'));
+    await vi.waitFor(() => expect(server.open.size).toBe(3));
+    server.take();
+    expect((await first.source.saveReport!(ids[1], 'json'))[0].outcome).toBe('done');
+    expect(server.take()).toEqual(['GET report']);
+    expect([first.link(), second.link()]).toEqual(['elsewhere', 'live']);
     first.source.dispose();
     second.source.dispose();
   });
@@ -463,5 +485,75 @@ describe('a hidden window has no streams', () => {
     server.control.away = false;
     await vi.waitFor(() => expect(only.link()).toBe('live'), { timeout: 4000 });
     only.source.dispose();
+  });
+});
+
+describe('the clock time of the last update', () => {
+  const at = (source: Awaited<ReturnType<typeof openRun>>['source']) =>
+    source.getState().lastMessageAt!;
+
+  it('is the time of the last message, not a clock that runs on its own', async () => {
+    const server = backend(100);
+    const only = await openRun(server, null);
+    await vi.waitFor(() => expect(server.open.size).toBe(3));
+    await later(20);
+    const quiet = at(only.source);
+    expect(Math.abs(Date.now() - quiet)).toBeLessThan(500);
+    await later(60);
+    expect(at(only.source)).toBe(quiet);
+    server.at(110);
+    await vi.waitFor(() => expect(at(only.source)).toBeGreaterThan(quiet));
+    only.source.dispose();
+  });
+
+  it('stands still while one vehicle is not heard of, although the others are', async () => {
+    const server = backend(100);
+    const only = await openRun(server, null);
+    await vi.waitFor(() => expect(server.open.size).toBe(3));
+    await later(20);
+    server.control.away = true;
+    server.cut(ids[1]);
+    await vi.waitFor(() => expect(only.link()).toBe('reconnecting'));
+    const stopped = at(only.source);
+    await later(30);
+    server.at(200);
+    await later(30);
+    expect(only.source.getState().vehiclePositionMs).not.toEqual({});
+    expect(at(only.source)).toBe(stopped);
+    only.source.dispose();
+  });
+
+  it('in a window without streams it is the time of the last reading', async () => {
+    const server = backend(100);
+    const locks = lockManager();
+    const first = await openRun(server, locks);
+    const second = await openRun(server, locks);
+    await vi.waitFor(() => expect(first.link()).toBe('elsewhere'));
+    const before = at(first.source);
+    await later(30);
+    server.at(120);
+    await later(10);
+    expect(at(first.source)).toBe(before);
+    await first.source.setSpeed(120);
+    expect(at(first.source)).toBeGreaterThan(before);
+    first.source.dispose();
+    second.source.dispose();
+  });
+});
+
+describe('the remaining transfer', () => {
+  it('is the estimate of the server, and unknown where the server has none', async () => {
+    const at = async (seconds: number) => {
+      const only = await openRun(backend(seconds), null);
+      const { remainingMs, vehicles } = only.source.getState();
+      only.source.dispose();
+      return vehicles.map((vehicle) => remainingMs![vehicle.vehicle.synthetic_code]);
+    };
+    expect(await at(10)).toEqual([null, null, null]);
+    expect(await at(114)).toEqual([730_000, 730_000, 730_000]);
+    const stop = await at(640);
+    expect(stop.map((value) => value === null)).toEqual([true, false, true]);
+    expect(stop[1]).toBeGreaterThan(190_000);
+    expect(stop[1]).toBeLessThan(215_000);
   });
 });

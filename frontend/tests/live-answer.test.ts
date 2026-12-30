@@ -69,8 +69,9 @@ const outcomes = (lines: readonly { outcome: string }[]) => lines.map((line) => 
 const sent = (log: string[]) => log.filter((line) => !/ (diagnostics|stream)$/.test(line));
 const all = (verb: string) => ['A', 'B', 'C'].map((name) => `${name} ${verb}`);
 
+const save = vi.fn<(name: string, content: Blob) => void>();
 async function opened(server: ReturnType<typeof backend>, visible = true) {
-  const browserWindow = { locks: null, visible: () => visible, watch: () => () => undefined };
+  const browserWindow = { locks: null, visible: () => visible, watch: () => () => undefined, save };
   const { fetchImpl } = server;
   const source = createLiveSource({ baseUrl: base, fetchImpl, sessionIds: ids, browserWindow });
   await source.startComparison();

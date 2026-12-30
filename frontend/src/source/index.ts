@@ -1,5 +1,6 @@
 export type {
   ComparisonSource,
+  ReportFormat,
   SourceCapabilities,
   SourceCheckpoint,
   SourceLink,

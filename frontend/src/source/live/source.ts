@@ -10,6 +10,7 @@ import type { VehicleAtPosition } from '@/contracts';
 import type {
   CommandResult,
   ComparisonSource,
+  ReportFormat,
   SourceCapabilities,
   SourceState,
   VehicleCommandResult,
@@ -50,6 +51,7 @@ const LIVE_SPEEDS = [10, 30, 60, 120] as const;
 const TERMINAL = new Set(['FINISHED', 'CANCELLED']);
 const PAUSED = new Set(['OPERATOR_PAUSED', 'RESTART_PAUSED']);
 const NOT_CREATED = 'No new run was created.';
+const REPORT_TYPES = { html: 'text/html', json: 'application/json' } as const;
 const PERHAPS_CREATED =
   'It is not known whether a new run was created. Press Compare 50% Conditions again: the same request is used.';
 const NO_ANSWER = `No answer after ${ANSWER_MS / 1000} s.`;
@@ -64,6 +66,20 @@ const CAPABILITIES: SourceCapabilities = {
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** A virtual time that a report names; both its forms use the same words for it. */
+function timeIn(report: string, field: string): number | null {
+  const found = report.match(new RegExp(`${field}[ _]sim_ms(?:":|</td><td>)(\\d+)`));
+  return found === null ? null : Number(found[1]);
+}
+
+/** The vehicle and the moment that the report itself names; no moment is guessed. */
+function reportName(code: string, report: string, format: ReportFormat): string {
+  const at = timeIn(report, 'cutoff');
+  const began = timeIn(report, 'download[ _]started');
+  const moment = at === null || began === null ? '' : `-t${Math.floor((at - began) / 1000)}s`;
+  return `ota-report-${code}${moment}.${format}`;
 }
 
 /** What came back for one command. */
@@ -135,6 +151,8 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     /** Nothing was sent, so "Repeat" is the same command once more. */
     unsent?: boolean;
   } | null = null;
+  /** The report that "Repeat" asks for once more. */
+  let unsavedReport: { vehicleId: string; format: ReportFormat } | null = null;
   const browserWindow = options.browserWindow ?? thisWindow();
   const turn = new StreamTurn(browserWindow.locks);
   /** Where the streams of the present run are; 'none' while it needs none. */
@@ -142,6 +160,8 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
   let followEpoch = 0;
   /** Vehicles without a stream: what is read of them is true for that moment only. */
   const behind = new Set<LiveClient>();
+  /** Clock time of the last message about each vehicle. */
+  const heardAt = new Map<LiveClient, number>();
   let creating: Promise<CommandResult> | null = null;
   let autoKind: 'create' | 'read' = 'create';
   let lastCommandResults: CommandResult | null = null;
@@ -217,6 +237,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
           const ok = client.recover(await readJson(response));
           if (ok) {
             if (behind.has(client)) client.disconnect();
+            heardAt.set(client, Date.now());
             diagErrors.delete(client.sessionId);
             clearAuto();
             autoWait.progress();
@@ -270,6 +291,15 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     return 'live';
   }
 
+  /** One vehicle that is heard of must not make the old values of another look new. */
+  function lastMessageAt(): number | null {
+    const old = clients.filter((client) => client.stale && !client.finished());
+    const times = (of: readonly LiveClient[]): number[] =>
+      of.map((client) => heardAt.get(client)).filter((at): at is number => at !== undefined);
+    if (times(old).length > 0) return Math.min(...times(old));
+    return times(clients).length > 0 ? Math.max(...times(clients)) : null;
+  }
+
   function publish(): void {
     if (disposed) return;
     const reads: LiveVehicleRead[] = [];
@@ -291,7 +321,9 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     const vehicles: VehicleAtPosition[] = reads.map((read) => read.vehicle);
     const vehiclePositionMs: Record<string, number | null> = {};
     const vehicleSessionIds: Record<string, string> = {};
+    const remainingMs: Record<string, number | null> = {};
     for (const read of reads) {
+      remainingMs[read.vehicle.vehicle.synthetic_code] = read.remainingMs;
       vehiclePositionMs[read.vehicle.vehicle.synthetic_code] = read.positionMs;
       const view = clients.find(
         (item) => item.view?.session.synthetic_code === read.vehicle.vehicle.synthetic_code,
@@ -316,6 +348,8 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
       positionMs: shared,
       vehiclePositionMs,
       vehicleSessionIds,
+      remainingMs,
+      lastMessageAt: lastMessageAt(),
       hasUnstarted: views.some((view) => view.session.runner_state === 'CREATED'),
       link: linkOf(),
       timeOriginSimMs: reads.find((read) => read.originSimMs !== null)?.originSimMs ?? null,
@@ -576,6 +610,8 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
       runAbort = new AbortController();
       stopFollowing('none');
       diagErrors.clear();
+      heardAt.clear();
+      unsavedReport = null;
     }
     state = {
       ...state,
@@ -584,6 +620,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
       runIds: [...(ids as string[])],
       lastResults: null,
       lastCommand: null,
+      lastMessageAt: null,
     };
     emit();
     knownIds = ids as string[];
@@ -655,6 +692,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
                 if (after === 'unavailable') client.drop();
               }
             }
+            if (word === null) heardAt.set(client, Date.now());
             // The first state comes after all events before it: the vehicle has caught up.
             if (word === null && message.event === 'state') behind.delete(client);
             publish();
@@ -797,6 +835,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
       return kind === 'play' ? startComparison() : [];
     }
     lastFailed = null;
+    unsavedReport = null;
     const until = Date.now() + ANSWER_MS;
     const targets = repeated ?? clients;
     if (repeated !== undefined || clients.some((client) => client.stale || client.view === null)) {
@@ -923,6 +962,42 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     return result;
   }
 
+  /**
+   * The report of one vehicle as a file.  It can be made at any time: it names its own
+   * moment, and while the run goes on it says that the simulation is not over.
+   */
+  async function saveReport(vehicleId: string, format: ReportFormat): Promise<CommandResult> {
+    const client = clients.find((item) => item.sessionId === vehicleId);
+    if (client === undefined) return [];
+    lastFailed = null;
+    unsavedReport = null;
+    const code = String(client.view?.session.synthetic_code ?? vehicleId);
+    try {
+      const reply = await ask(
+        `/sessions/${vehicleId}/report?format=${format}`,
+        { headers: { Accept: REPORT_TYPES[format] } },
+        async (response) => ({
+          status: response.status,
+          text: response.ok ? await response.text() : await serverWords(response),
+        }),
+      );
+      if (reply.status >= 400) {
+        const unconfirmed = [502, 503, 504].includes(reply.status);
+        if (unconfirmed) unsavedReport = { vehicleId, format };
+        return [outcome(vehicleId, unconfirmed ? 'not-confirmed' : 'refused', reply.text)];
+      }
+      if (!reply.text.includes(vehicleId))
+        return [outcome(vehicleId, 'refused', 'The answer is not the report of this vehicle.')];
+      const name = reportName(code, reply.text, format);
+      browserWindow.save(name, new Blob([reply.text], { type: REPORT_TYPES[format] }));
+      return [outcome(vehicleId, 'done', `saved as ${name}`)];
+    } catch (error) {
+      unsavedReport = { vehicleId, format };
+      const reason = error instanceof NoAnswer ? NO_ANSWER : 'The server could not be reached.';
+      return [outcome(vehicleId, 'not-confirmed', reason)];
+    }
+  }
+
   function startComparison(): Promise<CommandResult> {
     if (creating !== null) return creating;
     const openAddress = options.sessionIds !== undefined && !usedSessionIds;
@@ -935,6 +1010,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
 
   function retry(): Promise<CommandResult> {
     if (disposed) return Promise.resolve([]);
+    if (unsavedReport !== null) return saveReport(unsavedReport.vehicleId, unsavedReport.format);
     if (lastFailed !== null) {
       const failed = lastFailed;
       lastFailed = null;
@@ -994,6 +1070,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     },
     retry,
     startVehicle,
+    saveReport,
     dismissNotice: () => {
       if (state.notice) {
         state = { ...state, notice: null };

@@ -26,6 +26,9 @@ export interface VehicleCommandResult {
 }
 export type CommandResult = readonly VehicleCommandResult[];
 
+/** The two forms in which a source can save the report of a vehicle. */
+export type ReportFormat = 'html' | 'json';
+
 export interface SourceCheckpoint {
   id: string;
   label: string;
@@ -77,6 +80,13 @@ export interface SourceState {
   /** Results of a start made by the source itself (click, retry, automatic retry). */
   lastResults?: CommandResult | null;
   lastCommand?: string | null;
+  /**
+   * Estimated virtual time until the download is complete, by synthetic code; null while
+   * there is no estimate.  A source without estimates leaves it out.
+   */
+  remainingMs?: Readonly<Record<SyntheticVehicleCode, number | null>>;
+  /** Clock time (epoch ms) of the last message; of the oldest values while some are not current. */
+  lastMessageAt?: number | null;
   /** A refusal of a new run beside the still-usable open run. */
   notice?: string | null;
 }
@@ -95,6 +105,8 @@ export interface ComparisonSource {
   /** Start only one vehicle that is still CREATED (a refused start can be made up for). */
   startVehicle?(vehicleId: string): Promise<CommandResult>;
   dismissNotice?(): void;
+  /** Save the report of one vehicle as a file. */
+  saveReport?(vehicleId: string, format: ReportFormat): Promise<CommandResult>;
   /** Take the live connection from the window that has it. */
   continueHere?(): void;
   dispose(): void;
