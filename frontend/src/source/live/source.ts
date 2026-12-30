@@ -658,6 +658,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
       runAbort.abort();
       runAbort = new AbortController();
       stopFollowing('none');
+      underWay.clear();
       diagErrors.clear();
       heardAt.clear();
       unsavedReport = null;
@@ -675,7 +676,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     knownIds = ids as string[];
     clients = knownIds.map((id) => new LiveClient(id));
     pendingStarts = [...knownIds];
-    const starts = await startPending();
+    const starts = await inOrder('run', 'start', startPending);
     state = { ...state, lastResults: starts, lastCommand: 'Start' };
     await readAll();
     if (clients.some((client) => client.view !== null)) followAll();
@@ -881,7 +882,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
 
   /**
    * Requests can overtake each other, and then three vehicles go on differently.  So the
-   * presses of one control are carried out one after another; of those that wait only the
+   * presses of one control, and the starts of a new run, are carried out one after another; of those that wait only the
    * last one counts, and the others share its result.
    */
   function inOrder(
@@ -917,8 +918,9 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
       const { tell }: Press = press;
       press = turn.next;
       // Whoever hears of the result may press again at once, so the turn is given on before.
-      if (press === null) underWay.delete(control);
-      else Object.assign(turn, { now: press, next: null });
+      // A new run has begun with a turn of its own.
+      if (press === null && underWay.get(control) === turn) underWay.delete(control);
+      if (press !== null) Object.assign(turn, { now: press, next: null });
       tell(result);
     }
   }
@@ -1079,11 +1081,13 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
   async function startVehicle(vehicleId: string): Promise<CommandResult> {
     const target = clients.find((client) => client.sessionId === vehicleId);
     if (target === undefined) return [];
-    const result = await allVehicles(
-      'play',
-      (client, until) => send(client.sessionId, 'start', { method: 'POST' }, until),
-      undefined,
-      [target],
+    const result = await inOrder('run', `start ${vehicleId}`, () =>
+      allVehicles(
+        'play',
+        (client, until) => send(client.sessionId, 'start', { method: 'POST' }, until),
+        undefined,
+        [target],
+      ),
     );
     state = { ...state, lastResults: result, lastCommand: 'Start' };
     publish();
@@ -1158,7 +1162,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     if (pendingStarts.length > 0) {
       return (async () => {
         await readAll();
-        const results = await startPending();
+        const results = await inOrder('run', 'start', startPending);
         await readAll();
         if (pendingStarts.length === 0) followAll();
         const byId = new Map(results.map((result) => [result.vehicleId, result]));

@@ -329,6 +329,24 @@ describe('nothing waits longer than 10 s without words', () => {
     }
   });
 
+  it('Pause while a vehicle of a new run is still being started: it does not run on alone', async () => {
+    const server = backend('CREATED');
+    server.control.delay = (line) => (line === 'B start' ? 1_500 : 20);
+    server.control.broken = (line) => line === 'C start';
+    const source = createLiveSource({ baseUrl: base, fetchImpl: server.fetchImpl });
+    const starts = source.startComparison();
+    await vi.advanceTimersByTimeAsync(300);
+    // The start of C broke, so the run is shown already; the start of B is on its way.
+    expect(source.getState().vehicles.length).toBeGreaterThan(0);
+    const pause = source.pause();
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(outcomes(await starts)).toEqual(['done', 'done', 'not-confirmed']);
+    expect(outcomes(await pause)).toEqual(['done', 'done', 'refused']);
+    const states = [...server.states.values()].map(({ session }) => session.runner_state);
+    expect(states).toEqual(['OPERATOR_PAUSED', 'OPERATOR_PAUSED', 'CREATED']);
+    source.dispose();
+  });
+
   it('without a stream and without the state nothing is sent; Repeat is the same command again', async () => {
     const server = backend('OPERATOR_PAUSED');
     server.states.get(ids[0])!.session.runner_state = 'CREATED';
