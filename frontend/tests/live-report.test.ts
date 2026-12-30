@@ -96,6 +96,21 @@ describe('the report of one vehicle is saved as a file', () => {
     run.source.dispose();
   });
 
+  it('a sign-in page that repeats the address is not saved, although it names the vehicle', async () => {
+    const page = `<!doctype html><h1>Sign in</h1><a href="/login?to=/api/v1/sessions/${ids[0]}/report">`;
+    const run = opened(() => new Response(page));
+    await run.ready;
+    expect(await run.source.saveReport!(ids[0], 'html')).toEqual([
+      {
+        vehicleId: ids[0],
+        outcome: 'refused',
+        reason: 'The answer is not the report of this vehicle.',
+      },
+    ]);
+    expect(run.saved).toEqual([]);
+    run.source.dispose();
+  });
+
   it('a refusal keeps the words of the server, and Repeat does not ask for it again', async () => {
     const run = opened(() => new Response('{"message":"Unknown id."}', { status: 404 }));
     await run.ready;

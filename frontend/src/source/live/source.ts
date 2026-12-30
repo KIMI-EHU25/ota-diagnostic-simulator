@@ -1118,7 +1118,8 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
         if (unconfirmed) unsavedReport = { vehicleId, format };
         return [outcome(vehicleId, unconfirmed ? 'not-confirmed' : 'refused', reply.text)];
       }
-      if (!reply.text.includes(vehicleId))
+      // A sign-in page that repeats the address names the vehicle too, but no cutoff.
+      if (!reply.text.includes(vehicleId) || timeIn(reply.text, 'cutoff') === null)
         return [outcome(vehicleId, 'refused', 'The answer is not the report of this vehicle.')];
       const name = reportName(code, reply.text, format);
       browserWindow.save(name, new Blob([reply.text], { type: REPORT_TYPES[format] }));
