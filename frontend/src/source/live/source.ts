@@ -177,8 +177,8 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
   let followEpoch = 0;
   /** Vehicles without a stream: what is read of them is true for that moment only. */
   const behind = new Set<LiveClient>();
-  /** When the last message about each vehicle came, in `ticks`. */
-  const heardAt = new Map<LiveClient, number>();
+  /** When the last message about each vehicle came, in `ticks` and by the clock. */
+  const heardAt = new Map<LiveClient, { at: number; clock: number }>();
   let creating: Promise<CommandResult> | null = null;
   let autoKind: 'create' | 'read' = 'create';
   let lastCommandResults: CommandResult | null = null;
@@ -264,7 +264,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
           const ok = client.recover(await readJson(response));
           if (ok) {
             if (behind.has(client)) client.disconnect();
-            heardAt.set(client, ticks());
+            heardAt.set(client, { at: ticks(), clock: Date.now() });
             diagErrors.delete(client.sessionId);
             clearAuto();
             autoWait.progress();
@@ -321,11 +321,16 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
   /** One vehicle that is heard of must not make the old values of another look new. */
   function lastMessageAt(): number | null {
     const old = clients.filter((client) => client.stale && !client.finished());
-    const times = (of: readonly LiveClient[]): number[] =>
-      of.map((client) => heardAt.get(client)).filter((at): at is number => at !== undefined);
-    const at = times(old).length > 0 ? Math.min(...times(old)) : Math.max(...times(clients));
-    // By the clock as it is set now, so that it is never a time that has not been yet.
-    return Number.isFinite(at) ? Math.round(Date.now() - (ticks() - at)) : null;
+    const times = (of: readonly LiveClient[]) =>
+      of
+        .map((client) => heardAt.get(client))
+        .filter((heard) => heard !== undefined)
+        .sort((a, b) => a.at - b.at);
+    const heard = times(old)[0] ?? times(clients).at(-1);
+    if (heard === undefined) return null;
+    // If the clock was set since then, the time as it is now: never one that has not been yet.
+    const set = Math.round(Date.now() - ticks() - (heard.clock - heard.at));
+    return Math.abs(set) < 1_000 ? heard.clock : heard.clock + set;
   }
 
   function publish(): void {
@@ -729,7 +734,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
                 if (after === 'unavailable') client.drop();
               }
             }
-            if (word === null) heardAt.set(client, ticks());
+            if (word === null) heardAt.set(client, { at: ticks(), clock: Date.now() });
             // The first state comes after all events before it: the vehicle has caught up.
             if (word === null && message.event === 'state') behind.delete(client);
             publish();
