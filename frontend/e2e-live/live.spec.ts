@@ -649,3 +649,59 @@ test('old command results go with their run', async ({ browser }) => {
   await expect(page.locator('.command-results')).not.toContainText(first[0]);
   await page.close();
 });
+
+test('Try again on a missing run only reads and sends no POST', async ({ browser }) => {
+  const page = await browser.newPage();
+  const log = requests(page);
+  await openLive(
+    page,
+    `${LIVE}?run=11111111-1111-4111-8111-111111111111,22222222-2222-4222-8222-222222222222,33333333-3333-4333-8333-333333333333`,
+  );
+  await expect(page.getByText('This run does not exist on this backend.')).toBeVisible();
+  const before = page.url();
+  await page.getByRole('button', { name: 'Try again', exact: true }).click();
+  await sleep(2500);
+  expect(posts(log)).toEqual([]);
+  expect(page.url()).toBe(before);
+  await page.close();
+});
+
+test('start 502, Repeat, Pause, Play: all three go on by state, not by /start', async ({
+  browser,
+}) => {
+  const page = await browser.newPage();
+  const log = requests(page);
+  let starts = 0;
+  await page.route('**/start', async (route) => {
+    starts += 1;
+    if (starts === 1)
+      await route.fulfill({
+        status: 502,
+        contentType: 'application/json',
+        body: '{"message":"Bad gateway"}',
+      });
+    else await route.continue();
+  });
+  await openLive(page);
+  await page.getByRole('button', { name: 'Compare 50% Conditions' }).click();
+  await page.waitForURL(/\?run=/);
+  await expect(page.locator('.command-results')).toContainText('not confirmed');
+  await page.locator('.command-results').getByRole('button', { name: 'Repeat' }).click();
+  await expect(page.locator('.command-results')).not.toContainText('not confirmed');
+  await page.getByRole('button', { name: 'Pause' }).click();
+  await expect(page.locator('.command-results')).toContainText('Pause:');
+  await page.getByRole('button', { name: '120x' }).click();
+  await page.getByRole('button', { name: 'Play' }).click();
+  await expect(page.locator('.command-results')).toContainText('Play:');
+  await expect(page.locator('.dock-state small')).toContainText('t = 600 s', { timeout: 25_000 });
+  await expect(page.locator('.dock-state b')).toHaveText('Paused');
+  await page.getByRole('button', { name: 'Play' }).click();
+  await expect(page.getByText('One failed, one completed and one unconfirmed')).toBeVisible({
+    timeout: 30_000,
+  });
+  const all = posts(log);
+  expect(all.filter((x) => x.endsWith('/start'))).toHaveLength(4);
+  expect(all.filter((x) => x.endsWith('/pause'))).toHaveLength(3);
+  expect(all.filter((x) => x.endsWith('/resume')).length).toBeGreaterThanOrEqual(3);
+  await page.close();
+});

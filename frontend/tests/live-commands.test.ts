@@ -1,0 +1,298 @@
+import { describe, expect, it, vi } from 'vitest';
+import rawStreams from './fixtures/live/live-streams.json';
+import { createLiveSource } from '@/source/live';
+
+/**
+ * Who may send what.  A small backend with real session states stands behind the source:
+ * a command that the present state does not allow is answered 409, as the real one does.
+ */
+interface Scenario {
+  name: string;
+  session_id: string;
+  messages: { event: string | null; data: unknown }[];
+}
+type Snapshot = Record<string, unknown> & { session: Record<string, unknown> };
+type Fault = number | 'reset';
+
+const base = 'http://live.test/api/v1';
+const bundles = (rawStreams as unknown as { scenarios: Scenario[] }).scenarios.filter((s) =>
+  s.name.startsWith('bundle '),
+);
+const ids = bundles.map((s) => s.session_id);
+const missing = [1, 2, 3].map((n) => `00000000-0000-4000-8000-00000000000${n}`);
+const ALLOWED: Record<string, { from: string[]; to: string }> = {
+  start: { from: ['CREATED'], to: 'RUNNING' },
+  pause: { from: ['RUNNING', 'OPERATOR_PAUSED'], to: 'OPERATOR_PAUSED' },
+  resume: { from: ['OPERATOR_PAUSED', 'RESTART_PAUSED'], to: 'RUNNING' },
+};
+
+function json(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+function backend(runner = 'CREATED') {
+  const sessions = new Map<string, Snapshot>(
+    bundles.map((s) => {
+      const state = s.messages.find((m) => m.event === 'state')!.data as Snapshot;
+      const copy = structuredClone(state);
+      copy.session.runner_state = runner;
+      return [s.session_id, copy];
+    }),
+  );
+  const sent: string[] = [];
+  const keys: string[] = [];
+  const faults = new Map<string, Fault[]>();
+  const control = { away: false };
+  const label = (id: string) => 'ABC'[ids.indexOf(id)] ?? '?';
+  function fault(name: string): Response | null {
+    const next = faults.get(name)?.shift();
+    if (next === undefined) return null;
+    if (next === 'reset') throw new TypeError('connection reset');
+    return json(next, { message: `answer ${next}` });
+  }
+  const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const path = String(input).replace(base, '');
+    const method = init?.method ?? 'GET';
+    if (method !== 'GET') {
+      const [, , id, verb] = path.split('/');
+      sent.push(path === '/comparisons/50' ? 'create' : `${label(id)} ${verb}`);
+    }
+    if (control.away) {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      throw new TypeError('away');
+    }
+    if (path === '/comparisons/50') {
+      keys.push(String(new Headers(init?.headers).get('Idempotency-Key')));
+      return fault('create') ?? json(201, { session_ids: ids });
+    }
+    const [, , id, verb] = path.split('/');
+    const session = sessions.get(id)?.session;
+    if (session === undefined) return json(404, { message: 'no such session' });
+    if (verb === 'diagnostics') return json(200, sessions.get(id));
+    if (verb.startsWith('stream')) {
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            const gone = () => controller.error(new DOMException('aborted', 'AbortError'));
+            init?.signal?.addEventListener('abort', gone, { once: true });
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      );
+    }
+    const failed = fault(`${label(id)} ${verb}`);
+    if (failed !== null) return failed;
+    if (verb === 'speed') return new Response(null, { status: 200 });
+    const rule = ALLOWED[verb];
+    if (!rule.from.includes(String(session.runner_state)))
+      return json(409, { message: `The session is ${String(session.runner_state)}.` });
+    session.runner_state = rule.to;
+    return new Response(null, { status: 200 });
+  }) as typeof fetch;
+  return {
+    fetchImpl,
+    sent,
+    keys,
+    control,
+    fail: (name: string, ...list: Fault[]) => faults.set(name, list),
+    take: () => sent.splice(0).sort(),
+  };
+}
+
+const TIMER = 8_000;
+const START = ['A start', 'B start', 'C start'];
+const RESUME = ['A resume', 'B resume', 'C resume'];
+const PAUSE = ['A pause', 'B pause', 'C pause'];
+
+function make(server: ReturnType<typeof backend>, sessionIds?: string[]) {
+  return createLiveSource({ baseUrl: base, fetchImpl: server.fetchImpl, sessionIds });
+}
+async function withTimers(body: () => Promise<void>): Promise<void> {
+  vi.useFakeTimers();
+  try {
+    await body();
+  } finally {
+    vi.useRealTimers();
+  }
+}
+
+describe('what the timer, "Try again", "Repeat" and "Play" may send', () => {
+  for (const fault of [503, 'reset'] as const) {
+    it(`nothing open, creation failed (${fault}): the timer creates with the same key`, () =>
+      withTimers(async () => {
+        const server = backend();
+        server.fail('create', fault);
+        const source = make(server);
+        await source.startComparison();
+        expect(server.take()).toEqual(['create']);
+        await vi.advanceTimersByTimeAsync(TIMER);
+        expect(server.take()).toEqual([...START, 'create']);
+        expect(server.keys.length === 1 || server.keys[0] === server.keys[1]).toBe(true);
+        source.dispose();
+      }));
+  }
+
+  it('nothing open, creation refused (429): the timer sends nothing, "Try again" creates', () =>
+    withTimers(async () => {
+      const server = backend();
+      server.fail('create', 429);
+      const source = make(server);
+      await source.startComparison();
+      server.take();
+      await vi.advanceTimersByTimeAsync(TIMER);
+      expect(server.take()).toEqual([]);
+      await source.retry();
+      expect(server.take()).toEqual([...START, 'create']);
+      source.dispose();
+    }));
+
+  it('run in the address, backend away: timer and "Try again" only read, then the run is there', () =>
+    withTimers(async () => {
+      const server = backend('OPERATOR_PAUSED');
+      server.control.away = true;
+      const source = make(server, ids);
+      void source.startComparison();
+      for (let i = 0; i < 40; i += 1) {
+        await vi.advanceTimersByTimeAsync(150);
+        void source.retry();
+      }
+      expect(server.take()).toEqual([]);
+      server.control.away = false;
+      await vi.advanceTimersByTimeAsync(40_000);
+      expect(server.take()).toEqual([]);
+      expect(source.getState().runIds).toEqual(ids);
+      expect(source.getState().vehicles).toHaveLength(3);
+      expect(source.getState().status).toBe('ready');
+      source.dispose();
+    }));
+
+  it('run in the address does not exist: neither "Try again" nor the timer creates one', () =>
+    withTimers(async () => {
+      const server = backend();
+      const source = make(server, missing);
+      await source.startComparison();
+      await source.retry();
+      await vi.advanceTimersByTimeAsync(40_000);
+      expect(server.take()).toEqual([]);
+      expect(source.getState().runIds).toEqual(missing);
+      expect(source.getState().error).toContain('does not exist');
+      source.dispose();
+    }));
+
+  for (const by of ['the timer', '"Try again"'] as const) {
+    it(`that run does not exist, a new one failed (503): ${by} creates with the same key`, () =>
+      withTimers(async () => {
+        const server = backend();
+        server.fail('create', 503);
+        const source = make(server, missing);
+        await source.startComparison();
+        await source.startComparison();
+        expect(server.take()).toEqual(['create']);
+        if (by === 'the timer') await vi.advanceTimersByTimeAsync(TIMER);
+        else await source.retry();
+        expect(server.take()).toEqual([...START, 'create']);
+        expect(server.keys[0]).toBe(server.keys[1]);
+        source.dispose();
+      }));
+  }
+
+  it('open run, a new one failed (503): the timer sends nothing, the button uses the same key', () =>
+    withTimers(async () => {
+      const server = backend('RUNNING');
+      const source = make(server, ids);
+      await source.startComparison();
+      server.fail('create', 503, 503);
+      await source.startComparison();
+      server.take();
+      await vi.advanceTimersByTimeAsync(40_000);
+      expect(server.take()).toEqual([]);
+      await source.startComparison();
+      expect(server.take()).toEqual(['create']);
+      expect(server.keys[0]).toBe(server.keys[1]);
+      source.dispose();
+    }));
+
+  for (const verb of ['pause', 'speed'] as const) {
+    it(`${verb} not confirmed for one vehicle: "Repeat" sends that one, also after a failed new run`, () =>
+      withTimers(async () => {
+        const server = backend('RUNNING');
+        const source = make(server, ids);
+        await source.startComparison();
+        server.fail(`A ${verb}`, 503);
+        server.fail('create', 503);
+        await (verb === 'pause' ? source.pause() : source.setSpeed(120));
+        await source.startComparison();
+        await vi.advanceTimersByTimeAsync(TIMER);
+        server.take();
+        const lines = await source.retry();
+        expect(server.take()).toEqual([`A ${verb}`]);
+        expect(lines.map((line) => line.outcome)).toEqual(['done', 'done', 'done']);
+        source.dispose();
+      }));
+  }
+
+  it('start not confirmed: "Repeat" sends that start; afterwards Pause and Play are normal', async () => {
+    const server = backend();
+    server.fail('A start', 502);
+    const source = make(server);
+    await source.startComparison();
+    expect(server.take()).toEqual([...START, 'create']);
+    await source.retry();
+    expect(server.take()).toEqual(['A start']);
+    await source.pause();
+    expect(server.take()).toEqual(PAUSE);
+    const lines = await source.play();
+    expect(server.take()).toEqual(RESUME);
+    expect(lines.map((line) => line.outcome)).toEqual(['done', 'done', 'done']);
+    source.dispose();
+  });
+
+  it('one start not confirmed, one refused: "Repeat" leaves the line of the refused one', async () => {
+    const server = backend();
+    server.fail('A start', 502);
+    server.fail('B start', 429);
+    const source = make(server);
+    const first = await source.startComparison();
+    expect(first.map((line) => line.outcome)).toEqual(['not-confirmed', 'refused', 'done']);
+    server.take();
+    const lines = await source.retry();
+    expect(server.take()).toEqual(['A start']);
+    expect(lines.map((line) => line.outcome)).toEqual(['done', 'refused', 'done']);
+    source.dispose();
+  });
+
+  it('start refused, then "Start this vehicle": afterwards Pause and Play are normal', async () => {
+    const server = backend();
+    server.fail('A start', 429);
+    const source = make(server);
+    await source.startComparison();
+    server.take();
+    const alone = await source.startVehicle!(ids[0]);
+    expect(server.take()).toEqual(['A start']);
+    expect(alone.map((line) => line.vehicleId)).toEqual([ids[0]]);
+    await source.pause();
+    expect(server.take()).toEqual(PAUSE);
+    await source.play();
+    expect(server.take()).toEqual(RESUME);
+    source.dispose();
+  });
+
+  it('start not confirmed, then Play instead of "Repeat": only that vehicle is started', async () => {
+    const server = backend();
+    server.fail('A start', 502);
+    const source = make(server);
+    await source.startComparison();
+    server.take();
+    const lines = await source.play();
+    expect(server.take()).toEqual(['A start']);
+    expect(lines.map((line) => line.vehicleId)).toEqual([ids[0]]);
+    await source.pause();
+    server.take();
+    await source.play();
+    expect(server.take()).toEqual(RESUME);
+    source.dispose();
+  });
+});
