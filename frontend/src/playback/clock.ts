@@ -1,5 +1,6 @@
 /**
- * A small virtual clock for the recorded source. It knows real elapsed time,
+ * A small virtual clock for the recorded source. It knows real elapsed time (not the
+ * clock on the wall, which can be set while the recording plays),
  * a speed multiplier and how to advance a position; it knows nothing about
  * diagnosis, vehicles or components.
  */
@@ -21,7 +22,7 @@ export class PlaybackClock {
   constructor(options: PlaybackClockOptions) {
     this.onDelta = options.onDelta;
     this.intervalMs = options.intervalMs ?? 50;
-    this.now = options.now ?? (() => Date.now());
+    this.now = options.now ?? (() => performance.now());
   }
 
   get running(): boolean {

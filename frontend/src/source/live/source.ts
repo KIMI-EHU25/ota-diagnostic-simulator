@@ -15,7 +15,7 @@ import type {
   SourceState,
   VehicleCommandResult,
 } from '@/source/types';
-import { ANSWER_MS, NoAnswer, StrangeAnswer, ask as askWith } from './ask';
+import { ANSWER_MS, NoAnswer, StrangeAnswer, ask as askWith, ticks } from './ask';
 import { LIMITS, LiveClient } from './client';
 import { RetryWait } from './backoff';
 import { MissingField, readLiveVehicle, type LiveVehicleRead } from './read';
@@ -177,7 +177,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
   let followEpoch = 0;
   /** Vehicles without a stream: what is read of them is true for that moment only. */
   const behind = new Set<LiveClient>();
-  /** Clock time of the last message about each vehicle. */
+  /** When the last message about each vehicle came, in `ticks`. */
   const heardAt = new Map<LiveClient, number>();
   let creating: Promise<CommandResult> | null = null;
   let autoKind: 'create' | 'read' = 'create';
@@ -264,7 +264,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
           const ok = client.recover(await readJson(response));
           if (ok) {
             if (behind.has(client)) client.disconnect();
-            heardAt.set(client, Date.now());
+            heardAt.set(client, ticks());
             diagErrors.delete(client.sessionId);
             clearAuto();
             autoWait.progress();
@@ -323,8 +323,9 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     const old = clients.filter((client) => client.stale && !client.finished());
     const times = (of: readonly LiveClient[]): number[] =>
       of.map((client) => heardAt.get(client)).filter((at): at is number => at !== undefined);
-    if (times(old).length > 0) return Math.min(...times(old));
-    return times(clients).length > 0 ? Math.max(...times(clients)) : null;
+    const at = times(old).length > 0 ? Math.min(...times(old)) : Math.max(...times(clients));
+    // By the clock as it is set now, so that it is never a time that has not been yet.
+    return Number.isFinite(at) ? Math.round(Date.now() - (ticks() - at)) : null;
   }
 
   function publish(): void {
@@ -425,7 +426,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     until: number,
   ): Promise<VehicleCommandResult> {
     if (clients.includes(client)) {
-      await diagnostics(client, Math.max(until, Date.now() + READ_AFTER_MS));
+      await diagnostics(client, Math.max(until, ticks() + READ_AFTER_MS));
       publish();
     }
     return outcome(client.sessionId, 'not-confirmed', whyNot(error));
@@ -437,7 +438,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     request: (client: LiveClient, until: number) => Promise<Reply>,
     value?: number,
     targets: LiveClient[] = clients,
-    until: number = Date.now() + ANSWER_MS,
+    until: number = ticks() + ANSWER_MS,
   ): Promise<CommandResult> {
     const noticeBefore = noticeSeq;
     const failed = new Set<string>();
@@ -446,7 +447,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
       targets.map(async (client): Promise<VehicleCommandResult> => {
         try {
           const reply = await request(client, until);
-          const readUntil = Math.max(until, Date.now() + READ_AFTER_MS);
+          const readUntil = Math.max(until, ticks() + READ_AFTER_MS);
           if (reply.ok) {
             if (kind === 'play')
               pendingStarts = pendingStarts.filter((id) => id !== client.sessionId);
@@ -476,7 +477,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
 
   async function startPending(): Promise<CommandResult> {
     const ids = [...pendingStarts];
-    const until = Date.now() + ANSWER_MS;
+    const until = ticks() + ANSWER_MS;
     const results = await Promise.all(
       ids.map(async (id): Promise<VehicleCommandResult> => {
         const client = clients.find((item) => item.sessionId === id);
@@ -484,7 +485,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
         try {
           const init = { method: 'POST', headers: { Accept: 'application/json' } };
           const reply = await send(id, 'start', init, until);
-          const readUntil = Math.max(until, Date.now() + READ_AFTER_MS);
+          const readUntil = Math.max(until, ticks() + READ_AFTER_MS);
           if (reply.ok) {
             pendingStarts = pendingStarts.filter((item) => item !== id);
             await diagnostics(client, readUntil);
@@ -728,7 +729,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
                 if (after === 'unavailable') client.drop();
               }
             }
-            if (word === null) heardAt.set(client, Date.now());
+            if (word === null) heardAt.set(client, ticks());
             // The first state comes after all events before it: the vehicle has caught up.
             if (word === null && message.event === 'state') behind.delete(client);
             publish();
@@ -873,7 +874,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     }
     lastFailed = null;
     unsavedReport = null;
-    const until = Date.now() + ANSWER_MS;
+    const until = ticks() + ANSWER_MS;
     const targets = repeated ?? clients;
     if (repeated !== undefined || clients.some((client) => client.stale || client.view === null)) {
       await readAll(until);

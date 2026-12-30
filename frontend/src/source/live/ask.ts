@@ -1,3 +1,6 @@
+/** Milliseconds that go on evenly: the clock on the wall can be set, and then it jumps. */
+export const ticks = (): number => performance.now();
+
 /** Nothing waits longer than this for an answer; then the page says so. */
 export const ANSWER_MS = 10_000;
 
@@ -8,7 +11,7 @@ export class NoAnswer extends Error {}
 export class StrangeAnswer extends Error {}
 
 /**
- * One request and what `read` makes of its answer, both before `until`.  Without an answer
+ * One request and what `read` makes of its answer, both before `until` (in `ticks`).  Without an answer
  * in time the request is ended, so that its connection is free for the next one.
  */
 export async function ask<T>(
@@ -16,7 +19,7 @@ export async function ask<T>(
   url: string,
   init: RequestInit & { signal: AbortSignal },
   read: (response: Response) => Promise<T> | T,
-  until: number = Date.now() + ANSWER_MS,
+  until: number = ticks() + ANSWER_MS,
 ): Promise<T> {
   const late = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -24,7 +27,7 @@ export async function ask<T>(
     timer = setTimeout(() => {
       reject(new NoAnswer());
       late.abort();
-    }, until - Date.now());
+    }, until - ticks());
   });
   try {
     const signal = AbortSignal.any([init.signal, late.signal]);

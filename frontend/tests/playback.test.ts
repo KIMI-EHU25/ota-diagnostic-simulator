@@ -28,6 +28,21 @@ describe('playback clock', () => {
     expect(deltas.reduce((sum, value) => sum + value, 0)).toBe(1000);
     expect(clock.running).toBe(false);
   });
+
+  it('goes on evenly when the clock of the computer is set forward or back', () => {
+    vi.useFakeTimers();
+    let virtual = 0;
+    const clock = new PlaybackClock({ onDelta: (delta) => (virtual += delta), intervalMs: 50 });
+    clock.start(60);
+    vi.advanceTimersByTime(100);
+    for (const hours of [1, -10]) {
+      const before = virtual;
+      vi.setSystemTime(Date.now() + hours * 3_600_000);
+      vi.advanceTimersByTime(100);
+      expect(virtual - before).toBe(6000);
+    }
+    clock.pause();
+  });
 });
 
 describe('position helpers', () => {

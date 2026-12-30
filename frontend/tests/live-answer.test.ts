@@ -247,6 +247,30 @@ describe('nothing waits longer than 10 s without words', () => {
     source.dispose();
   });
 
+  it('the clock is set back while an answer is waited for: the words come at the same moment', async () => {
+    const server = backend('RUNNING');
+    const source = await opened(server);
+    server.control.silent = () => true;
+    const pause = watched(source.pause());
+    await vi.advanceTimersByTimeAsync(5_000);
+    vi.setSystemTime(Date.now() - 3_600_000);
+    await vi.advanceTimersByTimeAsync(6_100);
+    expect(outcomes(pause.value!)).toEqual(ids.map(() => 'not-confirmed'));
+    source.dispose();
+  });
+
+  it('the clock is set back: the last update is never a time that has not been yet', async () => {
+    const server = backend('RUNNING');
+    const source = await opened(server);
+    await vi.advanceTimersByTimeAsync(20_000);
+    vi.setSystemTime(Date.now() - 3_600_000);
+    // A and C answer now; B was heard of last when the clock said an hour more.
+    server.control.broken = (line) => line.startsWith('B ');
+    await source.pause();
+    expect(Date.now() - source.getState().lastMessageAt!).toBe(0);
+    source.dispose();
+  });
+
   it('without a stream and without the state nothing is sent; Repeat is the same command again', async () => {
     const server = backend('OPERATOR_PAUSED');
     server.states.get(ids[0])!.session.runner_state = 'CREATED';
