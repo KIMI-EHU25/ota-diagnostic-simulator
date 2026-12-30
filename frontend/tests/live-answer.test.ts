@@ -231,6 +231,33 @@ describe('nothing waits longer than 10 s without words', () => {
     source.dispose();
   });
 
+  for (const by of ['the timer', '"Try again"']) {
+    it(`the run is created, then the connection is gone: the page says so, and ${by} brings the run`, async () => {
+      const server = backend('CREATED');
+      server.control.broken = (line) => line !== 'create';
+      const source = createLiveSource({ baseUrl: base, fetchImpl: server.fetchImpl });
+      await source.startComparison();
+      expect(source.getState().status).toBe('error');
+      expect(source.getState().error).toBe('The backend could not be reached. Trying again.');
+      expect(source.getState().runIds).toEqual(ids);
+      server.take();
+      server.control.broken = () => false;
+      if (by === 'the timer') await vi.advanceTimersByTimeAsync(1_500);
+      else await source.retry();
+      expect(source.getState().status).toBe('ready');
+      expect(source.getState().vehicles).toHaveLength(3);
+      await vi.advanceTimersByTimeAsync(100);
+      const asked = server.take();
+      expect(asked.filter((line) => line.endsWith('stream'))).toEqual(all('stream'));
+      expect(asked.filter((line) => line === 'create')).toEqual([]);
+      // The timer only reads; the results still offer to repeat the three starts.
+      expect(asked.filter((line) => line.endsWith('start'))).toEqual(
+        by === 'the timer' ? [] : all('start'),
+      );
+      source.dispose();
+    });
+  }
+
   it('a creation: like a broken connection after 10 s, then again with the same key', async () => {
     const server = backend('CREATED');
     server.control.silent = (line) => line === 'create';

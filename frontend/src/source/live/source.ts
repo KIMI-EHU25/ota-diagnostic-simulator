@@ -505,20 +505,25 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     return readKnown();
   }
 
+  /** The run cannot be shown yet: say why, and read it again after a while. */
+  function readLater(missing: LiveClient): void {
+    const info = diagErrors.get(missing.sessionId);
+    const error =
+      info?.kind === 'not-found'
+        ? 'This run does not exist on this backend.'
+        : info?.kind === 'failed'
+          ? `${info.message} Trying again.`
+          : (info?.message ?? 'The backend could not be reached. Trying again.');
+    state = { ...state, status: 'error', error, link: 'none' };
+    emit();
+    if (info?.kind !== 'not-found') scheduleAuto('read');
+  }
+
   async function readKnown(): Promise<CommandResult> {
     await readAll();
     const missing = clients.find((client) => client.view === null);
     if (missing !== undefined) {
-      const info = diagErrors.get(missing.sessionId);
-      const error =
-        info?.kind === 'not-found'
-          ? 'This run does not exist on this backend.'
-          : info?.kind === 'failed'
-            ? `${info.message} Trying again.`
-            : (info?.message ?? 'The backend could not be reached. Trying again.');
-      state = { ...state, status: 'error', error, link: 'none' };
-      emit();
-      if (info?.kind !== 'not-found') scheduleAuto('read');
+      readLater(missing);
       return [];
     }
     if (state.error !== null) state = { ...state, error: null };
@@ -643,6 +648,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     state = { ...state, lastResults: starts, lastCommand: 'Start' };
     await readAll();
     if (clients.some((client) => client.view !== null)) followAll();
+    else readLater(clients[0]);
     return starts;
   }
 
@@ -1048,6 +1054,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
       const targets = clients.filter((client) => failed.failed.has(client.sessionId));
       const previous = lastCommandResults ?? [];
       return command(failed.kind, failed.value, targets, failed.sentAt).then((repeated) => {
+        if (clients.some((client) => client.view !== null)) followAll();
         const byId = new Map(repeated.map((r) => [r.vehicleId, r] as const));
         const merged = previous.map((r) =>
           failed.failed.has(r.vehicleId) ? (byId.get(r.vehicleId) ?? r) : r,
