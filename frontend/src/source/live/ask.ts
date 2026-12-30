@@ -4,6 +4,9 @@ export const ANSWER_MS = 10_000;
 /** The server took the request and gave no answer in time: nobody knows what it did. */
 export class NoAnswer extends Error {}
 
+/** Somebody else answered, a sign-in page for example: nobody knows what the server did. */
+export class StrangeAnswer extends Error {}
+
 /**
  * One request and what `read` makes of its answer, both before `until`.  Without an answer
  * in time the request is ended, so that its connection is free for the next one.

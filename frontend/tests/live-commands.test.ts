@@ -87,14 +87,16 @@ function backend(runner = 'CREATED') {
     }
     const failed = fault(`${label(id)} ${verb}`);
     if (failed !== null) return failed;
-    if (verb === 'speed') return new Response(null, { status: 200 });
+    // The real server answers a command with the vehicle and its state.
+    const { runner_state } = session;
+    if (verb === 'speed') return json(200, { id, runner_state });
     const rule = ALLOWED[verb];
     if (!rule.from.includes(String(session.runner_state)))
       return json(409, { message: `The session is ${String(session.runner_state)}.` });
     session.runner_state = rule.to;
     if (faults.get(`${label(id)} ${verb}`)?.shift() === 'lost')
       return json(502, { message: 'answer lost' });
-    return new Response(null, { status: 200 });
+    return json(200, { id, runner_state: session.runner_state });
   }) as typeof fetch;
   return {
     fetchImpl,

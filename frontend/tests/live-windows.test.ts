@@ -124,7 +124,8 @@ function backend(simSeconds: number) {
     if (verb === 'events') return json(200, { items: eventsOf(id, after) });
     if (verb === 'pause') paused.add(id);
     if (verb === 'resume') paused.delete(id);
-    if (verb !== 'stream') return new Response(null, { status: 200 });
+    // The real server answers a command with the vehicle and its state.
+    if (verb !== 'stream') return json(200, { id, runner_state: stateOf(id).session.runner_state });
     let sent = after;
     const body = new ReadableStream<Uint8Array>({
       start(controller) {

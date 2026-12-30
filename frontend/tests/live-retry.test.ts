@@ -31,6 +31,8 @@ function json(status: number, body: unknown): Response {
     headers: { 'content-type': 'application/json' },
   });
 }
+/** The real server answers a command with the vehicle and its state. */
+const answered = (id: string, runner_state = 'RUNNING') => json(200, { id, runner_state });
 function sse(messages: Message[], signal: AbortSignal | undefined, hang: boolean): Response {
   const encoder = new TextEncoder();
   let close = () => undefined as void;
@@ -97,14 +99,14 @@ function world(
     if (method === 'POST' && start !== null) {
       const id = start[1];
       started[id] += 1;
-      return startResponses[id]?.shift() ?? new Response(null, { status: 200 });
+      return startResponses[id]?.shift() ?? answered(id);
     }
     const pause = /^\/sessions\/([^/]+)\/pause$/.exec(path);
     if (method === 'POST' && pause !== null)
-      return pauseResponses[pause[1]]?.shift() ?? new Response(null, { status: 200 });
+      return pauseResponses[pause[1]]?.shift() ?? answered(pause[1], 'OPERATOR_PAUSED');
     const resume = /^\/sessions\/([^/]+)\/resume$/.exec(path);
     if (method === 'POST' && resume !== null)
-      return resumeResponses[resume[1]]?.shift() ?? new Response(null, { status: 200 });
+      return resumeResponses[resume[1]]?.shift() ?? answered(resume[1]);
     if (method === 'GET' && /^\/sessions\/[^/]+\/diagnostics$/.test(path)) {
       const id = path.split('/')[2];
       const index = ids.indexOf(id);
@@ -121,7 +123,7 @@ function world(
     if (method === 'PATCH' && /^\/sessions\/[^/]+\/speed$/.test(path)) {
       const id = path.split('/')[2];
       patchBodies.push(String(init?.body ?? ''));
-      return speedResponses[id]?.shift() ?? new Response(null, { status: 200 });
+      return speedResponses[id]?.shift() ?? answered(id);
     }
     return json(404, { code: 'NOT_FOUND', message: 'No such endpoint.' });
   }) as typeof fetch;

@@ -34,6 +34,8 @@ function backend(runner: string) {
   const log: string[] = [];
   const keys: (string | null)[] = [];
   const never = (_line: string) => false;
+  /** Requests that somebody else answers, with this text and status 200. */
+  const stranger = { answers: never, text: '' };
   const control = { silent: never, broken: never, works: false, waiting: 0 };
   const ok = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
   const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
@@ -44,6 +46,7 @@ function backend(runner: string) {
     log.push(line);
     if (create) keys.push(new Headers(init?.headers).get('Idempotency-Key'));
     if (control.broken(line)) throw new TypeError('Failed to fetch');
+    if (stranger.answers(line)) return new Response(stranger.text, { status: 200 });
     const silent = control.silent(line);
     const next = { start: 'RUNNING', resume: 'RUNNING', pause: 'OPERATOR_PAUSED' }[verb];
     if (next !== undefined && (!silent || control.works))
@@ -64,9 +67,13 @@ function backend(runner: string) {
         signal!.addEventListener('abort', () => controller.error(signal!.reason));
       return new Response(new ReadableStream({ start }), { status: 200 });
     }
-    return ok(create ? { session_ids: ids } : verb === 'diagnostics' ? states.get(id) : {});
+    if (create) return ok({ session_ids: ids });
+    // The real server answers a command with the vehicle and its state.
+    const state = states.get(id)!;
+    const { runner_state } = state.session;
+    return ok(verb === 'diagnostics' ? state : { id, runner_state });
   }) as typeof fetch;
-  return { fetchImpl, control, keys, log, states, take: () => log.splice(0).sort() };
+  return { fetchImpl, control, stranger, keys, log, states, take: () => log.splice(0).sort() };
 }
 const PERHAPS =
   'It is not known whether a new run was created. Press Compare 50% Conditions again: the same request is used.';
@@ -177,6 +184,47 @@ describe('nothing waits longer than 10 s without words', () => {
     server.control.broken = () => false;
     expect(outcomes(await source.retry())).toEqual(['done', 'done', 'done']);
     expect(sent(server.take())).toEqual(['B resume']);
+    source.dispose();
+  });
+
+  for (const [who, text] of [
+    ['a sign-in page', '<!doctype html><h1>Welcome! Please sign in</h1>'],
+    ['nobody', ''],
+    ['another service', '{"status":"ok"}'],
+    ['the answer of another vehicle', JSON.stringify({ id: ids[1], runner_state: 'RUNNING' })],
+  ] as const) {
+    it(`${who} instead of the answer, status 200: nothing counts as done, and Repeat sends it`, async () => {
+      const server = backend('RUNNING');
+      const source = await opened(server);
+      Object.assign(server.stranger, { text, answers: (line: string) => line === 'A pause' });
+      const pause = await source.pause();
+      expect(outcomes(pause)).toEqual(['not-confirmed', 'done', 'done']);
+      expect(pause[0].reason).toBe(
+        'The answer did not come from the simulator. Is there a sign-in page in between?',
+      );
+      server.stranger.answers = () => false;
+      server.take();
+      expect(outcomes(await source.retry())).toEqual(['done', 'done', 'done']);
+      expect(sent(server.take())).toEqual(['A pause']);
+      expect(server.states.get(ids[0])!.session.runner_state).toBe('OPERATOR_PAUSED');
+      source.dispose();
+    });
+  }
+
+  it('a created run is taken over only with three real ids', async () => {
+    const server = backend('CREATED');
+    Object.assign(server.stranger, {
+      text: '{"session_ids":["a","b","c"]}',
+      answers: (line: string) => line === 'create',
+    });
+    const source = createLiveSource({ baseUrl: base, fetchImpl: server.fetchImpl });
+    await source.startComparison();
+    expect(source.getState().runIds).toBeNull();
+    expect(source.getState().error).toBe('The comparison did not name three different sessions.');
+    server.stranger.answers = () => false;
+    await source.retry();
+    expect(source.getState().runIds).toEqual(ids);
+    expect(new Set(server.keys).size).toBe(1);
     source.dispose();
   });
 

@@ -15,7 +15,7 @@ import type {
   SourceState,
   VehicleCommandResult,
 } from '@/source/types';
-import { ANSWER_MS, NoAnswer, ask as askWith } from './ask';
+import { ANSWER_MS, NoAnswer, StrangeAnswer, ask as askWith } from './ask';
 import { LIMITS, LiveClient } from './client';
 import { RetryWait } from './backoff';
 import { MissingField, readLiveVehicle, type LiveVehicleRead } from './read';
@@ -56,6 +56,8 @@ const PERHAPS_CREATED =
   'It is not known whether a new run was created. Press Compare 50% Conditions again: the same request is used.';
 const NO_ANSWER = `No answer after ${ANSWER_MS / 1000} s.`;
 const NOT_REACHED = 'The server could not be reached.';
+const STRANGE = 'The answer did not come from the simulator. Is there a sign-in page in between?';
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 /** After a command the state is read; this long at least, also when the command took all the time. */
 const READ_AFTER_MS = 1_000;
 const CAPABILITIES: SourceCapabilities = {
@@ -87,6 +89,12 @@ function reportName(code: string, report: string, format: ReportFormat): string 
   const began = timeIn(report, 'download[ _]started');
   const moment = at === null || began === null ? '' : `-t${Math.floor((at - began) / 1000)}s`;
   return `ota-report-${code}${moment}.${format}`;
+}
+
+/** Why nobody knows whether a command was carried out. */
+function whyNot(error: unknown): string {
+  if (error instanceof NoAnswer) return NO_ANSWER;
+  return error instanceof StrangeAnswer ? STRANGE : NOT_REACHED;
 }
 
 /** What came back for one command. */
@@ -212,15 +220,25 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     return askWith(fetchImpl, `${base}${path}`, { ...init, signal }, read, until);
   }
 
-  function send(path: string, init: RequestInit, until: number): Promise<Reply> {
+  /** One command for one vehicle.  The server answers with that vehicle and its state. */
+  function send(id: string, verb: string, init: RequestInit, until: number): Promise<Reply> {
     return ask(
-      path,
+      `/sessions/${id}/${verb}`,
       init,
-      async (response) => ({
-        ok: response.ok,
-        status: response.status,
-        reason: response.ok ? null : await serverWords(response),
-      }),
+      async (response) => {
+        const { ok, status } = response;
+        if (!ok) return { ok, status, reason: await serverWords(response) };
+        const text = await response.text();
+        let body: unknown = null;
+        try {
+          body = JSON.parse(text);
+        } catch {
+          /* no JSON, so not from the server */
+        }
+        if (!isObject(body) || body.id !== id || typeof body.runner_state !== 'string')
+          throw new StrangeAnswer();
+        return { ok, status, reason: null };
+      },
       until,
     );
   }
@@ -410,8 +428,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
       await diagnostics(client, Math.max(until, Date.now() + READ_AFTER_MS));
       publish();
     }
-    const reason = error instanceof NoAnswer ? NO_ANSWER : NOT_REACHED;
-    return outcome(client.sessionId, 'not-confirmed', reason);
+    return outcome(client.sessionId, 'not-confirmed', whyNot(error));
   }
 
   /** One command for the vehicles in `targets`, with its own result for each. */
@@ -466,7 +483,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
         if (client === undefined) return outcome(id, 'refused', 'The session is not in this run.');
         try {
           const init = { method: 'POST', headers: { Accept: 'application/json' } };
-          const reply = await send(`/sessions/${id}/start`, init, until);
+          const reply = await send(id, 'start', init, until);
           const readUntil = Math.max(until, Date.now() + READ_AFTER_MS);
           if (reply.ok) {
             pendingStarts = pendingStarts.filter((item) => item !== id);
@@ -615,7 +632,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     if (
       ids === null ||
       ids.length !== 3 ||
-      ids.some((id) => typeof id !== 'string') ||
+      ids.some((id) => typeof id !== 'string' || !UUID.test(id)) ||
       new Set(ids).size !== 3
     ) {
       return failCreate('The comparison did not name three different sessions.', answer.status);
@@ -897,7 +914,8 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
         'setSpeed',
         (client) =>
           send(
-            `/sessions/${client.sessionId}/speed`,
+            client.sessionId,
+            'speed',
             {
               method: 'PATCH',
               headers: { 'content-type': 'application/json', Accept: 'application/json' },
@@ -968,7 +986,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
               ? 'resume'
               : null;
       if (verb === null) return Promise.resolve({ ok: true, status: 200, reason: null });
-      return send(`/sessions/${client.sessionId}/${verb}`, { method: 'POST' }, until);
+      return send(client.sessionId, verb, { method: 'POST' }, until);
     };
     return allVehicles(kind, sendFor, undefined, eligible, until).then((results) => {
       if (playTargets !== null) return results;
@@ -989,7 +1007,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     if (target === undefined) return [];
     const result = await allVehicles(
       'play',
-      (client, until) => send(`/sessions/${client.sessionId}/start`, { method: 'POST' }, until),
+      (client, until) => send(client.sessionId, 'start', { method: 'POST' }, until),
       undefined,
       [target],
     );
@@ -1029,8 +1047,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
       return [outcome(vehicleId, 'done', `saved as ${name}`)];
     } catch (error) {
       unsavedReport = { vehicleId, format };
-      const reason = error instanceof NoAnswer ? NO_ANSWER : NOT_REACHED;
-      return [outcome(vehicleId, 'not-confirmed', reason)];
+      return [outcome(vehicleId, 'not-confirmed', whyNot(error))];
     }
   }
 

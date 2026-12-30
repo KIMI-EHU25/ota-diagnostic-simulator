@@ -39,6 +39,8 @@ function json(status: number, body: unknown): Response {
     headers: { 'content-type': 'application/json' },
   });
 }
+/** The real server answers a command with the vehicle and its state. */
+const answered = (id: string, runner_state = 'RUNNING') => json(200, { id, runner_state });
 function sse(messages: Message[], signal: AbortSignal | undefined, hang: boolean): Response {
   const encoder = new TextEncoder();
   let close = () => undefined as void;
@@ -105,14 +107,14 @@ function world(
     if (method === 'POST' && start !== null) {
       const id = start[1];
       started[id] += 1;
-      return startResponses[id]?.shift() ?? new Response(null, { status: 200 });
+      return startResponses[id]?.shift() ?? answered(id);
     }
     const pause = /^\/sessions\/([^/]+)\/pause$/.exec(path);
     if (method === 'POST' && pause !== null)
-      return pauseResponses[pause[1]]?.shift() ?? new Response(null, { status: 200 });
+      return pauseResponses[pause[1]]?.shift() ?? answered(pause[1], 'OPERATOR_PAUSED');
     const resume = /^\/sessions\/([^/]+)\/resume$/.exec(path);
     if (method === 'POST' && resume !== null)
-      return resumeResponses[resume[1]]?.shift() ?? new Response(null, { status: 200 });
+      return resumeResponses[resume[1]]?.shift() ?? answered(resume[1]);
     if (method === 'GET' && /^\/sessions\/[^/]+\/diagnostics$/.test(path)) {
       const id = path.split('/')[2];
       const index = ids.indexOf(id);
@@ -137,7 +139,7 @@ function world(
     if (method === 'PATCH' && /^\/sessions\/[^/]+\/speed$/.test(path)) {
       const id = path.split('/')[2];
       patchBodies.push(String(init?.body ?? ''));
-      return speedResponses[id]?.shift() ?? new Response(null, { status: 200 });
+      return speedResponses[id]?.shift() ?? answered(id);
     }
     return json(404, { code: 'NOT_FOUND', message: 'No such endpoint.' });
   }) as typeof fetch;
@@ -287,7 +289,7 @@ describe('createLiveSource commands and failures', () => {
     w.startResponses({
       [ids[2]]: [
         json(503, { code: 'SERVICE_UNAVAILABLE', message: 'The default policy is not ready.' }),
-        new Response(null, { status: 200 }),
+        answered(ids[2]),
       ],
     });
     const source = createLiveSource({ baseUrl: base, fetchImpl: w.fetchImpl });
@@ -753,7 +755,7 @@ describe('corrections', () => {
   it('retrying one not-confirmed resume leaves the two confirmed vehicles done', async () => {
     const w = world(restarting, {
       resumeResponses: {
-        [ids[1]]: [json(503, { message: 'busy' }), new Response(null, { status: 200 })],
+        [ids[1]]: [json(503, { message: 'busy' }), answered(ids[1])],
       },
     });
     const source = createLiveSource({ baseUrl: base, fetchImpl: w.fetchImpl, sessionIds: ids });
@@ -915,7 +917,7 @@ describe('502 start, opened ids and old results', () => {
   it('a 502 start is not confirmed, leaves the start pending and repeats', async () => {
     const w = world(barrier);
     w.startResponses({
-      [ids[0]]: [json(502, { message: 'Bad gateway' }), new Response(null, { status: 200 })],
+      [ids[0]]: [json(502, { message: 'Bad gateway' }), answered(ids[0])],
     });
     const source = createLiveSource({ baseUrl: base, fetchImpl: w.fetchImpl });
     const first = await source.play();
