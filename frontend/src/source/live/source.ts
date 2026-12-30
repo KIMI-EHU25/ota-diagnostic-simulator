@@ -97,6 +97,14 @@ function whyNot(error: unknown): string {
   return error instanceof StrangeAnswer ? STRANGE : NOT_REACHED;
 }
 
+/** One press of a control: what it wants, and how those who wait for its result hear of it. */
+interface Press {
+  what: string;
+  go: () => Promise<CommandResult>;
+  done: Promise<CommandResult>;
+  tell: (result: Promise<CommandResult>) => void;
+}
+
 /** What came back for one command. */
 interface Reply {
   ok: boolean;
@@ -868,15 +876,75 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     );
   }
 
-  async function command(
+  /** What is under way for each control, and what was pressed last meanwhile. */
+  const underWay = new Map<'run' | 'speed', { now: Press; next: Press | null }>();
+
+  /**
+   * Requests can overtake each other, and then three vehicles go on differently.  So the
+   * presses of one control are carried out one after another; of those that wait only the
+   * last one counts, and the others share its result.
+   */
+  function inOrder(
+    control: 'run' | 'speed',
+    what: string,
+    go: () => Promise<CommandResult>,
+  ): Promise<CommandResult> {
+    const busy = underWay.get(control);
+    if (busy?.now.what === what) {
+      busy.next?.tell(busy.now.done);
+      busy.next = null;
+      return busy.now.done;
+    }
+    if (busy?.next?.what === what) return busy.next.done;
+    let tell: Press['tell'] = () => undefined;
+    const done = new Promise<CommandResult>((resolve) => (tell = resolve));
+    const press: Press = { what, go, done, tell };
+    if (busy === undefined) {
+      void carryOut(control, press);
+    } else {
+      busy.next?.tell(done);
+      busy.next = press;
+    }
+    return done;
+  }
+
+  async function carryOut(control: 'run' | 'speed', first: Press): Promise<void> {
+    const turn: { now: Press; next: Press | null } = { now: first, next: null };
+    underWay.set(control, turn);
+    for (let press: Press | null = first; press !== null;) {
+      const result: Promise<CommandResult> = press.go();
+      await result.catch(() => undefined);
+      const { tell }: Press = press;
+      press = turn.next;
+      // Whoever hears of the result may press again at once, so the turn is given on before.
+      if (press === null) underWay.delete(control);
+      else Object.assign(turn, { now: press, next: null });
+      tell(result);
+    }
+  }
+
+  function command(
     kind: 'play' | 'pause' | 'seekToEnd' | 'setSpeed',
     speed?: number,
     repeated?: LiveClient[],
     sentAt?: ReadonlyMap<string, number>,
   ): Promise<CommandResult> {
-    if (clients.length === 0) {
-      return kind === 'play' ? startComparison() : [];
-    }
+    if (clients.length === 0) return kind === 'play' ? startComparison() : Promise.resolve([]);
+    const run = clients;
+    return inOrder(
+      kind === 'setSpeed' ? 'speed' : 'run',
+      `${kind} ${speed ?? ''} ${repeated === undefined ? '' : 'repeated'}`,
+      // Meanwhile a new run may have taken the place of the one that was meant.
+      async () => (run === clients ? commandNow(kind, speed, repeated, sentAt) : []),
+    );
+  }
+
+  async function commandNow(
+    kind: 'play' | 'pause' | 'seekToEnd' | 'setSpeed',
+    speed?: number,
+    repeated?: LiveClient[],
+    sentAt?: ReadonlyMap<string, number>,
+  ): Promise<CommandResult> {
     lastFailed = null;
     unsavedReport = null;
     const until = ticks() + ANSWER_MS;

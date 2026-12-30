@@ -36,7 +36,10 @@ function backend(runner: string) {
   const never = (_line: string) => false;
   /** Requests that somebody else answers, with this text and status 200. */
   const stranger = { answers: never, text: '' };
-  const control = { silent: never, broken: never, works: false, waiting: 0 };
+  /** How long a request is on its way before the backend does it. */
+  const delay = (_line: string) => 0;
+  const control = { silent: never, broken: never, delay, works: false, waiting: 0 };
+  const speeds = new Map<string, number>();
   const ok = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
   const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const path = String(input).replace(`${base}/`, '').split('?')[0];
@@ -46,6 +49,10 @@ function backend(runner: string) {
     log.push(line);
     if (create) keys.push(new Headers(init?.headers).get('Idempotency-Key'));
     if (control.broken(line)) throw new TypeError('Failed to fetch');
+    const wait = control.delay(line);
+    if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+    if (verb === 'speed')
+      speeds.set(id, (JSON.parse(String(init!.body)) as { speed: number }).speed);
     if (stranger.answers(line)) return new Response(stranger.text, { status: 200 });
     const silent = control.silent(line);
     const next = { start: 'RUNNING', resume: 'RUNNING', pause: 'OPERATOR_PAUSED' }[verb];
@@ -73,7 +80,16 @@ function backend(runner: string) {
     const { runner_state } = state.session;
     return ok(verb === 'diagnostics' ? state : { id, runner_state });
   }) as typeof fetch;
-  return { fetchImpl, control, stranger, keys, log, states, take: () => log.splice(0).sort() };
+  return {
+    fetchImpl,
+    control,
+    stranger,
+    speeds,
+    keys,
+    log,
+    states,
+    take: () => log.splice(0).sort(),
+  };
 }
 const PERHAPS =
   'It is not known whether a new run was created. Press Compare 50% Conditions again: the same request is used.';
@@ -269,6 +285,48 @@ describe('nothing waits longer than 10 s without words', () => {
     await source.pause();
     expect(Date.now() - source.getState().lastMessageAt!).toBe(0);
     source.dispose();
+  });
+
+  it('many presses: requests that overtake each other never leave the vehicles apart', async () => {
+    const server = backend('RUNNING');
+    const source = await opened(server);
+    // The first request of A and the second of B are slow, so without an order they come last.
+    const slow = ['A speed', 'C speed', 'B speed'];
+    server.control.delay = (line) => (slow[0] === line ? (slow.shift(), 900) : 20);
+    const presses = [10, 30, 10, 60, 120].map((speed) => source.setSpeed(speed));
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect([...server.speeds.values()]).toEqual([120, 120, 120]);
+    // Sent were the first press and the last one; the others share its result.
+    expect(sent(server.take()).filter((line) => line.endsWith('speed'))).toHaveLength(6);
+    expect((await Promise.all(presses)).map((result) => outcomes(result).join())).toEqual(
+      presses.map(() => 'done,done,done'),
+    );
+    source.dispose();
+  });
+
+  it('Pause and Play in turn: in the end all three are where the last press wanted them', async () => {
+    for (const [presses, end, requests] of [
+      [['pause', 'play'], 'RUNNING', [...all('pause'), ...all('resume')]],
+      [['pause', 'play', 'pause'], 'OPERATOR_PAUSED', all('pause')],
+      [['pause', 'pause', 'pause'], 'OPERATOR_PAUSED', all('pause')],
+      [['pause', 'play', 'pause', 'play'], 'RUNNING', [...all('pause'), ...all('resume')]],
+    ] as const) {
+      const server = backend('RUNNING');
+      const source = await opened(server);
+      server.control.delay = (line) => (line === 'A pause' ? 700 : 20);
+      const results = presses.map((press) => source[press]());
+      await vi.advanceTimersByTimeAsync(5_000);
+      const states = [...server.states.values()].map(({ session }) => session.runner_state);
+      expect(states).toEqual([end, end, end]);
+      expect(sent(server.take()).sort()).toEqual([...requests].sort());
+      for (const result of results)
+        expect(outcomes(await result)).toEqual(['done', 'done', 'done']);
+      // Afterwards the controls are free again.
+      const next = source[end === 'RUNNING' ? 'pause' : 'play']();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(outcomes(await next)).toEqual(['done', 'done', 'done']);
+      source.dispose();
+    }
   });
 
   it('without a stream and without the state nothing is sent; Repeat is the same command again', async () => {
