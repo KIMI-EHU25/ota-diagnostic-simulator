@@ -107,6 +107,8 @@ def test_readiness_check_uses_the_technician_pool_for_a_technician_view() -> Non
             self._pool.statements.append(sql)
             if "alembic_version" in sql:
                 return _FakeResult((revision,) for revision in readiness.head_revisions())
+            if "diagnostic_policies" in sql:
+                return _FakeResult([(1,)])
             return _FakeResult()
 
     class _FakePool:

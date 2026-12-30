@@ -46,11 +46,11 @@ async def require_default_policy(conn: AsyncConnection) -> None:
     A stored session names its own policy and does not need this row.
     """
 
-    found = await conn.scalar(
+    found = await conn.execute(
         text("SELECT 1 FROM observed.diagnostic_policies WHERE hash = :hash"),
         {"hash": load_default_policy().policy_hash},
     )
-    if found is None:
+    if not list(found):
         raise DefaultPolicyMissing("the default policy is not stored")
 
 
@@ -77,9 +77,7 @@ async def check_ready(app_pool: ApplicationPool, technician_pool: TechnicianPool
             if is_schema_mismatch(exc):
                 raise SchemaMismatch("runner.alembic_version is not readable") from None
             raise
-
-    expected = head_revisions()
-    if not expected or revisions != expected:
-        raise SchemaMismatch("database revision does not match the expected head")
-    async with app_pool.connect() as conn:
+        expected = head_revisions()
+        if not expected or revisions != expected:
+            raise SchemaMismatch("database revision does not match the expected head")
         await require_default_policy(conn)
