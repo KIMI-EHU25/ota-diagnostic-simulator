@@ -159,3 +159,94 @@ export function chartReports(
 ): number[] {
   return (places[code] ?? []).map((place) => Math.round(place * reports[reports.length - 1]));
 }
+
+/** What a saved report says, as far as the tests read it. */
+export interface SavedReport {
+  session: { id: string; synthetic_code: string; observed_outcome: string; runner_state: string };
+  cutoff_sim_ms: number;
+  evidence: { download_started_sim_ms: number };
+  at_barrier: { barrier_sim_ms: number; report_age_ms: number } | null;
+  findings: { code: string; evidence_history: { phase: string; sim_ms: number }[] }[];
+  timeline: { event_id: number; sim_ms: number; kind: string }[];
+  samples: { failure_code: string | null }[];
+}
+
+/** Press the button of one vehicle and read the file that the browser saved. */
+export async function saveReport(
+  page: Page,
+  code: string,
+  format: 'HTML' | 'JSON',
+): Promise<{ name: string; text: string }> {
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByRole('button', { name: `${format} report of ${code}`, exact: true }).click(),
+  ]);
+  return {
+    name: download.suggestedFilename(),
+    text: fs.readFileSync(await download.path(), 'utf8'),
+  };
+}
+
+export async function saveAll(page: Page): Promise<{ name: string; report: SavedReport }[]> {
+  const heads = page.locator('th.vehicle-head');
+  const codes = await heads.evaluateAll((all) =>
+    all.map((h) => (h as HTMLElement).dataset.vehicle!),
+  );
+  const saved = [];
+  for (const code of codes) {
+    const { name, text } = await saveReport(page, code, 'JSON');
+    saved.push({ name, report: JSON.parse(text).content as SavedReport });
+  }
+  return saved;
+}
+
+/** Outcome and findings of a report, with the seconds since the download began. */
+export function story(report: SavedReport): Record<string, unknown> {
+  const t = (simMs: number) => (simMs - report.evidence.download_started_sim_ms) / 1000;
+  return {
+    outcome: report.session.observed_outcome,
+    until: t(report.cutoff_sim_ms),
+    failure: report.samples.map((sample) => sample.failure_code).find((code) => code !== null),
+    findings: report.findings.flatMap(({ code, evidence_history }) =>
+      evidence_history.map(({ phase, sim_ms }) => `${code} ${phase} ${t(sim_ms)}`),
+    ),
+    timeline: report.timeline
+      .filter(({ kind }) => kind.startsWith('FINDING_'))
+      .map(({ kind, sim_ms }) => `${kind} ${t(sim_ms)}`),
+  };
+}
+
+/** The end of the three vehicles, always the same: with a restart on the way and without. */
+export const ENDS = [
+  {
+    outcome: 'COMPLETED',
+    until: 1055,
+    failure: undefined,
+    findings: [
+      'PROGRESS_REPORTING_MISMATCH FINDING_OPENED 515',
+      'PROGRESS_REPORTING_MISMATCH FINDING_RECOVERED 695',
+    ],
+    timeline: ['FINDING_OPENED 515', 'FINDING_RECOVERED 695'],
+  },
+  {
+    outcome: 'FAILED',
+    until: 700,
+    failure: 'TRANSFER_TIMEOUT',
+    findings: [
+      'DOWNLOAD_STALLED FINDING_OPENED 520',
+      'DOWNLOAD_STALLED FINDING_ENDED_UNRESOLVED 700',
+    ],
+    timeline: ['FINDING_OPENED 520', 'FINDING_ENDED_UNRESOLVED 700'],
+  },
+  {
+    outcome: 'UNCONFIRMED',
+    until: 1055,
+    failure: undefined,
+    findings: ['TELEMETRY_STALE FINDING_OPENED 415'],
+    timeline: ['FINDING_OPENED 415'],
+  },
+];
+export const byOutcome = (reports: readonly { report: SavedReport }[]) =>
+  reports
+    .map(({ report }) => story(report))
+    .sort((a, b) => String(a.outcome).localeCompare(String(b.outcome)));
