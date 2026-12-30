@@ -55,6 +55,7 @@ const REPORT_TYPES = { html: 'text/html', json: 'application/json' } as const;
 const PERHAPS_CREATED =
   'It is not known whether a new run was created. Press Compare 50% Conditions again: the same request is used.';
 const NO_ANSWER = `No answer after ${ANSWER_MS / 1000} s.`;
+const NOT_REACHED = 'The server could not be reached.';
 /** After a command the state is read; this long at least, also when the command took all the time. */
 const READ_AFTER_MS = 1_000;
 const CAPABILITIES: SourceCapabilities = {
@@ -66,6 +67,12 @@ const CAPABILITIES: SourceCapabilities = {
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** The virtual time of a vehicle as it was read last; -1 before its start. */
+function timeOf(client: LiveClient): number {
+  const session = client.view?.session;
+  return session === undefined || session.runner_state === 'CREATED' ? -1 : session.sim_ms;
 }
 
 /** A virtual time that a report names; both its forms use the same words for it. */
@@ -150,6 +157,8 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     failed: Set<string>;
     /** Nothing was sent, so "Repeat" is the same command once more. */
     unsent?: boolean;
+    /** The virtual time of each vehicle when the command was sent; before the start -1. */
+    sentAt?: ReadonlyMap<string, number>;
   } | null = null;
   /** The report that "Repeat" asks for once more. */
   let unsavedReport: { vehicleId: string; format: ReportFormat } | null = null;
@@ -401,7 +410,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
       await diagnostics(client, Math.max(until, Date.now() + READ_AFTER_MS));
       publish();
     }
-    const reason = error instanceof NoAnswer ? NO_ANSWER : 'The server could not be reached.';
+    const reason = error instanceof NoAnswer ? NO_ANSWER : NOT_REACHED;
     return outcome(client.sessionId, 'not-confirmed', reason);
   }
 
@@ -415,6 +424,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
   ): Promise<CommandResult> {
     const noticeBefore = noticeSeq;
     const failed = new Set<string>();
+    const sentAt = new Map(targets.map((client) => [client.sessionId, timeOf(client)] as const));
     const results = await Promise.all(
       targets.map(async (client): Promise<VehicleCommandResult> => {
         try {
@@ -439,7 +449,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
         }
       }),
     );
-    lastFailed = failed.size > 0 ? { kind, value, failed } : null;
+    lastFailed = failed.size > 0 ? { kind, value, failed, sentAt } : null;
     lastCommandResults = results;
     if (results.some((r) => r.outcome === 'done') && noticeSeq === noticeBefore)
       state = { ...state, notice: null };
@@ -477,7 +487,10 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     const startFailed = new Set(
       results.filter((r) => r.outcome === 'not-confirmed').map((r) => r.vehicleId),
     );
-    if (startFailed.size > 0) lastFailed = { kind: 'play', value: undefined, failed: startFailed };
+    if (startFailed.size > 0) {
+      const sentAt = new Map(ids.map((id) => [id, -1] as const));
+      lastFailed = { kind: 'play', value: undefined, failed: startFailed, sentAt };
+    }
     lastCommandResults = results;
     publish();
     return results;
@@ -830,6 +843,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     kind: 'play' | 'pause' | 'seekToEnd' | 'setSpeed',
     speed?: number,
     repeated?: LiveClient[],
+    sentAt?: ReadonlyMap<string, number>,
   ): Promise<CommandResult> {
     if (clients.length === 0) {
       return kind === 'play' ? startComparison() : [];
@@ -840,12 +854,22 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     const targets = repeated ?? clients;
     if (repeated !== undefined || clients.some((client) => client.stale || client.view === null)) {
       await readAll(until);
-      if (targets.some((client) => diagErrors.get(client.sessionId)?.kind === 'no-answer')) {
+      // Before a repetition the state has to be known: the command may have been carried out.
+      const unread = targets
+        .map((client) => diagErrors.get(client.sessionId)?.kind)
+        .find((why) => (repeated === undefined ? why === 'no-answer' : why !== undefined));
+      if (unread !== undefined) {
         // Without the state nobody knows what may be sent, so nothing was sent.
         const failed = new Set(targets.map((client) => client.sessionId));
-        lastFailed = { kind, value: speed, failed, unsent: repeated === undefined };
+        lastFailed = { kind, value: speed, failed, unsent: repeated === undefined, sentAt };
+        const reason =
+          unread === 'no-answer'
+            ? NO_ANSWER
+            : unread === 'unreachable'
+              ? NOT_REACHED
+              : 'The state could not be read.';
         lastCommandResults = mergeResults(
-          targets.map((client) => outcome(client.sessionId, 'not-confirmed', NO_ANSWER)),
+          targets.map((client) => outcome(client.sessionId, 'not-confirmed', reason)),
         );
         return lastCommandResults;
       }
@@ -895,10 +919,16 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
         pre.set(client.sessionId, outcome(client.sessionId, 'refused', 'does not run'));
         continue;
       }
-      // Only the answer was lost: the vehicle already is where the command wanted it.
+      // Only the answer was lost: the vehicle is where the command wanted it, or it has run
+      // since then and was stopped again.  A second Play would take it past that stop.
+      const ranSince =
+        runner === 'OPERATOR_PAUSED' &&
+        timeOf(client) > (sentAt?.get(client.sessionId) ?? Infinity);
       if (
         repeated !== undefined &&
-        (kind === 'pause' ? PAUSED.has(runner) : kind === 'play' && runner === 'RUNNING')
+        (kind === 'pause'
+          ? PAUSED.has(runner)
+          : kind === 'play' && (runner === 'RUNNING' || ranSince))
       ) {
         pre.set(client.sessionId, outcome(client.sessionId, 'done', null));
         continue;
@@ -993,7 +1023,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
       return [outcome(vehicleId, 'done', `saved as ${name}`)];
     } catch (error) {
       unsavedReport = { vehicleId, format };
-      const reason = error instanceof NoAnswer ? NO_ANSWER : 'The server could not be reached.';
+      const reason = error instanceof NoAnswer ? NO_ANSWER : NOT_REACHED;
       return [outcome(vehicleId, 'not-confirmed', reason)];
     }
   }
@@ -1017,7 +1047,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
       if (failed.unsent) return command(failed.kind, failed.value);
       const targets = clients.filter((client) => failed.failed.has(client.sessionId));
       const previous = lastCommandResults ?? [];
-      return command(failed.kind, failed.value, targets).then((repeated) => {
+      return command(failed.kind, failed.value, targets, failed.sentAt).then((repeated) => {
         const byId = new Map(repeated.map((r) => [r.vehicleId, r] as const));
         const merged = previous.map((r) =>
           failed.failed.has(r.vehicleId) ? (byId.get(r.vehicleId) ?? r) : r,

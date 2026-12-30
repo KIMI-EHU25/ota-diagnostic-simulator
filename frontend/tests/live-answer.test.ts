@@ -4,7 +4,8 @@ import { createLiveSource } from '@/source/live';
 
 /** What the page says and sends when an answer does not come. */
 interface Snapshot {
-  session: { runner_state: string };
+  evaluated_sim_ms: number;
+  session: { runner_state: string; sim_ms: number };
 }
 const base = 'http://live.test/api/v1';
 const bundles = (
@@ -18,7 +19,10 @@ const bundles = (
 ).scenarios.filter((s) => s.name.startsWith('bundle '));
 const ids = bundles.map((s) => s.session_id);
 
-/** `silent`: requests that get no answer; `works`: the backend did it all the same. */
+/**
+ * `silent`: requests that get no answer; `works`: the backend did it all the same; `broken`:
+ * requests whose connection breaks at once.
+ */
 function backend(runner: string) {
   const states = new Map(
     bundles.map((s) => {
@@ -29,7 +33,8 @@ function backend(runner: string) {
   );
   const log: string[] = [];
   const keys: (string | null)[] = [];
-  const control = { silent: (_line: string) => false, works: false, waiting: 0 };
+  const never = (_line: string) => false;
+  const control = { silent: never, broken: never, works: false, waiting: 0 };
   const ok = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
   const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const path = String(input).replace(`${base}/`, '').split('?')[0];
@@ -38,6 +43,7 @@ function backend(runner: string) {
     const line = create ? 'create' : `${'ABC'[ids.indexOf(id)]} ${verb}`;
     log.push(line);
     if (create) keys.push(new Headers(init?.headers).get('Idempotency-Key'));
+    if (control.broken(line)) throw new TypeError('Failed to fetch');
     const silent = control.silent(line);
     const next = { start: 'RUNNING', resume: 'RUNNING', pause: 'OPERATOR_PAUSED' }[verb];
     if (next !== undefined && (!silent || control.works))
@@ -130,6 +136,49 @@ describe('nothing waits longer than 10 s without words', () => {
       source.dispose();
     });
   }
+
+  for (const [verb, runner] of [
+    ['play', 'OPERATOR_PAUSED'],
+    ['play', 'CREATED'],
+  ] as const) {
+    it(`${verb} from ${runner} worked, the vehicle ran to the stop: Repeat does not send it past the stop`, async () => {
+      const server = backend(runner);
+      const source = await opened(server);
+      server.control.silent = (line) => /^A (resume|start)$/.test(line);
+      server.control.works = true;
+      const first = watched(source[verb]());
+      await vi.advanceTimersByTimeAsync(10_100);
+      expect(first.value![0].outcome).toBe('not-confirmed');
+      const stopped = server.states.get(ids[0])!;
+      stopped.session.runner_state = 'OPERATOR_PAUSED';
+      stopped.session.sim_ms += 30_000;
+      stopped.evaluated_sim_ms += 30_000;
+      server.control.silent = () => false;
+      server.take();
+      expect(outcomes(await source.retry())).toEqual(['done', 'done', 'done']);
+      expect(sent(server.take())).toEqual([]);
+      source.dispose();
+    });
+  }
+
+  it('Repeat while the state cannot be read sends nothing; afterwards it still knows the time of the command', async () => {
+    const server = backend('OPERATOR_PAUSED');
+    const source = await opened(server);
+    server.control.broken = (line) => line === 'B resume';
+    expect(outcomes(await source.play())).toEqual(['done', 'not-confirmed', 'done']);
+    server.control.broken = (line) => line === 'B diagnostics';
+    server.take();
+    expect((await source.retry())[1]).toMatchObject({
+      outcome: 'not-confirmed',
+      reason: 'The server could not be reached.',
+    });
+    expect(sent(server.take())).toEqual([]);
+    // The first Play had not arrived: the vehicle stands where it stood, so it is sent now.
+    server.control.broken = () => false;
+    expect(outcomes(await source.retry())).toEqual(['done', 'done', 'done']);
+    expect(sent(server.take())).toEqual(['B resume']);
+    source.dispose();
+  });
 
   it('a backend that is silent for everything: the words come all the same', async () => {
     const server = backend('RUNNING');
