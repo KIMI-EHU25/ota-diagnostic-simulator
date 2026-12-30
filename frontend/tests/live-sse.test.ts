@@ -93,8 +93,13 @@ describe('a message sets the 35 s wait back', () => {
     await vi.advanceTimersByTimeAsync(20_000);
     controller.enqueue(new TextEncoder().encode('event: keepalive\ndata: null\n\n'));
     expect((await first).value?.event).toBe('keepalive');
-    const second = iterator.next();
+    let settled = false;
+    const second = iterator.next().then((r) => {
+      settled = true;
+      return r;
+    });
     await vi.advanceTimersByTimeAsync(34_000);
+    expect(settled).toBe(false);
     await vi.advanceTimersByTimeAsync(2_000);
     expect((await second).done).toBe(true);
     vi.useRealTimers();

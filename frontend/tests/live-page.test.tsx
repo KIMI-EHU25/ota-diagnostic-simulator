@@ -234,9 +234,16 @@ describe('table and per-vehicle states', () => {
     );
     expect(html).toContain('What does the owner see?');
     for (const v of vehicles) expect(html).toContain(`data-vehicle="${v.vehicle.synthetic_code}"`);
-    expect(html).toContain('vehicle-time');
-    expect(html).toContain('t = 590 s');
-    expect(html).toContain('t = 610 s');
+    const heads = [
+      ...html.matchAll(
+        /<th[^>]*class="vehicle-head"[^>]*data-vehicle="([^"]+)"[^>]*>([\s\S]*?)<\/th>/g,
+      ),
+    ];
+    expect(heads).toHaveLength(3);
+    for (const [index, head] of heads.entries()) {
+      expect(head[2]).toContain('vehicle-time');
+      expect(head[2]).toContain(`t = ${590 + index * 10} s`);
+    }
     expect(html).not.toContain('Same package, same virtual clock');
     expect(html).not.toContain('Engine result at t =');
     expect(html).toContain('different vehicle times');
@@ -734,7 +741,9 @@ describe('address keeper, chart and small points', () => {
     );
     expect(html).not.toContain('NaN');
     expect(html).not.toContain('Infinity');
-    expect(html).not.toContain('negative');
+    const firstLine = html.match(/<polyline[^>]*points="([^"]+)"/)?.[1] ?? '';
+    expect(firstLine.length).toBeGreaterThan(0);
+    expect(Number(firstLine.split(' ')[0].split(',')[0])).toBeGreaterThanOrEqual(30);
   });
 });
 
