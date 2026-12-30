@@ -1,30 +1,19 @@
-import fs from 'node:fs';
-import path from 'node:path';
-import { expect, request, test, type Page } from '@playwright/test';
-
-const LIVE = process.env.LIVE_URL!;
-const API = process.env.API_URL!;
-const FLAGS = process.env.FLAGS!;
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-async function cancelAll(): Promise<void> {
-  const ctx = await request.newContext({ baseURL: API });
-  try {
-    for (let attempt = 0; attempt < 20; attempt += 1) {
-      const listed = await (await ctx.get(`${API}/sessions?limit=200`)).json();
-      const active = (listed.items ?? []).filter(
-        (item: { runner_state: string }) => !['FINISHED', 'CANCELLED'].includes(item.runner_state),
-      );
-      if (active.length === 0) return;
-      for (const item of active) {
-        await ctx.post(`${API}/sessions/${item.id}/cancel`).catch(() => undefined);
-      }
-      await sleep(100);
-    }
-  } finally {
-    await ctx.dispose();
-  }
-}
+import { expect, test, type Page } from '@playwright/test';
+import {
+  API,
+  LIVE,
+  cancelAll,
+  chartPlaces,
+  chartReports,
+  contrastViolations,
+  killBackend,
+  openLive,
+  runIds,
+  sleep,
+  startBackend,
+  startRun,
+  storedOf,
+} from './support/live';
 
 test.afterEach(cancelAll);
 
@@ -36,80 +25,6 @@ function requests(page: Page): string[] {
   return log;
 }
 const posts = (log: string[]) => log.filter((x) => x.startsWith('POST')).sort();
-const runIds = (page: Page) => new URL(page.url()).searchParams.get('run')?.split(',') ?? [];
-
-async function contrastViolations(page: Page): Promise<{ count: number; violations: string[] }> {
-  return page.evaluate(() => {
-    const rgb = (c: string) => (c.match(/[\d.]+/g) ?? []).slice(0, 3).map(Number);
-    const lum = (c: number[]) => {
-      const v = c.map((x) => {
-        const n = x / 255;
-        return n <= 0.03928 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4;
-      });
-      return 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2];
-    };
-    const background = (el: Element | null): number[] => {
-      let bg = [13, 18, 20];
-      while (el !== null) {
-        const c = getComputedStyle(el).backgroundColor;
-        const a = c.startsWith('rgba') ? Number((c.match(/[\d.]+/g) ?? [])[3] ?? 1) : 1;
-        if (a > 0) {
-          bg = rgb(c);
-          break;
-        }
-        el = el.parentElement;
-      }
-      return bg;
-    };
-    const out: string[] = [];
-    const parents: HTMLElement[] = [];
-    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-    let node = walker.nextNode();
-    while (node !== null) {
-      if ((node.textContent ?? '').trim().length > 0) {
-        const el = node.parentElement;
-        if (el !== null && !['SCRIPT', 'STYLE', 'NOSCRIPT'].includes(el.tagName)) parents.push(el);
-      }
-      node = walker.nextNode();
-    }
-    let count = 0;
-    for (const el of parents) {
-      if (el.offsetParent === null) continue;
-      if (el.closest('button:disabled, [aria-disabled="true"]') !== null) continue;
-      const rect = el.getBoundingClientRect();
-      if (rect.width === 0 || rect.height === 0) continue;
-      const style = getComputedStyle(el);
-      const bg = background(el);
-      let opacity = 1;
-      let p: Element | null = el;
-      while (p !== null) {
-        opacity *= Number(getComputedStyle(p).opacity);
-        p = p.parentElement;
-      }
-      const fg = rgb(style.color).map((x, i) => x * opacity + bg[i] * (1 - opacity));
-      const a = lum(fg);
-      const b = lum(bg);
-      const ratio = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
-      count += 1;
-      if (ratio < 4.5)
-        out.push(
-          `${el.tagName}.${el.className} ${ratio.toFixed(2)} ${(el.textContent ?? '').trim().slice(0, 30)}`,
-        );
-    }
-    return { count, violations: out };
-  });
-}
-
-async function openLive(page: Page, url = LIVE): Promise<void> {
-  await page.goto(url);
-}
-
-async function startRun(page: Page): Promise<string[]> {
-  await page.getByRole('button', { name: 'Compare 50% Conditions' }).click();
-  await page.waitForURL(/\?run=/);
-  await page.waitForSelector('text=What does the owner see?');
-  return runIds(page);
-}
 
 async function rows(page: Page): Promise<Record<string, Record<string, string>>> {
   return page.evaluate(() => {
@@ -267,9 +182,8 @@ test('killed backend: reconnect at the table, paused by restart, play goes on to
   await page.getByRole('button', { name: '120x' }).click();
   await sleep(700);
   const before = await headTimes(page);
-  fs.writeFileSync(path.join(FLAGS, 'kill'), '');
   const started = Date.now();
-  while (!fs.existsSync(path.join(FLAGS, 'down'))) await sleep(40);
+  await killBackend();
   await expect(page.locator('.link-state')).toContainText('Reconnecting', { timeout: 3000 });
   await expect(page.locator('[data-not-current="true"]')).toHaveCount(1);
   await expect(page.locator('.not-current-note')).toContainText('values are not current');
@@ -277,8 +191,7 @@ test('killed backend: reconnect at the table, paused by restart, play goes on to
   expect(contrast.count).toBeGreaterThanOrEqual(150);
   expect(contrast.violations).toEqual([]);
   expect(Date.now() - started).toBeLessThan(6000);
-  fs.writeFileSync(path.join(FLAGS, 'up'), '');
-  while (!fs.existsSync(path.join(FLAGS, 'ready'))) await sleep(40);
+  await startBackend();
   await expect(page.locator('.link-state')).toContainText('Paused by a backend restart', {
     timeout: 20000,
   });
@@ -299,6 +212,13 @@ test('killed backend: reconnect at the table, paused by restart, play goes on to
     timeout: 30000,
   });
   expect(await page.locator('.link-state').innerText()).toBe('Ended');
+  // the charts have every report that the backend has, also those from around the kill
+  const places = await page.evaluate(chartPlaces);
+  for (const id of runIds(page)) {
+    const stored = await storedOf(id);
+    expect(stored.reports.length).toBeGreaterThan(20);
+    expect(chartReports(places, stored)).toEqual(stored.reports);
+  }
   await page.close();
 });
 
@@ -574,15 +494,12 @@ test('the first creation is tried again with the same key when the connection br
 test('a new run is tried again after the backend was away, and its ids reach the address', async ({
   browser,
 }) => {
-  for (const f of ['kill', 'up', 'down', 'ready']) fs.rmSync(path.join(FLAGS, f), { force: true });
   const page = await browser.newPage();
   await openLive(page);
-  fs.writeFileSync(path.join(FLAGS, 'kill'), '');
-  while (!fs.existsSync(path.join(FLAGS, 'down'))) await sleep(40);
+  await killBackend();
   await page.getByRole('button', { name: 'Compare 50% Conditions' }).click();
   await expect(page.getByText('Trying again')).toBeVisible({ timeout: 5000 });
-  fs.writeFileSync(path.join(FLAGS, 'up'), '');
-  while (!fs.existsSync(path.join(FLAGS, 'ready'))) await sleep(40);
+  await startBackend();
   await page.waitForURL(/\?run=/, { timeout: 20000 });
   await page.waitForSelector('text=What does the owner see?');
   expect(runIds(page)).toHaveLength(3);
