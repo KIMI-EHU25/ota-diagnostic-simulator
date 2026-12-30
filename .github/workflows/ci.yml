@@ -198,6 +198,9 @@ jobs:
         run: pip install uv==0.12.3
       - name: Sync frozen dependencies
         run: uv sync --frozen
+      # The update test makes its old database with the released code, which it takes from the tag.
+      - name: Fetch the tag of the old release
+        run: git fetch --depth 1 origin tag v0.2.0-beta.1
       - name: Run integration part 2 with coverage
         run: |
           mkdir -p coverage-parts
@@ -352,6 +355,40 @@ jobs:
           test "$(command -v pg_ctl)" = /usr/lib/postgresql/16/bin/pg_ctl
           pg_ctl --version
           ./scripts/test-db.sh uv run --frozen pytest -m runner_process -o addopts=""
+
+  # The live page in a browser, with a real backend that the suite kills and starts again and
+  # a temporary PostgreSQL.  Like `runner-process` it needs the PostgreSQL 16 programs of the
+  # ubuntu-24.04 image.  Two tests need the full Chromium and not only the headless shell:
+  # `playwright install chromium` installs both.
+  live-page:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.24.0
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install uv
+        run: pip install uv==0.12.3
+      - name: Sync frozen dependencies
+        run: uv sync --frozen
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+      - name: Install the full Chromium of the locked Playwright version
+        working-directory: frontend
+        run: npx playwright install --with-deps chromium
+      - name: Put the runner image's PostgreSQL 16 programs on PATH
+        run: |
+          test -x /usr/lib/postgresql/16/bin/pg_ctl
+          /usr/lib/postgresql/16/bin/pg_ctl --version | grep -E '\(PostgreSQL\) 16\.'
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+      - name: Browser tests of the live page
+        run: ./scripts/test-live-page.sh
 
   migration:
     runs-on: ubuntu-latest
