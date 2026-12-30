@@ -759,12 +759,16 @@ test.describe('responsive geometry', () => {
       await gotoReady(page);
       await page.getByRole('button', { name: 'Show rules and limits' }).click();
       await expect(page.locator('.evidence-list').first()).toBeVisible();
-      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
-      const widths = await page
-        .locator('.evidence-list dd')
-        .evaluateAll((values) => values.map((value) => value.getBoundingClientRect().width));
-      expect(widths.length).toBeGreaterThan(10);
-      expect(Math.min(...widths)).toBeGreaterThan(60);
+      // a phone, the first width of the wide table, a tablet, and the first width side by side
+      for (const width of [390, 761, 820, 1023, 1024]) {
+        await page.setViewportSize({ width, height: 844 });
+        expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
+        const widths = await page
+          .locator('.evidence-list dd')
+          .evaluateAll((values) => values.map((value) => value.getBoundingClientRect().width));
+        expect(widths.length).toBeGreaterThan(10);
+        expect(Math.min(...widths), `at ${width}`).toBeGreaterThan(60);
+      }
     });
   });
 });

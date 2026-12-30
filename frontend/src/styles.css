@@ -723,8 +723,8 @@ main {
   overflow-wrap: anywhere;
 }
 
-/* Side by side, a label leaves its value no more than the width of one letter here. */
-@media (max-width: 760px) {
+/* Side by side, a label leaves its value the width of one to a few letters here. */
+@media (max-width: 1023px) {
   .evidence-list {
     grid-template-columns: minmax(0, 1fr);
   }
