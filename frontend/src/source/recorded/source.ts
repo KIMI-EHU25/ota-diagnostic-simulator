@@ -12,6 +12,8 @@ import { projectRecording } from './project';
 
 const BARRIER_MS = 600_000;
 const CHECKPOINT_400_MS = 400_000;
+/** Not one more byte of a part for this long: the connection is dead. */
+const SILENT_MS = 30_000;
 
 const CAPABILITIES: SourceCapabilities = {
   seek: true,
@@ -51,6 +53,20 @@ function isRecordingPart(value: unknown, expectedPart: 1 | 2): value is Recordin
     Array.isArray(candidate.steps) &&
     Array.isArray(candidate.events)
   );
+}
+
+/** The whole text of an answer; `heard` is called for every piece that arrives. */
+async function readText(response: Response, heard: () => void): Promise<string> {
+  if (response.body === null) return response.text();
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  for (;;) {
+    const { value, done } = await reader.read();
+    heard();
+    text += decoder.decode(value, { stream: !done });
+    if (done) return text;
+  }
 }
 
 function defaultBaseUrl(): string {
@@ -208,11 +224,26 @@ export function createRecordedSource(options: RecordedSourceOptions = {}): Compa
 
   async function fetchPart(part: 1 | 2): Promise<RecordingPart> {
     const url = new URL(`part-${part}.json`, baseUrl).href;
-    const response = await fetchImpl(url, { headers: { Accept: 'application/json' } });
-    if (!response.ok) throw new Error('recording request failed');
-    const body: unknown = await response.json();
-    if (!isRecordingPart(body, part)) throw new Error('recording has an unexpected shape');
-    return body;
+    // A dead connection may never end by itself.  A slow one is left alone while it brings bytes.
+    const silent = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const heard = (): void => {
+      clearTimeout(timer);
+      timer = setTimeout(() => silent.abort(), SILENT_MS);
+    };
+    heard();
+    try {
+      const response = await fetchImpl(url, {
+        headers: { Accept: 'application/json' },
+        signal: silent.signal,
+      });
+      if (!response.ok) throw new Error('recording request failed');
+      const body: unknown = JSON.parse(await readText(response, heard));
+      if (!isRecordingPart(body, part)) throw new Error('recording has an unexpected shape');
+      return body;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async function loadInitial(): Promise<void> {

@@ -152,4 +152,56 @@ describe('recorded release projection', () => {
     await loadWith(2, 'ota-recording/1');
     await loadWith(2, 'ota-recording/9');
   });
+
+  it('a connection that dies without a word ends in words and a repetition; a slow one is left alone', async () => {
+    vi.useFakeTimers();
+    try {
+      const encoder = new TextEncoder();
+      const texts = [part1, part2].map((part) => encoder.encode(JSON.stringify(part)));
+      let pause = 0;
+      let pieces = 1;
+      /** The part in `pieces`, each after `pause`; with 0 pieces the headers and nothing more. */
+      const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const whole = texts[String(input).endsWith('part-2.json') ? 1 : 0];
+        const size = Math.ceil(whole.length / Math.max(1, pieces));
+        let sent = 0;
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              init?.signal?.addEventListener('abort', () => controller.error(init.signal!.reason));
+            },
+            async pull(controller) {
+              if (pieces === 0) return new Promise(() => undefined);
+              await new Promise((resolve) => setTimeout(resolve, pause));
+              controller.enqueue(whole.subarray(sent, sent + size));
+              sent += size;
+              if (sent >= whole.length) controller.close();
+            },
+          }),
+        );
+      }) as typeof fetch;
+      const source = createRecordedSource({ baseUrl: 'https://recording.invalid/', fetchImpl });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(source.getState().status).toBe('ready');
+      pieces = 0;
+      source.seekToEnd();
+      await vi.advanceTimersByTimeAsync(29_000);
+      expect(source.getState().status).toBe('loading');
+      await vi.advanceTimersByTimeAsync(1_100);
+      expect(source.getState().status).toBe('error');
+      expect(source.getState().error).toBe('The rest of the recording could not be loaded.');
+      // 20 s between the pieces, 160 s in all: slow, but alive.
+      pieces = 8;
+      pause = 20_000;
+      source.retry();
+      await vi.advanceTimersByTimeAsync(150_000);
+      expect(source.getState().status).toBe('loading');
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(source.getState().status).toBe('ready');
+      expect(source.getState().ended).toBe(true);
+      source.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
