@@ -296,6 +296,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     value?: number,
     targets: LiveClient[] = clients,
   ): Promise<CommandResult> {
+    const noticeBefore = noticeSeq;
     const failed = new Set<string>();
     const results = await Promise.all(
       targets.map(async (client): Promise<VehicleCommandResult> => {
@@ -323,6 +324,8 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     );
     lastFailed = failed.size > 0 ? { kind, value, failed } : null;
     lastCommandResults = results;
+    if (results.some((r) => r.outcome === 'done') && noticeSeq === noticeBefore)
+      state = { ...state, notice: null };
     publish();
     return results;
   }
@@ -609,7 +612,6 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
       return kind === 'play' ? startComparison() : [];
     }
     lastFailed = null;
-    const noticeAtStart = noticeSeq;
     if (clients.some((client) => client.stale || client.view === null)) {
       await readAll();
     }
@@ -637,14 +639,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
           }),
         value,
         targets,
-      ).then((results) => {
-        const merged = mergeResults(results);
-        if (merged.some((r) => r.outcome === 'done') && noticeSeq === noticeAtStart) {
-          state = { ...state, notice: null };
-          publish();
-        }
-        return merged;
-      });
+      ).then((results) => mergeResults(results));
     }
     const pre = new Map<string, VehicleCommandResult>();
     const eligible: LiveClient[] = [];
@@ -690,7 +685,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
           signal: runAbort.signal,
         });
       }
-      if (runner === 'CREATED' || pendingStarts.includes(client.sessionId)) {
+      if (runner === 'CREATED') {
         return fetchImpl(`${base}/sessions/${client.sessionId}/start`, {
           method: 'POST',
           signal: runAbort.signal,
@@ -705,11 +700,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
       return Promise.resolve(new Response(null, { status: 200 }));
     };
     return allVehicles(kind, fetchFor, undefined, eligible).then((results) => {
-      if (kind === 'play' && anyCreated) {
-        if (results.some((r) => r.outcome === 'done') && noticeSeq === noticeAtStart)
-          state = { ...state, notice: null };
-        return results;
-      }
+      if (kind === 'play' && anyCreated) return results;
       const byId = new Map([
         ...pre,
         ...results.map((result) => [result.vehicleId, result] as const),
@@ -718,10 +709,6 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
         (client) => byId.get(client.sessionId) ?? outcome(client.sessionId, 'done', null),
       );
       lastCommandResults = full;
-      if (full.some((r) => r.outcome === 'done') && noticeSeq === noticeAtStart) {
-        state = { ...state, notice: null };
-        publish();
-      }
       return full;
     });
   }

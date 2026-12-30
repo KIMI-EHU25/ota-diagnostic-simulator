@@ -12,7 +12,8 @@ interface Scenario {
   messages: { event: string | null; data: unknown }[];
 }
 type Snapshot = Record<string, unknown> & { session: Record<string, unknown> };
-type Fault = number | 'reset';
+/** 'lost': the command works, but its answer is a 502. */
+type Fault = number | 'reset' | 'lost';
 
 const base = 'http://live.test/api/v1';
 const bundles = (rawStreams as unknown as { scenarios: Scenario[] }).scenarios.filter((s) =>
@@ -48,8 +49,9 @@ function backend(runner = 'CREATED') {
   const control = { away: false };
   const label = (id: string) => 'ABC'[ids.indexOf(id)] ?? '?';
   function fault(name: string): Response | null {
+    if (faults.get(name)?.[0] === 'lost') return null;
     const next = faults.get(name)?.shift();
-    if (next === undefined) return null;
+    if (next === undefined || next === 'lost') return null;
     if (next === 'reset') throw new TypeError('connection reset');
     return json(next, { message: `answer ${next}` });
   }
@@ -90,6 +92,8 @@ function backend(runner = 'CREATED') {
     if (!rule.from.includes(String(session.runner_state)))
       return json(409, { message: `The session is ${String(session.runner_state)}.` });
     session.runner_state = rule.to;
+    if (faults.get(`${label(id)} ${verb}`)?.shift() === 'lost')
+      return json(502, { message: 'answer lost' });
     return new Response(null, { status: 200 });
   }) as typeof fetch;
   return {
@@ -277,6 +281,66 @@ describe('what the timer, "Try again", "Repeat" and "Play" may send', () => {
     expect(server.take()).toEqual(PAUSE);
     await source.play();
     expect(server.take()).toEqual(RESUME);
+    source.dispose();
+  });
+
+  for (const repeat of [false, true]) {
+    it(`a start worked and its answer was lost${repeat ? ', "Repeat" pressed' : ''}: Pause and Play are normal`, async () => {
+      const server = backend();
+      server.fail('A start', 'lost');
+      const source = make(server);
+      const first = await source.startComparison();
+      expect(first[0].outcome).toBe('not-confirmed');
+      if (repeat) await source.retry();
+      server.take();
+      await source.pause();
+      expect(server.take()).toEqual(PAUSE);
+      const lines = await source.play();
+      expect(server.take()).toEqual(RESUME);
+      expect(lines.map((line) => line.outcome)).toEqual(['done', 'done', 'done']);
+      source.dispose();
+    });
+  }
+
+  for (const next of ['pause', 'speed', 'start alone'] as const) {
+    it(`the message about a refused new run goes with the next command that works: ${next}`, async () => {
+      const server = backend();
+      if (next === 'start alone') server.fail('A start', 429);
+      const source = make(server);
+      await source.startComparison();
+      server.fail('create', 429);
+      await source.startComparison();
+      expect(source.getState().notice).toContain('No new run was created.');
+      if (next === 'pause') await source.pause();
+      else if (next === 'speed') await source.setSpeed(120);
+      else await source.startVehicle!(ids[0]);
+      expect(source.getState().notice).toBeNull();
+      source.dispose();
+    });
+  }
+
+  it('a command pressed before the refusal does not take the message away', async () => {
+    const server = backend();
+    let release: () => void = () => undefined;
+    const slowPause = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith('/pause'))
+        await new Promise<void>((resolve) => {
+          const before = release;
+          release = () => {
+            before();
+            resolve();
+          };
+        });
+      return server.fetchImpl(input, init);
+    }) as typeof fetch;
+    const source = createLiveSource({ baseUrl: base, fetchImpl: slowPause });
+    await source.startComparison();
+    server.fail('create', 429);
+    const pausing = source.pause();
+    await source.startComparison();
+    release();
+    await pausing;
+    expect(source.getState().notice).toContain('No new run was created.');
     source.dispose();
   });
 

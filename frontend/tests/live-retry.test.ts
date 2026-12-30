@@ -190,7 +190,9 @@ describe('who tries again, and what', () => {
   }, 9000);
 
   it('Repeat beside a start that was not confirmed never creates a run', async () => {
-    const w = world(barrier);
+    const snapshots = structuredClone(barrier);
+    (snapshots[0].session as Record<string, unknown>).runner_state = 'CREATED';
+    const w = world(snapshots);
     w.startResponses({ [ids[0]]: [json(502, { message: 'Bad gateway' })] });
     const source = createLiveSource({ baseUrl: base, fetchImpl: w.fetchImpl });
     await source.play();

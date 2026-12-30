@@ -273,7 +273,9 @@ describe('createLiveSource at the common stop', () => {
 
 describe('createLiveSource commands and failures', () => {
   it('after a 503 start it reads the third state first, shows the other two, and retry repeats only the third', async () => {
-    const w = world(barrier);
+    const snapshots = structuredClone(barrier);
+    (snapshots[2].session as Record<string, unknown>).runner_state = 'CREATED';
+    const w = world(snapshots);
     w.startResponses({
       [ids[2]]: [
         json(503, { code: 'SERVICE_UNAVAILABLE', message: 'The default policy is not ready.' }),
