@@ -441,10 +441,17 @@ def _old_release(target: pathlib.Path) -> pathlib.Path:
     return target
 
 
+# A coverage run measures every child process that inherits one of these.  The old release
+# is not the source of this project, and its folder is gone when the report is made.
+COVERAGE_IN_CHILDREN = ("COVERAGE_PROCESS_CONFIG", "COVERAGE_PROCESS_START")
+
+
 def _run_old(root: pathlib.Path, urls: DatabaseUrls, *arguments: str) -> subprocess.Popen[bytes]:
     env = support.manage_env(urls) | {"PYTHONPATH": str(root / "backend")}
+    for name in COVERAGE_IN_CHILDREN:
+        env.pop(name, None)
     return subprocess.Popen(
-        [sys.executable, "-m", *arguments],
+        [sys.executable, *arguments],
         cwd=root,
         env=env,
         stdout=subprocess.DEVNULL,
@@ -457,7 +464,15 @@ def _old_sessions(root: pathlib.Path, urls: DatabaseUrls) -> dict[str, str]:
 
     port = support.free_port()
     server = _run_old(
-        root, urls, "uvicorn", "ota_sim.api.app:app", "--host", "127.0.0.1", "--port", str(port)
+        root,
+        urls,
+        "-m",
+        "uvicorn",
+        "ota_sim.api.app:app",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
     )
     try:
         base = f"http://127.0.0.1:{port}"
@@ -507,7 +522,9 @@ def test_an_update_without_seed_is_noticed_and_seed_repairs_it_without_a_restart
     try:
         old = _old_release(tmp_path / "old")
         for command in ("bootstrap", "migrate", "seed"):
-            assert _run_old(old, urls, "ota_sim.manage", command).wait(timeout=120) == 0, command
+            assert _run_old(old, urls, "-m", "ota_sim.manage", command).wait(120) == 0, command
+        measured = _run_old(old, urls, "-c", "import sys; sys.exit('coverage' in sys.modules)")
+        assert measured.wait(30) == 0, "a coverage run would measure the old release"
         ids = _old_sessions(old, urls)
 
         migrated = support.run_manage("migrate", urls)
