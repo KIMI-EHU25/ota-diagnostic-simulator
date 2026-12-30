@@ -2,6 +2,7 @@ import { expect, test, type BrowserContext, type Page } from '@playwright/test';
 import {
   API,
   ENDS,
+  VIRTUAL_TIME,
   byOutcome,
   cancelAll,
   killBackend,
@@ -9,6 +10,7 @@ import {
   runIds,
   saveAll,
   saveReport,
+  sessionsOf,
   startBackend,
   startRun,
 } from './support/live';
@@ -125,7 +127,7 @@ async function namesNoCause(page: Page): Promise<void> {
 async function stopAt600(page: Page): Promise<void> {
   await button(page, '120x').click();
   await expect(page.locator('.dock-state small')).toHaveText('t = 600 s · virtual time · 120x', {
-    timeout: 20_000,
+    timeout: VIRTUAL_TIME,
   });
   await expect(page.locator('.dock-state b')).toHaveText('Paused');
 }
@@ -237,7 +239,7 @@ for (const [width, height, order] of [
     // resume to the three ends
     await button(page, 'Play').click();
     await expect(page.getByText('One failed, one completed and one unconfirmed')).toBeVisible({
-      timeout: 30_000,
+      timeout: VIRTUAL_TIME,
     });
     await expect(link(page)).toHaveText('Ended');
     await namesNoCause(page);
@@ -293,10 +295,11 @@ test('backend killed between 600 and 700 and started in the same second: the sam
   await expect(page.locator('.command-results')).toContainText('Speed 30x:');
   await button(page, 'Play').click();
   const ids = runIds(page);
-  const now = (): Promise<{ sim_ms: number; runner_state: string }[]> =>
-    Promise.all(ids.map(async (id) => (await fetch(`${API}/sessions/${id}`)).json()));
   await expect
-    .poll(async () => Math.min(...(await now()).map(({ sim_ms }) => sim_ms)), { intervals: [50] })
+    .poll(async () => Math.min(...(await sessionsOf(ids)).map(({ sim_ms }) => sim_ms)), {
+      intervals: [50],
+      timeout: VIRTUAL_TIME,
+    })
     .toBeGreaterThan(655_000);
   await killBackend();
   const killedAt = Date.now();
@@ -309,7 +312,7 @@ test('backend killed between 600 and 700 and started in the same second: the sam
   await expect(link(page)).toHaveText('Paused by a backend restart — press Play to go on', {
     timeout: 20_000,
   });
-  for (const { sim_ms, runner_state } of await now()) {
+  for (const { sim_ms, runner_state } of await sessionsOf(ids)) {
     expect(runner_state).toBe('RESTART_PAUSED');
     expect(sim_ms).toBeGreaterThan(640_000);
     expect(sim_ms).toBeLessThan(740_000);
@@ -317,7 +320,7 @@ test('backend killed between 600 and 700 and started in the same second: the sam
   await button(page, '120x').click();
   await button(page, 'Play').click();
   await expect(page.getByText('One failed, one completed and one unconfirmed')).toBeVisible({
-    timeout: 30_000,
+    timeout: VIRTUAL_TIME,
   });
   const reports = await saveAll(page);
   expect(byOutcome(reports)).toEqual(ENDS);

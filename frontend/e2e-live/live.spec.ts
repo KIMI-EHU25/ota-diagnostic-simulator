@@ -2,6 +2,7 @@ import { expect, test, type Page } from '@playwright/test';
 import {
   API,
   LIVE,
+  VIRTUAL_TIME,
   cancelAll,
   chartPlaces,
   chartReports,
@@ -67,7 +68,7 @@ test('way of a person: create, stop at 600, values, play, three ends', async ({ 
   await page.waitForSelector('text=What does the owner see?');
   expect(posts(log).filter((x) => x.includes('/comparisons/50'))).toHaveLength(1);
   await page.getByRole('button', { name: '120x' }).click();
-  await expect(page.locator('.dock-state b')).toHaveText('Paused', { timeout: 20_000 });
+  await expect(page.locator('.dock-state b')).toHaveText('Paused', { timeout: VIRTUAL_TIME });
   await expect(page.getByText('All three owners last saw 50 %')).toBeVisible();
   const atStop = await rows(page);
   expect(Object.keys(atStop)).toHaveLength(3);
@@ -108,7 +109,7 @@ test('way of a person: create, stop at 600, values, play, three ends', async ({ 
   expect(posts(log).slice(stopPosts)).toEqual([]);
   await page.getByRole('button', { name: 'Play' }).click();
   await expect(page.getByText('One failed, one completed and one unconfirmed')).toBeVisible({
-    timeout: 30_000,
+    timeout: VIRTUAL_TIME,
   });
   await expect(page.locator('.link-state')).toHaveText('Ended');
   const endPosts = posts(log).length;
@@ -200,7 +201,9 @@ test('killed backend: reconnect at the table, paused by restart, play goes on to
     expect(paused[code]).toBeGreaterThanOrEqual(before[code]);
   }
   await page.getByRole('button', { name: 'Play' }).click();
-  await expect(page.locator('.dock-state small')).toContainText('t = 600 s', { timeout: 30000 });
+  await expect(page.locator('.dock-state small')).toContainText('t = 600 s', {
+    timeout: VIRTUAL_TIME,
+  });
   const atBarrier = await headTimes(page);
   for (const code of Object.keys(before)) {
     expect(atBarrier[code]).toBeGreaterThanOrEqual(before[code]);
@@ -209,7 +212,7 @@ test('killed backend: reconnect at the table, paused by restart, play goes on to
   await expect(page.locator('.dock-state b')).toHaveText('Paused');
   await page.getByRole('button', { name: 'Play' }).click();
   await expect(page.getByText('One failed, one completed and one unconfirmed')).toBeVisible({
-    timeout: 30000,
+    timeout: VIRTUAL_TIME,
   });
   expect(await page.locator('.link-state').innerText()).toBe('Ended');
   // the charts have every report that the backend has, also those from around the kill
@@ -610,11 +613,13 @@ test('start 502, Repeat, Pause, Play: all three go on by state, not by /start', 
   await page.getByRole('button', { name: '120x' }).click();
   await page.getByRole('button', { name: 'Play' }).click();
   await expect(page.locator('.command-results')).toContainText('Play:');
-  await expect(page.locator('.dock-state small')).toContainText('t = 600 s', { timeout: 25_000 });
+  await expect(page.locator('.dock-state small')).toContainText('t = 600 s', {
+    timeout: VIRTUAL_TIME,
+  });
   await expect(page.locator('.dock-state b')).toHaveText('Paused');
   await page.getByRole('button', { name: 'Play' }).click();
   await expect(page.getByText('One failed, one completed and one unconfirmed')).toBeVisible({
-    timeout: 30_000,
+    timeout: VIRTUAL_TIME,
   });
   const all = posts(log);
   expect(all.filter((x) => x.endsWith('/start'))).toHaveLength(4);

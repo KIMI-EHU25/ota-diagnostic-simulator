@@ -21,7 +21,8 @@ exec ./scripts/test-db.sh bash -c '
   start_backend
   cd frontend
   npm run build:live >/dev/null
-  OTA_API_TARGET="http://127.0.0.1:${BPORT}" npm run preview:live -- --port "$FPORT" >"$PREVLOG" 2>&1 & PREV=$!
+  # Not through npm: on Linux npm ends without its child, and the server would stay.
+  OTA_API_TARGET="http://127.0.0.1:${BPORT}" ./node_modules/.bin/vite preview --config vite.live.config.ts --port "$FPORT" >"$PREVLOG" 2>&1 & PREV=$!
   BASE="http://127.0.0.1:${FPORT}/live.html"
   for i in $(seq 1 200); do curl -sf "$BASE" >/dev/null && break; sleep 0.05; done
   LIVE_URL="$BASE" API_URL="http://127.0.0.1:${BPORT}/api/v1" FLAGS="$FLAGS" ./node_modules/.bin/playwright test --config playwright.live.config.ts ${LIVE_GREP:+--grep "$LIVE_GREP"} &

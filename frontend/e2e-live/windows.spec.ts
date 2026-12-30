@@ -2,6 +2,7 @@ import { expect, test, type BrowserContext, type Page } from '@playwright/test';
 import {
   API,
   LIVE,
+  VIRTUAL_TIME,
   cancelAll,
   chartPlaces,
   chartReports,
@@ -9,6 +10,7 @@ import {
   killBackend,
   openLive,
   runIds,
+  sessionsOf,
   sleep,
   startBackend,
   startRun,
@@ -71,14 +73,14 @@ async function answered(page: Page, name: string): Promise<void> {
 
 async function atStop(page: Page): Promise<void> {
   await button(page, '120x').click();
-  await expect(page.locator('.dock-state small')).toContainText('t = 600 s', { timeout: 20_000 });
+  await expect(page.locator('.dock-state small')).toContainText('t = 600 s', {
+    timeout: VIRTUAL_TIME,
+  });
   await expect(page.locator('.dock-state b')).toHaveText('Paused');
 }
 
-const runners = (ids: readonly string[]): Promise<string[]> =>
-  Promise.all(
-    ids.map(async (id) => (await (await fetch(`${API}/sessions/${id}`)).json()).runner_state),
-  );
+const runners = async (ids: readonly string[]): Promise<string[]> =>
+  (await sessionsOf(ids)).map(({ runner_state }) => runner_state);
 
 test('three windows of one browser, one visible: all load, Pause is answered, three streams', async () => {
   const tabs = await Tabs.start();
@@ -211,16 +213,24 @@ test('hidden for 20 s at 120x and over the stop: shown again, every stored event
     expect(ids.map((id) => before[id])).toEqual([[0], [0], [0]]);
     expect(await runners(ids)).toEqual(['RUNNING', 'RUNNING', 'RUNNING']);
     await expect
-      .poll(() => runners(ids), { timeout: 15_000 })
+      .poll(() => runners(ids), { timeout: VIRTUAL_TIME })
       .toEqual(['OPERATOR_PAUSED', 'OPERATOR_PAUSED', 'OPERATOR_PAUSED']);
+    // At the stop, however long the way there took; then over it, still hidden.
     await sleep(18_500 - (Date.now() - hiddenAt));
     for (const id of ids) await fetch(`${API}/sessions/${id}/resume`, { method: 'POST' });
+    await expect
+      .poll(async () => Math.min(...(await sessionsOf(ids)).map(({ sim_ms }) => sim_ms)), {
+        intervals: [50],
+        timeout: VIRTUAL_TIME,
+      })
+      .toBeGreaterThan(700_000);
     await sleep(20_100 - (Date.now() - hiddenAt));
+    expect(Date.now() - hiddenAt).toBeGreaterThanOrEqual(20_000);
     expect(tabs.streams.open.size).toBe(0);
     expect(await runners(ids)).toContain('RUNNING');
     await tab.show();
     await tab.until(`document.querySelector('.link-state').innerText === 'Live link'`, 5_000);
-    await tab.until(`document.querySelector('.link-state').innerText === 'Ended'`, 15_000);
+    await tab.until(`document.querySelector('.link-state').innerText === 'Ended'`, VIRTUAL_TIME);
     const received = await tab.read<Record<string, { event_id: number }[]>>('received');
     const asked = await tab.read<Record<string, number[]>>('asked');
     const places = await tab.read<Record<string, number[]>>(`(${chartPlaces.toString()})()`);

@@ -5,6 +5,12 @@ import { request, type Page } from '@playwright/test';
 export const LIVE = process.env.LIVE_URL!;
 export const API = process.env.API_URL!;
 const FLAGS = process.env.FLAGS!;
+/**
+ * How long a test waits for virtual time to pass: to the stop, to the three ends.  A slow
+ * computer does not reach the chosen speed.  This only waits for a state; how fast the page
+ * has to answer stands in the tests with a number of its own.
+ */
+export const VIRTUAL_TIME = 60_000;
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export async function cancelAll(): Promise<void> {
@@ -114,6 +120,12 @@ export async function killBackend(): Promise<void> {
   await ask('kill', 'down');
 }
 export const startBackend = (): Promise<void> => ask('up', 'ready');
+
+/** The sessions as the backend has them now, without the page. */
+export const sessionsOf = (
+  ids: readonly string[],
+): Promise<{ sim_ms: number; runner_state: string }[]> =>
+  Promise.all(ids.map(async (id) => (await fetch(`${API}/sessions/${id}`)).json()));
 
 /** What the backend stored for one session: the events, and the reports of the download. */
 export interface Stored {
