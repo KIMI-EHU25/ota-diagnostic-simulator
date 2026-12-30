@@ -26,6 +26,7 @@ from pydantic import (
     StrictBool,
     StrictInt,
     StringConstraints,
+    field_validator,
     model_validator,
 )
 
@@ -1446,6 +1447,15 @@ class Comparison(M):
 class BundleIn(M):
     target_version: Name = "SYN-1.5.0"
     speed: Speed = 60
+
+    @field_validator("speed", mode="before")
+    @classmethod
+    def refuse_truth_values_and_fractions(cls, value: object) -> object:
+        """``true`` equals 1 in Python; as a speed it is as wrong as in POST /sessions."""
+
+        if isinstance(value, (bool, float)):
+            raise ValueError("unsupported playback speed")
+        return value
 
 
 class BundleOut(M):

@@ -674,6 +674,21 @@ def test_bundle_refuses_target_equal_to_starting_and_bad_idempotency_keys(
     assert _counts(comparison_urls) == before
 
 
+@pytest.mark.parametrize("speed", [True, False, 1.0, 60.0, "60", None, 0, 7])
+def test_bundle_refuses_a_speed_of_the_wrong_type_like_a_session(
+    client: httpx.Client, comparison_urls: support.DatabaseUrls, speed: object
+) -> None:
+    before = _counts(comparison_urls)
+    response = client.post(
+        "/comparisons/50",
+        json={"speed": speed},
+        headers={"Idempotency-Key": f"bundle-speed-{speed}-type"},
+    )
+    body = _error(response, 422, "VALIDATION_ERROR")
+    assert body["details"]["errors"][0]["location"] == "body.speed"
+    assert _counts(comparison_urls) == before
+
+
 def test_bundle_needs_three_free_stored_places_and_stores_nothing_at_two(
     client: httpx.Client, comparison_urls: support.DatabaseUrls
 ) -> None:
