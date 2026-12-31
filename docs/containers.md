@@ -53,7 +53,8 @@ See what runs, and read the log:
 docker compose ps --all
 docker compose logs --tail 50
 ```
-`prepare-database` stands at `Exited (0)`. That is right: it does its work once and ends.
+`prepare-database` stands at `Exited (0)`. That is right: it does its work once and ends. Each
+container keeps at most five log files of 10 MiB; older lines are dropped.
 
 **After an update of the source**, make a [backup](#backup) and use the same command. The new
 backend starts after the database has been migrated.

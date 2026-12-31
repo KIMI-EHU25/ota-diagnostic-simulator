@@ -13,7 +13,14 @@ x-app-urls: &app-urls
   OTA_DATABASE_URL: postgresql+asyncpg://ota_app:${OTA_DB_APP_PASSWORD:-synthetic-app}@postgres:5432/ota_local
   OTA_TECHNICIAN_DATABASE_URL: postgresql+asyncpg://ota_technician:${OTA_DB_TECHNICIAN_PASSWORD:-synthetic-technician}@postgres:5432/ota_local
 
+# Docker keeps logs for ever by default.  Its "10m" means 10 MiB, so a container keeps at
+# most five files of 10 MiB each.
+x-logs: &logs
+  driver: json-file
+  options: { max-size: "10m", max-file: "5" }
+
 x-own-program: &own-program
+  logging: *logs
   init: true
   read_only: true
   cap_drop: [ALL]
@@ -31,6 +38,7 @@ services:
     volumes:
       - database:/var/lib/postgresql/data
     networks: [database]
+    logging: *logs
     healthcheck:
       # Over TCP: while the image creates a new cluster, its temporary server answers on
       # the socket only and would look ready too early.

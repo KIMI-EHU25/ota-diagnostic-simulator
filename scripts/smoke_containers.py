@@ -34,6 +34,8 @@ API = f"http://localhost:{API_PORT}"
 # The exit status of a program that Docker had to kill after its grace period.
 KILLED = 137
 BARRIER_SIM_MS = 640_000
+SERVICES = ("postgres", "prepare-database", "backend", "page")
+LOG_LIMIT = {"Type": "json-file", "Config": {"max-file": "5", "max-size": "10m"}}
 
 failures: list[str] = []
 began = time.monotonic()
@@ -153,6 +155,12 @@ def check_file(stack: Stack) -> None:
     check(not loops, f"compose.yaml starts nothing again by itself {loops}")
 
 
+def check_logs(stack: Stack) -> None:
+    for service in SERVICES:
+        limit = stack.inspect(service)["HostConfig"]["LogConfig"]
+        check(limit == LOG_LIMIT, f"{service}: at most five log files of 10 MiB {limit}")
+
+
 def check_isolation(stack: Stack) -> None:
     for service in ("postgres", "backend", "page"):
         details = stack.inspect(service)
@@ -241,6 +249,7 @@ def scenario(stack: Stack) -> None:
     versions = stack.run("scripts/check-versions.sh", "--containers", must=False)
     print(versions, end="")
     check(versions.count(" ok\n") == 5, "five versions inside the containers")
+    check_logs(stack)
     check_isolation(stack)
 
     status, body = call(

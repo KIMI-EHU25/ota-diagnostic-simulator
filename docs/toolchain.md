@@ -121,7 +121,7 @@ Run on 2026-12-24 with the Node 22 directory first on `PATH`:
 | `cd frontend && npm run lint` | exit 0; ESLint plus the folder-boundary rule |
 | `cd frontend && npm run format:check` | exit 0; Prettier over the frontend |
 | `cd frontend && npm run typecheck` | exit 0; `tsc --noEmit` reported no errors |
-| `cd frontend && npm test` | exit 0; 224 Vitest tests (format, playback, projection, diagnosis, invented source, corrections, and the live source and page) |
+| `cd frontend && npm test` | exit 0; all Vitest tests (format, playback, projection, diagnosis, invented source, corrections, and the live source and page) |
 | `cd frontend && npm run build` | exit 0; Vite built `dist/` with relative `./assets/` paths |
 | `cd frontend && npx playwright install chromium` | exit 0; Playwright 1.66.1, Chromium 161.0.8219.4 and its headless shell installed |
 | `cd frontend && npm run playwright` | exit 0; 19 Chromium browser tests against the built files |
