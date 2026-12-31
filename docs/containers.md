@@ -168,10 +168,11 @@ you need only for the way without containers. The build runs it too, so a wrong 
 does not become an image.
 
 ## Tests
-This starts the containers from a clean copy of your last commit, runs a comparison, interrupts
-it in four ways, and removes everything it made. It has its own project and its own volume, so your
-sessions stay as they are. It needs Git and Python 3.12 or newer, and takes about a minute
-when the images have been built before:
+This starts the containers from a clean copy of your last commit and checks what this page
+promises about them. It runs a comparison, starts a second backend that has to give up,
+interrupts the run in four ways, and removes everything it made. It has its own project and its
+own volume, so your sessions stay as they are. It needs Git and Python 3.12 or newer, and takes
+about two minutes when the images have been built before:
 ```bash
 OTA_PAGE_PORT=5180 OTA_API_PORT=8010 python3 scripts/smoke_containers.py
 ```
