@@ -499,12 +499,16 @@ test('exact clock ticks on the barrier continue playback and request part 2', as
         })
         .click();
       await clockPage.getByRole('button', { name: `${scenario.speed}x`, exact: true }).click();
+      // An installed clock runs on by itself. Hold it: from here only runFor moves the time.
+      await clockPage.clock.pauseAt(new Date('2026-01-01T01:00:00Z'));
       await clockPage.getByRole('button', { name: 'Play', exact: true }).click();
       await waitForPlaying(clockPage);
       await clockPage.clock.runFor(scenario.advance);
       await expect(clockPage.locator('main[data-playback="playing"]')).toBeVisible();
       await expect(clockPage.locator('.dock-state')).toContainText('t = 600 s');
       expect(requests.some((url) => url.includes('/recording/part-2.json'))).toBe(true);
+      await clockPage.clock.runFor(1_000);
+      await expect(clockPage.locator('.dock-state')).toContainText(`t = ${600 + scenario.speed} s`);
     } finally {
       await clockPage.close();
     }
