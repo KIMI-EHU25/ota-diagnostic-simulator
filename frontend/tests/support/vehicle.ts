@@ -52,6 +52,8 @@ export function backend(first: Snapshot, all: readonly LiveEvent[] = []) {
     /** Streams that are open now, and the way to send one more message on them. */
     open: new Set<(event: string, data: unknown) => void>(),
     streams: 0,
+    /** The positions from which streams were asked for. */
+    after: [] as number[],
     /** Cuts every stream. */
     cut: () => undefined as void,
     missing: false,
@@ -77,7 +79,9 @@ export function backend(first: Snapshot, all: readonly LiveEvent[] = []) {
     const over = ['FINISHED', 'CANCELLED'].includes(server.state.session.runner_state);
     if (over && after === server.events.length) return new Response(null, { status: 204 });
     server.streams += 1;
+    server.after.push(after);
     const encoder = new TextEncoder();
+    let end = () => undefined as void;
     const body = new ReadableStream<Uint8Array>({
       start(controller) {
         const send = (event: string, data: unknown) =>
@@ -91,6 +95,7 @@ export function backend(first: Snapshot, all: readonly LiveEvent[] = []) {
             /* closed already */
           }
         };
+        end = close;
         init?.signal?.addEventListener('abort', close, { once: true });
         cuts.add(close);
         server.open.add(send);
@@ -104,6 +109,7 @@ export function backend(first: Snapshot, all: readonly LiveEvent[] = []) {
           close();
         }
       },
+      cancel: () => end(),
     });
     return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
   }) as typeof fetch;
