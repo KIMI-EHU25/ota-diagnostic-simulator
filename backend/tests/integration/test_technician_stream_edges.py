@@ -552,6 +552,7 @@ def test_the_send_limit_gives_the_slow_reader_place_back_after_ten_seconds(
         session_id, _ = _big_ended_session(server, stream_urls)
         # The only stream place (OTA_MAX_STREAMS=1) is held until the 10 s send
         # limit ends the response, and not a moment before.
+        opened = time.monotonic()
         stuck = _stuck_stream(server, session_id)
         time.sleep(1.0)
         assert _stream_status(server, session_id, after=0) == 429
@@ -560,7 +561,10 @@ def test_the_send_limit_gives_the_slow_reader_place_back_after_ten_seconds(
             timeout=15.0,
             what="the 10 s slow-reader limit to give the place back",
         )
-        assert 8.0 <= released <= 15.0, released
+        # Counted from before the stream was opened: the limit cannot have begun earlier,
+        # and what this test itself needed until here does not shorten it.
+        assert time.monotonic() - opened >= 10.0
+        assert released <= 15.0, released
         # Only what was already buffered for the client is readable; the rest of
         # the replay is not sent after the limit.
         stuck.settimeout(5.0)
