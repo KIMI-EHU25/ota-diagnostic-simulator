@@ -125,7 +125,9 @@ Sample and rule handling:
   fill the interval (the heartbeat-gap reset). Pending windows include timer starts for
   stall/LOW/mismatch, low recovery, mismatch clear, and the 600 s retry quiet clock. A stale
   gap suspends other conclusions and clears their pending windows. After a gap the new run
-  starts at the first report accepted after the gap: a stall timer begins at that report's
+  starts at the first report accepted after the gap, of any kind: a stage report that comes
+  before the next heartbeat starts it too. Only after an open `TELEMETRY_STALE` does it start
+  at the first recovery heartbeat. A stall timer begins at that report's
   delivered time, and a LOW window can use only post-gap samples (it still needs a complete
   30 s span). Mismatch and LOW timers start when a report is evaluated, at its evaluation
   time rather than its source time; after a stale recovery the non-stale rules first run
@@ -136,7 +138,9 @@ Sample and rule handling:
   30,000 ms policy window. If the cadence does not land exactly 30 s back (for example an
   agreed 4 s profile), the shortest segment covering at least 30 s is used. Its endpoints
   and span are measured from **source** timestamps, and its measured span is the
-  denominator of the mean rate. Sustained and recovery timers remain on delivered time.
+  denominator of the mean rate. For the low condition the retained bytes have to rise in
+  **every** interval between two reports of the window; one interval without new bytes and the
+  condition is not met. Sustained and recovery timers remain on delivered time.
   The recovery timer starts only at an evaluation whose complete-window mean is at least
   3 Mbps; whenever the mean is below 3 Mbps the recovery timer resets, whatever the status
   of the finding (OPEN, SUSPENDED or absent).
@@ -163,6 +167,10 @@ Sample and rule handling:
   that does not qualify resets the pending open or resume timer, whether the finding is
   OPEN, SUSPENDED or absent. A synchronized report therefore resets a suspended occurrence's
   pending resume timer; it does not keep running toward a resume.
+- As long as the transfer is not complete, an OPEN `DOWNLOAD_STALLED` or
+  `NETWORK_THROUGHPUT_LOW` becomes SUSPENDED when a report says that the vehicle has left
+  DOWNLOADING (reason `STAGE_` and the stage) or has lost its connection (reason
+  `NETWORK_DISCONNECTED`).
 - While stale, only `TELEMETRY_STALE` can open. Previously OPEN findings become SUSPENDED
   with reason `TELEMETRY_STALE`; their earlier evidence remains. No counter is treated as
   zero and no transfer claim is derived from frozen values. The suspension evidence reports
