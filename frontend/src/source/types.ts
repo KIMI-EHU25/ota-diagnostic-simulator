@@ -5,7 +5,7 @@
  * adapter and a live adapter (later) implement the same small interface.
  */
 
-import type { SyntheticVehicleCode, VehicleAtPosition } from '@/contracts';
+import type { SyntheticVehicleCode, VehicleAtPosition, VehicleDetail } from '@/contracts';
 import type { SourceWords } from './words';
 
 export type SourceStatus = 'loading' | 'error' | 'ready';
@@ -87,6 +87,8 @@ export interface SourceState {
   remainingMs?: Readonly<Record<SyntheticVehicleCode, number | null>>;
   /** Clock time (epoch ms) of the last message; of the oldest values while some are not current. */
   lastMessageAt?: number | null;
+  /** Only a source that was opened with one session: that vehicle with its whole history. */
+  detail?: VehicleDetail | null;
   /** A refusal of a new run beside the still-usable open run. */
   notice?: string | null;
 }

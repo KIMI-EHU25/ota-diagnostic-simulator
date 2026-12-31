@@ -22,6 +22,7 @@ import type {
   ObservedOutcome,
   Reading,
   ReceivedProgressValue,
+  ResultMissing,
   StageReadingValue,
   SummaryCode,
   VehicleAtPosition,
@@ -295,6 +296,11 @@ function findingsConclusion(findings: readonly FindingView[], t0SimMs: number): 
   };
 }
 
+/** Rounded down to 0.001 as the server does it: 100 % only when every byte is there. */
+function receivedPercent(retained: number, size: number): number {
+  return Math.floor((retained * 100_000) / size) / 1000;
+}
+
 function terminalReading<T>(value: T, atSimMs: number, unknownNow: boolean): Reading<T> {
   if (unknownNow) return { state: 'unknown', last: { value, at_sim_ms: atSimMs } };
   return { state: 'current', value, at_sim_ms: atSimMs };
@@ -315,13 +321,21 @@ export function checkTitle(check: CheckView): string {
   return humanizeIdentifier(check.code);
 }
 
+/** Why there is no result for the present. */
+const NO_RESULT: Record<ResultMissing, string> = {
+  NOT_STARTED: 'The simulation has not been started.',
+  NOT_RECORDED: 'No report has been received yet.',
+  RUN_ENDED: 'The simulation ended and no final report was received.',
+};
+
 /** The reason the engine gave for an UNKNOWN assessment; the page invents no rule. */
 function unknownReason(
   checks: readonly CheckView[],
   result: DiagnosticResultView | null,
   suspendedFindings: readonly FindingView[],
+  missing: ResultMissing | null | undefined,
 ): string {
-  if (!result) return 'No report has been received yet.';
+  if (!result) return NO_RESULT[missing ?? 'NOT_RECORDED'];
   const telemetry = checks.find((check) => check.code === 'TELEMETRY_STALE');
   if (telemetry && (telemetry.result === 'FAILED' || telemetry.result === 'UNAVAILABLE')) {
     return telemetry.reason;
@@ -421,7 +435,7 @@ function conclusionFromAssessment(
   return {
     kind: 'unk',
     title: 'Present state unknown',
-    text: unknownReason(checks, result, suspendedFindings),
+    text: unknownReason(checks, result, suspendedFindings, vehicle.result_missing),
     detail: openFindings.map((openFinding) => findingDetailLine(openFinding, t0SimMs)).join(' '),
     key: openFindings[0] ? keyRowForFinding(openFindings[0]) : null,
     tell: tellForFindings(openFindings),
@@ -498,7 +512,7 @@ function conclusionFromOutcome(
       return {
         kind: 'unk',
         title: 'Present state unknown',
-        text: unknownReason(checks, vehicle.result, suspendedFindings),
+        text: unknownReason(checks, vehicle.result, suspendedFindings, vehicle.result_missing),
         detail: `Completed, confirmed: vehicle reported version ${report.reported_version} at ${reportedAt}.`,
         key: null,
         tell: null,
@@ -546,7 +560,9 @@ export function assessVehicle(
     ? telemetryCheck.result === 'FAILED' || telemetryCheck.result === 'UNAVAILABLE'
     : findings.some((finding) => finding.code === 'TELEMETRY_STALE' && finding.status === 'OPEN') ||
       result?.summary === 'INSUFFICIENT_EVIDENCE';
-  const unknown = Boolean(report) && Boolean(staleByCheck);
+  // After the end without a final report the last values are history, however fresh they were.
+  const over = vehicle.result_missing === 'RUN_ENDED';
+  const unknown = Boolean(report) && (Boolean(staleByCheck) || over);
   const terminal = report?.terminal_report ?? false;
 
   const ownerDisplay: Reading<number> = report
@@ -560,7 +576,7 @@ export function assessVehicle(
           package_size_bytes: report.package_size_bytes,
           progress_pct:
             report.package_size_bytes > 0
-              ? (report.retained_bytes * 100) / report.package_size_bytes
+              ? receivedPercent(report.retained_bytes, report.package_size_bytes)
               : 0,
         },
         report.source_sim_ms,

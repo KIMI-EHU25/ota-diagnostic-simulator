@@ -19,6 +19,8 @@ import type {
   LiveState,
   LogEntry,
 } from './types';
+import { History } from './history';
+import { reportOf } from './read';
 import { parseClock, parseEvent, parseSnapshot } from './validate';
 
 export const LIMITS = {
@@ -50,8 +52,12 @@ export class LiveClient {
   /** True after the 256th waiting event: the caller asks `/diagnostics` once. */
   snapshotNeeded = false;
 
-  constructor(sessionId: string) {
+  /** Only for one vehicle in detail: everything from its first event, in a limited space. */
+  readonly history: History | null;
+
+  constructor(sessionId: string, whole = false) {
     this.sessionId = String(sessionId);
+    this.history = whole ? new History() : null;
   }
 
   get link(): 'live' | 'reconnecting' {
@@ -118,7 +124,7 @@ export class LiveClient {
     } catch {
       return false;
     }
-    if (this.S - this.p > LIMITS.points) {
+    if (this.history === null && this.S - this.p > LIMITS.points) {
       this.hole = [this.hole === null ? this.p : this.hole[0], this.S - LIMITS.points];
       this.chart = [];
       this.samples = [];
@@ -132,6 +138,14 @@ export class LiveClient {
   private fact(event: LiveEvent): void {
     if (event.event_id !== this.p + 1) throw new InvalidAnswer('a fact must be the next number');
     this.p += 1;
+    if (this.history !== null) {
+      const { event_id, event_type, sim_ms, payload, sample } = event;
+      const report = sample === null ? null : reportOf(sample);
+      this.history.add({ event_id, event_type, sim_ms, payload }, report);
+      // The cards need the last report only; all others are in the history.
+      if (sample !== null) this.samples = [sample];
+      return;
+    }
     this.log.push([event.event_id, event.event_type, event.sim_ms]);
     if (this.log.length > LIMITS.log) this.log.splice(0, this.log.length - LIMITS.log);
     const sample = event.sample;
@@ -165,7 +179,7 @@ export class LiveClient {
       return null;
     if (n !== this.p + this.stage.length + 1) return 'hole';
     const event = parseEvent(raw);
-    if (event === null) return 'invalid';
+    if (event === null || !this.readable(event)) return 'invalid';
     if (n <= this.S) {
       this.fact(event);
       return null;
@@ -174,6 +188,17 @@ export class LiveClient {
     if (this.stage.length < LIMITS.stage) return null;
     this.snapshotNeeded = true;
     return 'snapshot';
+  }
+
+  /** The history takes complete reports only. */
+  private readable(event: LiveEvent): boolean {
+    if (this.history === null || event.sample === null) return true;
+    try {
+      reportOf(event.sample);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /** After `recover` on a full staging area: continue, or drop and reconnect. */

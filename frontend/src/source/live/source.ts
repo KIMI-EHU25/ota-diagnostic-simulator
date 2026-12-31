@@ -4,9 +4,12 @@
  * The source creates or opens one 50% bundle, follows the three streams with LiveClient
  * and publishes the server's own snapshot values.  It never computes a finding,
  * assessment or check; it only checks the fields the cards need and names a missing one.
+ *
+ * With `sessionId` it is the source of the page of one vehicle: the same client, stream and
+ * window rule, with the whole history of the run beside the state.
  */
 
-import type { VehicleAtPosition } from '@/contracts';
+import type { VehicleAtPosition, VehicleDetail } from '@/contracts';
 import type {
   CommandResult,
   ComparisonSource,
@@ -18,8 +21,9 @@ import type {
 import { ANSWER_MS, NoAnswer, StrangeAnswer, ask as askWith, ticks } from './ask';
 import { LIMITS, LiveClient } from './client';
 import { RetryWait } from './backoff';
-import { MissingField, readLiveVehicle, type LiveVehicleRead } from './read';
+import { MissingField, readDetail, readLiveVehicle, reportOf, type LiveVehicleRead } from './read';
 import { readSse } from './sse';
+import { parseEvent } from './validate';
 import { StreamTurn, thisWindow, type BrowserWindow } from './windows';
 import { LIVE_WORDS } from '@/source/words';
 
@@ -27,6 +31,8 @@ export interface LiveSourceOptions {
   baseUrl?: string;
   fetchImpl?: typeof fetch;
   sessionIds?: readonly string[];
+  /** Opens one vehicle in detail, with its whole history, and never sends a command by itself. */
+  sessionId?: string;
   speed?: number;
   /** The window the source is in; the windows of one browser share its connections. */
   browserWindow?: BrowserWindow;
@@ -60,6 +66,10 @@ const STRANGE = 'The answer did not come from the simulator. Is there a sign-in 
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 /** After a command the state is read; this long at least, also when the command took all the time. */
 const READ_AFTER_MS = 1_000;
+/** While the history is read the page shows how far it is, no more often than this. */
+const READING_MS = 100;
+/** Between two questions for the reports of findings. */
+const EVIDENCE_MS = 500;
 const CAPABILITIES: SourceCapabilities = {
   seek: false,
   speeds: LIVE_SPEEDS,
@@ -103,6 +113,12 @@ interface Press {
   go: () => Promise<CommandResult>;
   done: Promise<CommandResult>;
   tell: (result: Promise<CommandResult>) => void;
+}
+
+/** The numbers of reports in a finding and in each entry of its history. */
+interface FindingRefs {
+  sample_refs: number[];
+  evidence_history: { sample_refs: number[] }[];
 }
 
 /** What came back for one command. */
@@ -152,6 +168,9 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
   const fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
   const chosenSpeed = options.speed ?? 60;
   const listeners = new Set<() => void>();
+  const oneVehicle = options.sessionId !== undefined;
+  const sessionIds = options.sessionId === undefined ? options.sessionIds : [options.sessionId];
+  const expected = oneVehicle ? 1 : 3;
   let runAbort = new AbortController();
   let disposed = false;
   const diagErrors = new Map<
@@ -316,7 +335,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
       .map((client) => client.view)
       .filter((view): view is NonNullable<typeof view> => view !== null);
     if (views.length === 0) return 'none';
-    if (clients.length === 3 && clients.every((client) => client.finished())) return 'ended';
+    if (clients.length === expected && clients.every((client) => client.finished())) return 'ended';
     if (place === 'elsewhere') return 'elsewhere';
     if (clients.some((client) => behind.has(client) && !client.finished())) return 'reconnecting';
     if (views.some((view) => view.session.runner_state === 'RESTART_PAUSED'))
@@ -344,10 +363,12 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
   function publish(): void {
     if (disposed) return;
     const reads: LiveVehicleRead[] = [];
+    let detail: VehicleDetail | null = null;
     try {
       for (const client of clients) {
         if (client.view !== null) reads.push(readLiveVehicle(client.view, client));
       }
+      if (oneVehicle && clients[0]?.view) detail = readDetail(clients[0].view, clients[0]);
     } catch (error) {
       const message =
         error instanceof MissingField ? error.message : 'The live snapshot could not be read.';
@@ -355,10 +376,10 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
       emit();
       return;
     }
-    const allThree = reads.length === clients.length && clients.length === 3;
+    const complete = reads.length === clients.length && clients.length === expected;
     const times = reads.map((read) => read.positionMs);
     const shared =
-      allThree && times[0] !== null && times.every((value) => value === times[0]) ? times[0] : null;
+      complete && times[0] !== null && times.every((value) => value === times[0]) ? times[0] : null;
     const vehicles: VehicleAtPosition[] = reads.map((read) => read.vehicle);
     const vehiclePositionMs: Record<string, number | null> = {};
     const vehicleSessionIds: Record<string, string> = {};
@@ -376,9 +397,9 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
       .map((client) => client.view)
       .filter((view): view is NonNullable<typeof view> => view !== null);
     const ended =
-      views.length === 3 && views.every((view) => TERMINAL.has(view.session.runner_state));
+      views.length === expected && views.every((view) => TERMINAL.has(view.session.runner_state));
     const paused =
-      views.length === 3 && views.every((view) => view.session.runner_state !== 'RUNNING');
+      views.length === expected && views.every((view) => view.session.runner_state !== 'RUNNING');
     const first = views[0];
     const policy = first !== undefined && isObject(first.policy) ? first.policy : {};
     const speedRaw = first?.session.requested_speed;
@@ -407,8 +428,56 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
               policyHash: String(policy.hash ?? ''),
               engineVersion: String(first.session.engine_version ?? ''),
             },
+      detail,
     };
     emit();
+    if (oneVehicle) void readEvidence(clients[0]);
+  }
+
+  let evidenceBusy = false;
+  /**
+   * The reports that a finding refers to, complete and from the server.  The points of the charts
+   * are only a choice, so nothing is taken from them.
+   */
+  async function readEvidence(client: LiveClient): Promise<void> {
+    const { history, view } = client;
+    if (history === null || view === null || evidenceBusy) return;
+    const findings = Array.isArray(view.findings) ? (view.findings as FindingRefs[]) : [];
+    const missing = history.refer(
+      findings.flatMap((one) => [one, ...one.evidence_history]).flatMap((one) => one.sample_refs),
+    );
+    if (missing.length === 0) return;
+    evidenceBusy = true;
+    const { signal } = runAbort;
+    try {
+      // From the remembered place on, page by page, until the first missing one has passed.
+      for (let after = history.placeOf(missing[0]), last = 0; last < missing[0];) {
+        const found = await ask(
+          `/sessions/${client.sessionId}/events?limit=${LIMITS.page}&after_event_id=${after}`,
+          { headers: { Accept: 'application/json' }, signal },
+          async (response) => {
+            if (!response.ok) throw new Error('no page of events');
+            const page = await readJson(response);
+            return isObject(page) && Array.isArray(page.items) ? page.items.map(parseEvent) : [];
+          },
+        );
+        // The server has no more: what is still missing cannot be shown, and is not asked again.
+        if (found.length === 0) last = Infinity;
+        for (const event of found) {
+          if (event === null || event.session_id !== client.sessionId) throw new StrangeAnswer();
+          after = event.event_id;
+          if (event.sample === null) continue;
+          last = event.sample.source_sequence;
+          history.addEvidence(reportOf(event.sample));
+        }
+        if (last >= missing[0]) history.notThere(missing.filter((sequence) => sequence <= last));
+      }
+    } catch {
+      /* asked again with the next state */
+    }
+    await new Promise((resolve) => setTimeout(resolve, EVIDENCE_MS));
+    evidenceBusy = false;
+    if (!signal.aborted && !disposed) publish();
   }
 
   async function readAll(until?: number): Promise<void> {
@@ -529,7 +598,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
 
   async function openKnown(ids: readonly string[]): Promise<CommandResult> {
     knownIds = [...ids];
-    clients = ids.map((id) => new LiveClient(id));
+    clients = ids.map((id) => new LiveClient(id, oneVehicle));
     pendingStarts = [];
     state = { ...state, runIds: [...ids] };
     emit();
@@ -541,7 +610,9 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     const info = diagErrors.get(missing.sessionId);
     const error =
       info?.kind === 'not-found'
-        ? 'This run does not exist on this backend.'
+        ? oneVehicle
+          ? 'There is no session with this address on this backend. It was deleted, or the address is wrong.'
+          : 'This run does not exist on this backend.'
         : info?.kind === 'failed'
           ? `${info.message} Trying again.`
           : (info?.message ?? 'The backend could not be reached. Trying again.');
@@ -729,6 +800,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
         continue;
       }
       let stop: string | null = null;
+      let shownAt = -Infinity;
       try {
         const body = response.body;
         if (body !== null) {
@@ -746,6 +818,10 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
             if (word === null) heardAt.set(client, { at: ticks(), clock: Date.now() });
             // The first state comes after all events before it: the vehicle has caught up.
             if (word === null && message.event === 'state') behind.delete(client);
+            // A long history comes in many small pieces, and not each of them is worth a picture.
+            const reading = client.history !== null && client.p < client.S;
+            if (word === null && reading && ticks() - shownAt < READING_MS) continue;
+            shownAt = ticks();
             publish();
             if (word !== null && word !== 'snapshot') {
               stop = word;
@@ -1132,9 +1208,10 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
 
   function startComparison(): Promise<CommandResult> {
     if (creating !== null) return creating;
-    const openAddress = options.sessionIds !== undefined && !usedSessionIds;
+    // One vehicle is only looked at: whatever is pressed, no new run comes of it.
+    const openAddress = sessionIds !== undefined && (oneVehicle || !usedSessionIds);
     if (openAddress) usedSessionIds = true;
-    creating = (openAddress ? openKnown(options.sessionIds ?? []) : create()).finally(() => {
+    creating = (openAddress ? openKnown(sessionIds ?? []) : create()).finally(() => {
       creating = null;
     });
     return creating;

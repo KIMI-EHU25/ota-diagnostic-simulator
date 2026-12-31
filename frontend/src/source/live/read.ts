@@ -8,11 +8,15 @@
 
 import type {
   CheckView,
+  DeliveredReport,
+  DetailReading,
   DiagnosticResultView,
   FindingView,
   ObservedOutcome,
   RecordedReport,
   VehicleAtPosition,
+  VehicleDetail,
+  VehicleReadings,
   VehicleView,
 } from '@/contracts';
 import type { LiveClient } from './client';
@@ -99,6 +103,7 @@ const FINDING_CODES = [
   'EXCESSIVE_RETRIES',
   'VERIFICATION_FAILED',
 ] as const;
+const MISSING = ['NOT_STARTED', 'NOT_RECORDED', 'RUN_ENDED'] as const;
 const RESOLUTIONS = ['RECOVERED', 'ENDED_UNRESOLVED'] as const;
 const PHASES = [
   'FINDING_OPENED',
@@ -263,10 +268,10 @@ function findingList(value: unknown, path: string): FindingView[] {
   });
 }
 
-function sampleReport(sample: LiveSample, code: string): RecordedReport {
+/** A complete delivered report, every field checked. */
+export function reportOf(sample: LiveSample): DeliveredReport {
   const s = sample as unknown as Record<string, unknown>;
   return {
-    synthetic_code: code,
     source_sequence: integer(s.source_sequence, 'sample.source_sequence'),
     source_sim_ms: integer(s.source_sim_ms, 'sample.source_sim_ms'),
     delivered_sim_ms: integer(s.delivered_sim_ms, 'sample.delivered_sim_ms'),
@@ -366,10 +371,9 @@ export function readLiveVehicle(snapshot: LiveSnapshot, client: LiveClient): Liv
       throughput_mbps: shownString(throughput, 'readings.throughput_mbps'),
       connected: shownBool(connected, 'readings.connected'),
       retries: shownInteger(retries, 'readings.retries'),
-      latency_ms: (() => {
-        const v = shown(latency, 'readings.latency_ms');
-        return v === null ? null : integer(v, 'readings.latency_ms');
-      })(),
+      // The one value that a report may leave out; then it has no last one either.
+      latency_ms:
+        latency.state === 'NOT_REPORTED' ? null : shownInteger(latency, 'readings.latency_ms'),
       storage_available_bytes: shownInteger(storage, 'readings.storage_available_bytes'),
       reported_version: shownString(reportedVersion, 'readings.reported_version'),
       target_version: str(session.target_version, 'session.target_version'),
@@ -380,7 +384,7 @@ export function readLiveVehicle(snapshot: LiveSnapshot, client: LiveClient): Liv
     } as RecordedReport;
   }
 
-  const reports = client.samples.map((sample) => sampleReport(sample, code));
+  const reports = client.samples.map((sample) => ({ synthetic_code: code, ...reportOf(sample) }));
   const findings = findingList(raw.findings, 'findings');
 
   let result: DiagnosticResultView | null = null;
@@ -425,11 +429,83 @@ export function readLiveVehicle(snapshot: LiveSnapshot, client: LiveClient): Liv
     result,
     findings,
     observed_outcome: observed,
+    result_missing:
+      raw.diagnosis_missing === null || raw.diagnosis_missing === undefined
+        ? null
+        : oneOf(raw.diagnosis_missing, MISSING, 'diagnosis_missing'),
   };
   return {
     vehicle,
     originSimMs: origin,
     positionMs: origin === null ? null : Math.max(0, simMs - origin),
     remainingMs: eta.state === 'CURRENT' ? integer(eta.value, 'readings.eta_ms.value') : null,
+  };
+}
+
+const EVIDENCE_STATES = ['CURRENT', 'STALE', 'NONE', 'FINAL', 'ENDED'] as const;
+
+/** A reading as the server gives it: what it does not know stays without a value. */
+function detailReading<T>(
+  readings: Record<string, unknown>,
+  key: keyof VehicleReadings,
+  check: (value: unknown, path: string) => T,
+): DetailReading<T> {
+  const path = `readings.${key}`;
+  const { state, value, last, atSimMs } = reading(readings, key);
+  if (state === 'NOT_APPLICABLE' || state === 'NOT_REPORTED') return { state };
+  if (state === 'CURRENT')
+    return { state, value: check(value, path), at_sim_ms: integer(atSimMs, `${path}.at_sim_ms`) };
+  return {
+    state: 'UNKNOWN',
+    last:
+      last === null
+        ? null
+        : {
+            value: check(last.value, `${path}.last`),
+            at_sim_ms: integer(last.at_sim_ms, `${path}.last.at_sim_ms`),
+          },
+  };
+}
+
+/** What only the page of one vehicle shows, beside the vehicle as in the comparison. */
+export function readDetail(snapshot: LiveSnapshot, client: LiveClient): VehicleDetail | null {
+  if (client.history === null) return null;
+  const raw = snapshot as unknown as Record<string, unknown>;
+  const session = rec(raw.session, 'session');
+  const readings = rec(raw.readings, 'readings');
+  const policy = rec(raw.policy, 'policy');
+  const parameters: Record<string, string | number> = {};
+  for (const [name, value] of Object.entries(rec(policy.parameters, 'policy.parameters')))
+    parameters[name] = typeof value === 'number' ? value : str(value, `policy.parameters.${name}`);
+  const requested = session.requested_speed;
+  return {
+    runner_state: str(session.runner_state, 'session.runner_state'),
+    pause_reason:
+      session.pause_reason === null ? null : str(session.pause_reason, 'session.pause_reason'),
+    requested_speed:
+      requested === 'instant' ? requested : integer(requested, 'session.requested_speed'),
+    achieved_speed: maybeNum(session.achieved_speed, 'session.achieved_speed'),
+    evaluated_sim_ms: integer(raw.evaluated_sim_ms, 'evaluated_sim_ms'),
+    readings: {
+      stage: detailReading(readings, 'stage', (value, path) => oneOf(value, STAGES, path)),
+      owner_display_pct: detailReading(readings, 'owner_display_pct', str),
+      received_progress_pct: detailReading(readings, 'received_progress_pct', str),
+      retained_bytes: detailReading(readings, 'retained_bytes', integer),
+      package_size_bytes: detailReading(readings, 'package_size_bytes', integer),
+      throughput_mbps: detailReading(readings, 'throughput_mbps', str),
+      connected: detailReading(readings, 'connected', bool),
+      retries: detailReading(readings, 'retries', integer),
+      latency_ms: detailReading(readings, 'latency_ms', integer),
+      storage_available_bytes: detailReading(readings, 'storage_available_bytes', integer),
+      reported_version: detailReading(readings, 'reported_version', str),
+      eta_ms: detailReading(readings, 'eta_ms', integer),
+    },
+    evidence_state: oneOf(rec(raw.evidence, 'evidence').state, EVIDENCE_STATES, 'evidence.state'),
+    policy: {
+      version: str(policy.version, 'policy.version'),
+      hash: str(policy.hash, 'policy.hash'),
+      parameters,
+    },
+    history: client.history.view(client.S),
   };
 }

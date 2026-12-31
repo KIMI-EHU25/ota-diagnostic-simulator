@@ -197,7 +197,11 @@ export interface VehicleAtPosition {
   result: DiagnosticResultView | null;
   findings: readonly FindingView[];
   observed_outcome: ObservedOutcome | null;
+  /** Why there is no present result; only a source that can say it sets this. */
+  result_missing?: ResultMissing | null;
 }
+
+export type ResultMissing = 'NOT_STARTED' | 'NOT_RECORDED' | 'RUN_ENDED';
 
 /** A technician.diagnostic_policies row, used for provenance in the details. */
 export interface DiagnosticPolicyView {
@@ -319,4 +323,90 @@ export interface StageReadingValue {
   failure_code: string | null;
   reported_version: string;
   terminal_report: boolean;
+}
+
+/*
+ * One vehicle in detail.  Only a live source has it; the comparison does not need it.
+ */
+
+/** A value of the last report with the state that the server gives it. */
+export type DetailReading<T> =
+  | { state: 'CURRENT'; value: T; at_sim_ms: number }
+  | { state: 'UNKNOWN'; last: { value: T; at_sim_ms: number } | null }
+  | { state: 'NOT_APPLICABLE' }
+  | { state: 'NOT_REPORTED' };
+
+export interface VehicleReadings {
+  stage: DetailReading<string>;
+  owner_display_pct: DetailReading<string>;
+  received_progress_pct: DetailReading<string>;
+  retained_bytes: DetailReading<number>;
+  package_size_bytes: DetailReading<number>;
+  throughput_mbps: DetailReading<string>;
+  connected: DetailReading<boolean>;
+  retries: DetailReading<number>;
+  latency_ms: DetailReading<number>;
+  storage_available_bytes: DetailReading<number>;
+  reported_version: DetailReading<string>;
+  eta_ms: DetailReading<number>;
+}
+
+/** A delivered report that has its number. */
+export interface DeliveredReport extends TelemetrySampleView {
+  source_sequence: number;
+}
+
+/** One place on the charts: a delivered report, never a value made from several. */
+export interface HistoryPoint extends DeliveredReport {
+  /** Reports before this one were made and never delivered, so no line leads here. */
+  gap_before: boolean;
+  /** Delivered reports directly before this one that the page does not keep. */
+  left_out: number;
+}
+
+/** The first delivered report that named a stage. */
+export interface StageEntry {
+  stage: string;
+  sim_ms: number;
+}
+
+export interface LogLine {
+  event_id: number;
+  event_type: string;
+  sim_ms: number;
+  /** The stage reported last at that moment; null before the first report. */
+  stage: string | null;
+  payload: Readonly<Record<string, unknown>>;
+}
+
+/** What the page keeps of the whole run: at most 1,200 points and 500 lines. */
+export interface VehicleHistory {
+  points: readonly HistoryPoint[];
+  /** All delivered reports so far, with those that are not kept. */
+  reports: number;
+  stages: readonly StageEntry[];
+  log: readonly LogLine[];
+  /** Lines that are not kept. */
+  log_left_out: number;
+  /** Complete reports that findings refer to, by their number; never from the points. */
+  evidence: ReadonlyMap<number, DeliveredReport>;
+  /** Events read so far, and how many there are. */
+  read: number;
+  events: number;
+}
+
+export type EvidenceState = 'CURRENT' | 'STALE' | 'NONE' | 'FINAL' | 'ENDED';
+
+export interface VehicleDetail {
+  runner_state: string;
+  pause_reason: string | null;
+  requested_speed: number | 'instant';
+  /** Measured by the server; null while it has none, and always while nothing runs. */
+  achieved_speed: number | null;
+  /** Virtual time of the answer that everything here belongs to. */
+  evaluated_sim_ms: number;
+  readings: VehicleReadings;
+  evidence_state: EvidenceState;
+  policy: { version: string; hash: string; parameters: Readonly<Record<string, string | number>> };
+  history: VehicleHistory;
 }

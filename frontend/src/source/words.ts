@@ -25,6 +25,8 @@ export interface SourceWords {
   linkElsewhere?: string;
   continueHere?: string;
   notCurrentElsewhere?: string;
+  /** The page of one vehicle has no Play. */
+  linkPausedHere?: string;
 }
 
 export const RECORDED_WORDS: SourceWords = {
@@ -76,4 +78,5 @@ export const LIVE_WORDS: SourceWords = {
   linkElsewhere: 'The live connection is in another window. Values here are not current.',
   continueHere: 'Continue here',
   notCurrentElsewhere: 'These values are not current',
+  linkPausedHere: 'Paused by a backend restart — the comparison can go on with Play',
 };
