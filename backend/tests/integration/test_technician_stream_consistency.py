@@ -244,19 +244,40 @@ def test_stream_state_is_diagnostics_at_every_quiet_open_finding_second(
     reader.start()
     diagnostics: dict[int, contract.Snapshot] = {}
     window: list[int] | None = None
+    deadline = time.monotonic() + DEADLINE_SECONDS
+
+    def look() -> contract.Snapshot | None:
+        """Read diagnostics once and look for the window in everything seen so far."""
+
+        nonlocal window
+        response = client.get(f"/sessions/{session_id}/diagnostics")
+        if response.status_code != 200:
+            return None
+        snapshot = contract.Snapshot.model_validate(response.json())
+        diagnostics[snapshot.evaluated_sim_ms] = snapshot
+        recorded = recording.snapshot()
+        state_sims = {int(item["evaluated_sim_ms"]) for item in recorded["states"]}
+        window = _find_open_state_window(diagnostics, state_sims, need=OBSERVATION_SECONDS)
+        return snapshot
+
+    def told(sim_ms: int) -> bool:
+        states = recording.snapshot()["states"]
+        return any(int(item["evaluated_sim_ms"]) == sim_ms for item in states)
+
     try:
-        deadline = time.monotonic() + DEADLINE_SECONDS
         while time.monotonic() < deadline:
-            response = client.get(f"/sessions/{session_id}/diagnostics")
-            if response.status_code == 200:
-                snapshot = contract.Snapshot.model_validate(response.json())
-                diagnostics[snapshot.evaluated_sim_ms] = snapshot
-                recorded = recording.snapshot()
-                state_sims = {int(item["evaluated_sim_ms"]) for item in recorded["states"]}
-                window = _find_open_state_window(diagnostics, state_sims, need=OBSERVATION_SECONDS)
-                if window is not None:
-                    break
+            seen = look()
+            if seen is not None and _open_stale(seen) is not None:
+                break
             time.sleep(POLL_SECONDS)
+        # Now every second is needed, and a busy computer may take longer than one to look.
+        # So the session waits at each second until it was read and the stream has told it.
+        with support.SecondsByHand(urls, session_id) as seconds:
+            while window is None and time.monotonic() < deadline:
+                now = seconds.next(timeout=max(0.1, deadline - time.monotonic()))
+                while not told(now) and time.monotonic() < deadline:
+                    time.sleep(POLL_SECONDS)
+                look()
         if window is None:
             recorded = recording.snapshot()
             raise AssertionError(
