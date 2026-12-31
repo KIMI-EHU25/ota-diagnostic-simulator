@@ -1,6 +1,6 @@
 # Quick start
 
-Two different things: the **public demo** (A, B) replays a recording. The **simulation backend** (C to G) runs new simulations on your computer, and the live page (I) shows them. The demo never talks to a backend.
+Two different things: the **public demo** (A, B) replays a recording. The **simulation backend** (C to G) runs new simulations on your computer, and the live page (I) shows them. Section J starts all of it in containers. The demo never talks to a backend.
 
 B to G need the source code of the release:
 ```bash
@@ -39,7 +39,7 @@ All three commands can be repeated. `seed` adds the default policy, five scenari
 ```bash
 uv run --frozen uvicorn ota_sim.api.app:app
 ```
-Start **one** server process. A second one on the same database waits for 20 seconds and then ends. `http://localhost:8000/api/v1/health/ready` answers 200 when everything is in place.
+Start **one** server process. A second one on the same database waits for 20 seconds and then ends. `http://localhost:8000/api/v1/health/ready` answers 200 when everything is in place. With `OTA_LOG_FILE=/path/to/server.log` the server keeps its log in a file as well, at most five files of 10 MiB (source on `main`, not in v0.2.0-beta.2).
 
 **Backup and restore.** Stop the backend first.
 ```bash
@@ -185,4 +185,17 @@ npm ci
 npm run build:live
 npm run preview:live
 ```
-Open <http://127.0.0.1:4174/live.html> and press **Compare 50% Conditions**. All three vehicles stop 600 s after the start of the download. Look at them, save the reports, then press **Play**. One window of a browser has the live connection. The page runs only on your own computer and is tested in Chromium only.
+Open <http://127.0.0.1:4174/live.html> and press **Compare 50% Conditions**. All three vehicles stop 600 s after the start of the download. Look at them, save the reports, then press **Play**. **In detail** in the head of a column opens one vehicle with its values, charts, findings and log; **Back to the comparison** leads to the same run. One window of a browser has the live connection. The page runs only on your own computer and is tested in Chromium only.
+
+## J. Everything in containers
+Needs only Docker with Compose, no Python, Node or PostgreSQL. Not in v0.2.0-beta.2: it needs the source on `main`. On macOS start Docker Desktop or Colima first; on Linux use Docker Engine 28 or newer.
+```bash
+docker compose up --build
+```
+The first start takes a few minutes. Then open <http://localhost:5173> and press **Compare 50% Conditions**. The API documents are at <http://localhost:8000/docs>. Ctrl-C ends everything; your sessions are kept.
+
+If the ports 5173 and 8000 are in use:
+```bash
+OTA_PAGE_PORT=5180 OTA_API_PORT=8010 docker compose up --build
+```
+Everything is open only on your own computer. [containers.md](containers.md) has stopping, recovery, backup and reset.
