@@ -1625,6 +1625,17 @@ def test_all_five_commands_refuse_when_the_lock_connection_is_gone_before_takeov
                         "SELECT pg_terminate_backend($1)", backend_pid
                     )
                     assert terminated is True
+
+                    async def connection_is_gone() -> bool:
+                        left = await admin.fetchval(
+                            "SELECT count(*) FROM pg_stat_activity WHERE pid = $1", backend_pid
+                        )
+                        return int(left) == 0
+
+                    # The answer above says only that the signal was sent.
+                    await _wait_until_async(
+                        connection_is_gone, timeout=20.0, what="the lock connection to end"
+                    )
                     await asyncio.sleep(0.1)
                     assert runner.ready is True, "the held watcher was not the only observer"
                     assert runner.epoch == epoch_before
