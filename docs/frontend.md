@@ -117,10 +117,13 @@ The key-evidence cell is chosen by finding code in `diagnosis/`:
 an unconfirmed outcome marks report age. An unseen finding code falls back to the engine's
 threshold text and a human-readable code, never a vehicle-specific guess.
 
-## Adding a live adapter (seam, not implemented here)
+## Adding a live adapter: the live page and other sources
 
-A live source implements the same `ComparisonSource` in `frontend/src/source/` (for
-example `source/live/LiveSource.ts`). It must publish `SourceState`:
+The live page (`frontend/live.html`, `src/live-main.tsx`) is a build of its own and runs
+only on your own computer: see [the quick start](quick-start.md#i-the-live-page). The published
+page contains the recording and no live source. Both use the same `ComparisonPage`. The live
+source in `frontend/src/source/live/` implements the same `ComparisonSource` as the recording.
+A source publishes `SourceState`:
 
 - `status`: `loading` | `error` | `ready` (with a safe `error` string);
 - `positionMs`, `timeOriginSimMs`, `paused`, `ended`, `speed`, `axisMaxMs`;
@@ -130,10 +133,10 @@ example `source/live/LiveSource.ts`). It must publish `SourceState`:
 - `provenance`: policy version/hash and engine version, or `null`.
 
 It implements `subscribe`, `getState`, `play`, `pause`, `seek`, `seekToEnd`, `setSpeed`,
-`restart`, `retry` and `dispose`. A live adapter would translate technician API snapshots
-and events into these projections, use the server's reported freshness/result rather than a
-browser threshold, and never fetch ground truth. Then `src/main.tsx` chooses that adapter
-instead of `createRecordedSource`; no component, page or contract change is needed. The
+`restart`, `retry` and `dispose`. The live source translates technician API snapshots
+and events into these projections, uses the server's reported freshness and result rather than a
+browser threshold, and never fetches ground truth. One window of a browser has the three event
+streams of a run; the others say so. The
 invented-source test (`frontend/tests/fixtures/inventedSource.ts` +
 `frontend/tests/inventedSource.test.tsx`) proves the page already runs on another source
 with other vehicle codes, one report at a time, no seek, no speed choices and an

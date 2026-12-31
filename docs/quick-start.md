@@ -1,6 +1,6 @@
 # Quick start
 
-Two different things: the **public demo** (A, B) replays a recording. The **simulation backend** (C to G) runs new simulations on your computer. The demo never talks to a backend.
+Two different things: the **public demo** (A, B) replays a recording. The **simulation backend** (C to G) runs new simulations on your computer, and the live page (I) shows them. The demo never talks to a backend.
 
 B to G need the source code of the release:
 ```bash
@@ -56,7 +56,7 @@ and use the program version that made the backup.
 ./scripts/check-m1.sh
 ./scripts/check.sh
 ```
-The first command needs no database. The second runs the complete backend suite with its own temporary PostgreSQL; it needs the programs of PostgreSQL 16 on the `PATH` and takes several minutes.
+The first command needs no database. The second runs the complete backend suite with its own temporary PostgreSQL; it needs the programs of PostgreSQL 16 on the `PATH` and takes several minutes. One test makes its old database with the code of `v0.2.0-beta.1`, so it needs that tag; in a shallow clone run `git fetch --depth 1 origin tag v0.2.0-beta.1` first.
 ```bash
 cd frontend
 npm ci
@@ -170,7 +170,19 @@ Open the three files in a browser. One update failed, one completed, and one sta
 3. Get the source of the new release: in a git clone `git fetch --tags origin`, then `git checkout v0.2.0-beta.2`; or download the source archive of the release into a new folder. `uv sync --frozen` alone does not fetch it.
 4. In that folder install the packages: `uv sync --frozen`. Use the same database addresses as before, the four `export` lines of C.
 5. `uv run --frozen python -m ota_sim.manage migrate`. Without this step `/api/v1/health/ready` answers 503 `SCHEMA_MISMATCH`. If it fails, it changes nothing; correct the cause and run it again.
-6. `uv run --frozen python -m ota_sim.manage seed`. It adds policy 1.1.0 and can be repeated. **Do not leave it out:** the readiness check does not notice when it is missing, but creating a session then answers 500.
+6. `uv run --frozen python -m ota_sim.manage seed`. It adds policy 1.1.0 and can be repeated. **Do not leave it out:** v0.2.0-beta.2 does not notice when it is missing, and creating a session then answers 500. The source on `main` answers 503 `DEFAULT_POLICY_MISSING` until the step is done; sessions that you made stay readable.
 7. Start one backend process.
 
 `last_event_id` now counts only events that a technician may see. Discard event cursors from earlier versions: load a new snapshot, then follow the stream from there.
+
+## I. The live page
+Not in v0.2.0-beta.2: it needs the source on `main` (`git checkout main` in the clone) for the backend and the page. If the database was made with v0.2.0-beta.2, nothing has to be migrated.
+
+Needs Node 22.24.0 and the backend from C on port 8000. In a second terminal, in the folder of the clone:
+```bash
+cd frontend
+npm ci
+npm run build:live
+npm run preview:live
+```
+Open <http://127.0.0.1:4174/live.html> and press **Compare 50% Conditions**. All three vehicles stop 600 s after the start of the download. Look at them, save the reports, then press **Play**. One window of a browser has the live connection. The page runs only on your own computer and is tested in Chromium only.

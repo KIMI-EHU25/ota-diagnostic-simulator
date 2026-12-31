@@ -41,10 +41,10 @@ Three vehicles appear to be stuck at 50% during a software update. They are cont
 | What it is | a web page that replays recorded output of the engine | a program that simulates sessions now, with a database |
 | Where it runs | [in the browser](https://kimi-ehu25.github.io/ota-diagnostic-simulator/), nothing to install | only on your own computer |
 | What you can do | play, pause and move through one recording | start, pause, resume and cancel sessions, change their speed, compare them, follow them live, export reports |
-| How you use it | with the mouse | through a REST API; there are no live pages yet |
+| How you use it | with the mouse | with a live page for the three conditions, on the same computer; everything through a REST API |
 | Data | synthetic | synthetic |
 
-**The public demo is recorded.** It is not connected to the backend or to a vehicle.
+**The public demo is recorded.** It is not connected to the backend or to a vehicle. The live page runs only on your own computer.
 
 ## What is implemented
 
@@ -69,9 +69,9 @@ flowchart LR
     F --> R
     R -->|restricted views| A[REST API and event stream]
     R -. recorded export .-> P[Demo page, recorded]
-    A -. planned .-> L[Live pages]
+    A --> L[Live page<br/>on your own computer]
 ```
-Dashed lines: the demo page shows a recording; live pages do not exist yet.
+Dashed line: the demo page shows a recording.
 
 - The engine cannot reach the injected fault, the scenario name or the true state. Tests enforce this.
 - Owner, application and technician have separate PostgreSQL roles. The technician role reads only views that leave out hidden state and hidden events.
@@ -88,6 +88,7 @@ One process, Python 3.12, FastAPI, SQLAlchemy and PostgreSQL 16; React, TypeScri
 | see the demo | [open it](https://kimi-ehu25.github.io/ota-diagnostic-simulator/), nothing to install |
 | run the demo page locally | Node 22.24.0, then `./scripts/demo.sh` |
 | run simulations, compare the three conditions live | CPython 3.12.13, uv 0.12.3, PostgreSQL 16: [step by step](docs/quick-start.md) |
+| see the three conditions live on a page | source on `main`, not in v0.2.0-beta.2: start the backend, then [four commands](docs/quick-start.md#i-the-live-page) |
 | look at the API | start the backend, open `http://localhost:8000/docs`; machine-readable: `/openapi.json` |
 | run the tests | `uv sync --frozen`, then `./scripts/check-m1.sh` (no database) or `./scripts/check.sh` (complete, with its own temporary PostgreSQL) |
 | update from an earlier version | back up first, get the source of the new release, then `migrate` and `seed`: [step by step](docs/quick-start.md#h-update-from-v020-beta1) |
@@ -96,7 +97,7 @@ Run **one** backend process. A second one does not start its own simulations; on
 
 ## Testing and evaluation
 
-[Hosted CI](https://github.com/KIMI-EHU25/ota-diagnostic-simulator/actions) runs the backend, migration, recording and browser tests for each push to `main` and for pull requests. A push with several commits is tested at its last commit, so not every commit in the history has its own run. For v0.2.0-beta.2: 918 backend tests, 37 unit and 18 browser tests for the page. Combined backend line coverage was between 91% and 92%, excluding the separate process-level test job; it varies slightly from run to run. Recovery is tested with server processes that are really killed and a database that is really stopped. The [test matrix](docs/test-matrix.md) shows which test covers which requirement.
+[Hosted CI](https://github.com/KIMI-EHU25/ota-diagnostic-simulator/actions) runs the backend, migration, recording and browser tests for each push to `main` and for pull requests. A push with several commits is tested at its last commit, so not every commit in the history has its own run. For v0.2.0-beta.2: 918 backend tests, 37 unit and 18 browser tests for the page. Combined backend line coverage was between 91% and 92%, excluding the separate process-level test job; it varies slightly from run to run. The source on `main`, after this release: 919 backend tests, 224 unit tests for the two pages, 19 browser tests for the recorded page, and 26 for the live page with a real backend and its own database. Recovery is tested with server processes that are really killed and a database that is really stopped. The [test matrix](docs/test-matrix.md) shows which test covers which requirement.
 
 Executed 200 deterministic regression sessions across four predefined OTA scenarios, validating 2,400 expected conditions. Each scenario runs 50 times with identical results; this is a regression test, not 200 operating conditions and not a concurrency test. It shows that results can be reproduced, not how accurate a diagnosis would be. See [docs/batch-run.md](docs/batch-run.md).
 
@@ -113,19 +114,19 @@ Three problems found while building this, each with the assumption that proved i
 ## Limitations
 
 - Everything is synthetic, and the thresholds are design choices. Nothing here measures real vehicles, networks or technicians, and diagnostic accuracy has not been measured.
-- The demo is a recording. There are no live pages yet; simulations are started through the REST API.
+- The demo is a recording. The live page runs only on your own computer and shows the three 50% conditions; other simulations are started through the REST API.
+- One window of a browser has the live connection. Another window says so, marks its values as not current and offers to continue there.
 - For local use: no login, one process, not tested at production scale.
 - Legitimate local processing may satisfy the transfer-stall rule when the reported stage and telemetry do not distinguish it from a stalled download.
 - Evaluation costs grow during very long uninterrupted downloads.
-- After an update, a forgotten `seed` step is not noticed by the readiness check; creating a session then answers 500.
+- v0.2.0-beta.2 does not notice a `seed` step that was forgotten after an update; creating a session then answers 500. The source on `main` answers 503 and names the step.
 - This release requires no external hardware. End-to-end integration with an ESP32-S3 or a real vehicle has not been validated.
-- Automated page tests use Chromium only.
+- Both pages are tested in Chromium only.
 
 ## Next steps
 
-1. Live diagnostic pages on top of the event stream.
-2. A usability check with people who see the page for the first time; delivery with one command.
-3. Hardware experiments with an ESP32-S3 board: first the message protocol with a software stand-in, then a real download with telemetry, then a firmware update with recovery on this board.
+1. A usability check with people who see the page for the first time; delivery with one command.
+2. Hardware experiments with an ESP32-S3 board: first the message protocol with a software stand-in, then a real download with telemetry, then a firmware update with recovery on this board.
 
 ## Related work
 

@@ -96,11 +96,12 @@ Run on 2026-12-24 with the Node 22 directory first on `PATH`:
 | `cd frontend && npm run lint` | exit 0; ESLint plus the folder-boundary rule |
 | `cd frontend && npm run format:check` | exit 0; Prettier over the frontend |
 | `cd frontend && npm run typecheck` | exit 0; `tsc --noEmit` reported no errors |
-| `cd frontend && npm test` | exit 0; 37 Vitest tests (format, playback, projection, diagnosis, invented source, corrections) |
+| `cd frontend && npm test` | exit 0; 224 Vitest tests (format, playback, projection, diagnosis, invented source, corrections, and the live source and page) |
 | `cd frontend && npm run build` | exit 0; Vite built `dist/` with relative `./assets/` paths |
 | `cd frontend && npx playwright install chromium` | exit 0; Playwright 1.66.1, Chromium 161.0.8219.4 and its headless shell installed |
-| `cd frontend && npm run playwright` | exit 0; 18 Chromium browser tests against the built files |
-| `./scripts/check.sh` | exit 0; static checks plus 918 backend tests (535 no-database + 377 PostgreSQL integration), including the real-process recovery tests |
+| `cd frontend && npm run playwright` | exit 0; 19 Chromium browser tests against the built files |
+| `./scripts/test-live-page.sh` | exit 0; 26 Chromium browser tests of the live page with a real backend and a temporary PostgreSQL |
+| `./scripts/check.sh` | exit 0; static checks plus 919 backend tests (535 no-database + 378 PostgreSQL integration), including the real-process recovery tests |
 | `cd frontend && npm run screenshots` | exit 0; two real screenshots in `docs/images/`; scrolled/pressed views go to ignored test-results |
 | `uv run --frozen python scripts/export_demo.py --check` | exit 0; both recorded parts reproduce byte for byte |
 
@@ -141,13 +142,13 @@ once. The non-process tests run in four disjoint parts; the file lists are the t
 |---|---|---|---|
 | `backend-unit` (no database) | 535 | 29 | 12:07 |
 | `backend-integration-1` | 97 | 12 | 13:51 |
-| `backend-integration-2` | 172 | 17 | 7:21 |
+| `backend-integration-2` | 173 | 17 | 7:21 |
 | `backend-integration-3` | 108 | 3 | 26:36 |
 
-The sum is 535 + 97 + 172 + 108 = 912 non-process tests; the 6 `runner_process` tests run
-only in the `runner-process` job, for 918 backend tests in total. `backend-coverage`
+The sum is 535 + 97 + 173 + 108 = 913 non-process tests; the 6 `runner_process` tests run
+only in the `runner-process` job, for 919 backend tests in total. `backend-coverage`
 re-collects the node ids of each part and of the whole `pytest -m "not runner_process"`
-collection, fails unless the four sets are pairwise disjoint and their union is all 912,
+collection, fails unless the four sets are pairwise disjoint and their union is all 913,
 then downloads the four `coverage-backend-*` artifacts with `merge-multiple: true` into
 `coverage-parts/`, runs `coverage combine coverage-parts/part-*` and prints
 `coverage report --show-missing`. Each part runs its tests with

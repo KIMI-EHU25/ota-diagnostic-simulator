@@ -198,9 +198,10 @@ described above), `0003_runner_recovery` (the ownership row and checkpoint/findi
 storage), `0004_diagnosis_events` (public event numbers and assessment events) and
 `0005_comparisons` (comparison bundles and the comparison view); `0001_initial` is never edited.
 An upgrade of a database made by `v0.2.0-beta.1` or earlier must run **stop, `migrate`,
-`seed`, start** in that order: the new default policy 1.1.0 row is added by `seed`, and a
-session created before `seed` has run would lack its policy row and answer 500. `migrate`
-alone does not add policies; `seed` is idempotent and preserves existing rows. `seed` inserts the default policy
+`seed`, start** in that order: the new default policy 1.1.0 row is added by `seed`, not by
+`migrate`. Until it is there, readiness and creating a session or a comparison answer 503
+`DEFAULT_POLICY_MISSING`; stored sessions stay readable, and `seed` repairs it without a
+restart. `seed` is idempotent and preserves existing rows. `seed` inserts the default policy
 hash/version/canonical JSON, the five version-1 presets (`healthy`, `actual_stall`,
 `stale_display`, `missing_telemetry`, `missing_telemetry_recovery`) with the engine's own
 `core_config` JSON, and `SYN-VEH-001`. It uses `ON CONFLICT DO NOTHING` and never updates
@@ -366,14 +367,15 @@ commit, so a write response can never return more than a GET. Every error has ex
 `{code, message, request_id, details}`; malformed input, unknown references and bad
 cursors are 422, missing resources
 404, duplicate vehicle codes and runner state conflicts are 409, database unavailability
-503 `DATABASE_UNAVAILABLE`, an incorrect Alembic revision 503 `SCHEMA_MISMATCH`, and
+503 `DATABASE_UNAVAILABLE`, an incorrect Alembic revision 503 `SCHEMA_MISMATCH`, a missing
+default policy 503 `DEFAULT_POLICY_MISSING` (readiness and the routes that create sessions), and
 internal failures 500 `INTERNAL_ERROR`. A runner conflict is 409 `CONFLICT` with `state`,
 `allowed` and `allowed_commands` in `details`; a stored-session or live-session limit is
 429 `LIMIT_EXCEEDED` with `limit`, `limit_value`, `current` and `action`; a lost ownership,
 command timeout or connection-layer failure is 503 `DATABASE_UNAVAILABLE`. Error text
 contains no submitted value, SQL, driver message, URL or stack trace; logs contain only
-exception type, request id and path. Readiness checks both pools and the Alembic head and
-recovers without restart.
+exception type, request id and path. Readiness checks both pools, the Alembic head and the
+default policy, and recovers without restart.
 
 A 503 from one of the five control commands says "The result could not be confirmed; the
 change may have been stored. Repeating the command is safe." — also where it is certain
