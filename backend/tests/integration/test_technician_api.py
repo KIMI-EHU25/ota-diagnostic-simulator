@@ -262,11 +262,16 @@ def test_diagnostics_of_a_running_session_is_a_valid_snapshot(api_client: httpx.
     assert snapshot.session.last_event_id == snapshot.last_event_id
     assert snapshot.session.sim_ms == snapshot.evaluated_sim_ms
 
-    # The public number is also the number of public events.
+    # The public number is also the number of public events. The session goes on between
+    # the two requests, so the page may have more: all from after the snapshot's second.
     page = contract.EventPage.model_validate(
         api_client.get(f"/sessions/{session_id}/events", params={"limit": 200}).json()
     )
-    assert [event.event_id for event in page.items] == list(range(1, snapshot.last_event_id + 1))
+    numbers = [event.event_id for event in page.items]
+    assert numbers == list(range(1, len(numbers) + 1))
+    assert len(numbers) >= snapshot.last_event_id
+    until_snapshot = [e for e in page.items if e.sim_ms <= snapshot.evaluated_sim_ms]
+    assert len(until_snapshot) == snapshot.last_event_id
 
 
 def test_diagnostics_with_an_open_finding_is_a_valid_snapshot(api_client: httpx.Client) -> None:
