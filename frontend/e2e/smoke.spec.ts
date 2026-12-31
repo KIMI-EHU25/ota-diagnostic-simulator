@@ -70,10 +70,14 @@ test('the built page contains no ground-truth route or evaluator token and never
   // Playing the page (start, pause, then the end that requests part 2) never asks for truth.
   const requested: string[] = [];
   page.on('request', (request) => requested.push(new URL(request.url()).pathname));
+  // The clock is held, so the replay cannot come to its end before Pause is pressed.
+  await page.clock.install({ time: new Date('2026-01-01T00:00:00Z') });
   await page.goto('./');
   await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
+  await page.clock.pauseAt(new Date('2026-01-01T01:00:00Z'));
   await page.getByRole('button', { name: 'Play', exact: true }).click();
-  await page.waitForTimeout(500);
+  await expect(page.locator('main')).toHaveAttribute('data-playback', 'playing');
+  await page.clock.runFor(500);
   await page.getByRole('button', { name: 'Pause', exact: true }).click();
   await expect(page.locator('main')).toHaveAttribute('data-playback', 'paused');
   await page.getByRole('button', { name: 'End', exact: true }).click();
