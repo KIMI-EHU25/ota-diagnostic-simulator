@@ -287,6 +287,30 @@ describe('nothing waits longer than 10 s without words', () => {
     source.dispose();
   });
 
+  it('the last update of a vehicle that is not heard of keeps its millisecond', async () => {
+    // The clock counts whole milliseconds, the even one parts of them: their difference changes.
+    const began = Date.now();
+    const parts = [0.4, 0.9, 0.1, 0.6, 0.2, 0.8];
+    let asked = 0;
+    const even = vi
+      .spyOn(performance, 'now')
+      .mockImplementation(() => Date.now() - began + parts[asked++ % parts.length]);
+    const server = backend('RUNNING');
+    const source = await opened(server);
+    server.control.broken = (line) => line.startsWith('B ');
+    await source.pause();
+    const told = new Set([source.getState().lastMessageAt]);
+    source.subscribe(() => told.add(source.getState().lastMessageAt));
+    for (const _ of parts) {
+      await vi.advanceTimersByTimeAsync(700);
+      await source.pause();
+    }
+    expect(Date.now() - began).toBeGreaterThan(4_000);
+    expect([...told]).toEqual([began]);
+    source.dispose();
+    even.mockRestore();
+  });
+
   it('many presses: requests that overtake each other never leave the vehicles apart', async () => {
     const server = backend('RUNNING');
     const source = await opened(server);
