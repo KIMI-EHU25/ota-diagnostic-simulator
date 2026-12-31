@@ -137,6 +137,20 @@ def check_pins(stack: Stack) -> None:
     check(len(images) >= 4 and not unpinned, f"every base image has tag and digest {unpinned}")
 
 
+def check_file(stack: Stack) -> None:
+    """What compose.yaml asks for.  Docker silently drops a port on an internal network, so a
+    published database would not show at the running container."""
+
+    services = json.loads(stack.compose("config", "--format", "json"))["services"]
+    ports = {
+        name: [f"{port.get('host_ip', '*')}:{port.get('published')}" for port in item["ports"]]
+        for name, item in services.items()
+        if item.get("ports")
+    }
+    expected = {"backend": [f"127.0.0.1:{API_PORT}"], "page": [f"127.0.0.1:{PAGE_PORT}"]}
+    check(ports == expected, f"compose.yaml publishes only page and API, on 127.0.0.1: {ports}")
+
+
 def check_isolation(stack: Stack) -> None:
     for service in ("postgres", "backend", "page"):
         details = stack.inspect(service)
@@ -212,6 +226,7 @@ def run_sessions(ids: list[str]) -> list[dict[str, Any]]:
 
 def scenario(stack: Stack) -> None:
     check_pins(stack)
+    check_file(stack)
     started = time.monotonic()
     stack.up("--build")
     check(True, f"docker compose up --build: {time.monotonic() - started:.0f} s")
