@@ -1245,8 +1245,9 @@ async def _run_database_crash(
 
             async with connected(urls.owner_dsn) as db:
                 await _wait_for_progress(db, specs, CRASH_AT_MS, timeout=120.0)
-                row_before = await _read_runner_rows(db, specs)
+                # The sessions go on from the moment of this read, not from its answer.
                 state_read_at = time.monotonic()
+                row_before = await _read_runner_rows(db, specs)
                 epoch_before = await _ownership_epoch(db)
                 assert all(row["runner_state"] == "RUNNING" for row in row_before.values())
             # From here on the crash has to be undone in the finally block, whatever fails.
@@ -1310,8 +1311,9 @@ async def _run_database_crash(
                         "SELECT session_id, sim_ms, last_event_id FROM private.session_checkpoints"
                     )
                 }
-                # How far a session could advance between the state read and the stop.
-                progress_cap = int(SPEED * (stop_time - state_read_at)) + 2 * 1000
+                # How far a session could advance between the state read and the stop: SPEED
+                # ticks of 1000 ms each second, one overdue tick and the one right after it.
+                progress_cap = (int(SPEED * (stop_time - state_read_at)) + 2) * 1000
 
                 for case in CASES:
                     before = row_before[case]
