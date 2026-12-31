@@ -22,6 +22,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +36,20 @@ API = f"http://localhost:{API_PORT}"
 KILLED = 137
 BARRIER_SIM_MS = 640_000
 SERVICES = ("postgres", "prepare-database", "backend", "page")
+# What each container may know and as whom it runs; docs/containers.md promises both.
+PASSWORDS = {
+    "postgres": {"ADMIN"},
+    "prepare-database": {"ADMIN", "OWNER", "APP", "TECHNICIAN"},
+    "backend": {"APP", "TECHNICIAN"},
+    "page": set(),
+}
+USERS = {"backend": "10001", "page": "1000"}
+NETWORKS = {
+    "postgres": {"database"},
+    "prepare-database": {"database"},
+    "backend": {"database", "page"},
+    "page": {"page"},
+}
 LOG_LIMIT = {"Type": "json-file", "Config": {"max-file": "5", "max-size": "10m"}}
 
 failures: list[str] = []
@@ -129,14 +144,38 @@ def set_speed(ids: list[str], speed: Any) -> None:
         call("PATCH", f"{PAGE}/api/v1/sessions/{item}/speed", {"speed": speed})
 
 
-def check_pins(stack: Stack) -> None:
+def base_images(stack: Stack) -> list[str]:
     images = re.findall(r"^\s+image: (\S+)", (stack.copy / "compose.yaml").read_text(), re.M)
     for file in sorted((stack.copy / "docker").glob("*.Dockerfile")):
         lines = re.findall(r"^FROM (\S+)(?: AS (\S+))?", file.read_text(), re.M)
         stages = {name for _, name in lines}
         images += [image for image, _ in lines if image not in stages]
+    return images
+
+
+def check_pins(images: list[str]) -> None:
     unpinned = [image for image in images if not re.search(r":\S+@sha256:[0-9a-f]{64}$", image)]
     check(len(images) >= 4 and not unpinned, f"every base image has tag and digest {unpinned}")
+
+
+def platforms(stack: Stack, image: str) -> set[str] | None:
+    """The processors behind a digest, or None when the registry does not answer."""
+
+    command = ("docker", "buildx", "imagetools", "inspect", "--raw", image)
+    for _ in range(2):
+        answer = stack.run(*command, must=False)
+        if answer.strip():
+            found = json.loads(answer).get("manifests", [])
+            return {item.get("platform", {}).get("architecture", "") for item in found}
+    return None
+
+
+def check_platforms(image: str, found: set[str] | None) -> None:
+    name = image.split("@")[0]
+    if found is None:
+        print(f"           NOT CHECKED, the registry does not answer: platforms of {name}")
+        return
+    check({"amd64", "arm64"} <= found, f"{name}: the digest is for arm64 and x86-64")
 
 
 def check_file(stack: Stack) -> None:
@@ -155,45 +194,107 @@ def check_file(stack: Stack) -> None:
     check(not loops, f"compose.yaml starts nothing again by itself {loops}")
 
 
-def check_logs(stack: Stack) -> None:
-    for service in SERVICES:
-        limit = stack.inspect(service)["HostConfig"]["LogConfig"]
+def check_logs(details: dict[str, dict[str, Any]]) -> None:
+    for service, item in details.items():
+        limit = item["HostConfig"]["LogConfig"]
         check(limit == LOG_LIMIT, f"{service}: at most five log files of 10 MiB {limit}")
 
 
+def check_knowledge(stack: Stack, details: dict[str, dict[str, Any]]) -> None:
+    """Which of the four passwords stand anywhere in the settings of a container."""
+
+    settings = json.loads(stack.compose("config", "--format", "json"))["services"]
+    known = settings["prepare-database"]["environment"]
+    for service, item in details.items():
+        config = json.dumps(item["Config"])
+        found = {
+            name
+            for name in PASSWORDS["prepare-database"]
+            if known[f"OTA_DB_{name}_PASSWORD"] in config
+        }
+        check(found == PASSWORDS[service], f"{service}: knows the passwords {sorted(found)}")
+        check("OTA_EVALUATOR_TOKEN" not in config, f"{service}: no evaluator token")
+
+
+def check_networks(stack: Stack, details: dict[str, dict[str, Any]]) -> None:
+    for service, item in details.items():
+        networks = {
+            name.removeprefix(f"{PROJECT}_") for name in item["NetworkSettings"]["Networks"]
+        }
+        check(networks == NETWORKS[service], f"{service}: in the networks {sorted(networks)}")
+    network = json.loads(stack.run("docker", "network", "inspect", f"{PROJECT}_database"))[0]
+    # The second column is the destination; zeros are the way to everywhere else.
+    routes = stack.compose("exec", "-T", "postgres", "cat", "/proc/net/route").splitlines()[1:]
+    ways_out = [line for line in routes if line.split()[1] == "00000000"]
+    check(network["Internal"] and not ways_out, "the network of the database has no way out")
+
+    # By address, not by name: a name that is unknown proves less.
+    address = next(iter(details["postgres"]["NetworkSettings"]["Networks"].values()))["IPAddress"]
+    code = (
+        f"const s = require('net').connect(5432, '{address}');"
+        "s.on('connect', () => process.exit(0)).on('error', () => process.exit(3));"
+        "s.setTimeout(2000, () => process.exit(3))"
+    )
+    reached = stack.compose("exec", "-T", "page", "sh", "-c", f'node -e "{code}"; echo $?')
+    check(reached.strip() == "3", "page: cannot reach the database")
+
+
+def check_hardening(stack: Stack, details: dict[str, dict[str, Any]]) -> None:
+    for service in ("prepare-database", "backend", "page"):
+        host = details[service]["HostConfig"]
+        check(host["ReadonlyRootfs"], f"{service}: read-only file system")
+        dropped = host["CapDrop"] == ["ALL"] and not host["CapAdd"] and not host["Privileged"]
+        check(dropped, f"{service}: no Linux capabilities")
+        check("no-new-privileges:true" in (host["SecurityOpt"] or []), f"{service}: no new rights")
+    # The same from inside the two that are running: what the kernel says, and a real attempt
+    # to write where everybody may write.
+    look = "grep -E '^(CapBnd|NoNewPrivs)' /proc/self/status; touch /tmp/try 2>&1"
+    for service in ("backend", "page"):
+        inside = stack.compose("exec", "-T", service, "sh", "-c", look, must=False).split()
+        capabilities = inside[1:2] == ["0" * 16]
+        ok = capabilities and inside[3:4] == ["1"] and "Read-only" in inside
+        check(ok, f"{service}: the same seen from inside")
+
+
+def check_contents(stack: Stack) -> None:
+    names = " -o ".join(f"-name '{name}'" for name in ("test", "tests*", "e2e*", "recording"))
+    look = f"find . \\( -name node_modules -o -name .venv \\) -prune -o \\( {names} \\) -print"
+    for service in ("backend", "page"):
+        found = stack.compose("exec", "-T", service, "sh", "-c", look).split()
+        check(not found, f"{service}: no tests and no recording in the image {found}")
+    status = call("GET", f"{PAGE}/recording/part-1.json")[0]
+    check(status == 404, f"the page has no recorded demo: {status}")
+
+
 def check_isolation(stack: Stack) -> None:
+    details = {service: stack.inspect(service) for service in SERVICES}
+    prepared = details["prepare-database"]["State"]
+    ended = (prepared["Status"], prepared["ExitCode"]) == ("exited", 0)
+    check(ended, f"prepare-database: has ended {prepared['Status']}")
+    check_logs(details)
+    check_knowledge(stack, details)
+    check_networks(stack, details)
+    check_hardening(stack, details)
+    check_contents(stack)
     for service in ("postgres", "backend", "page"):
-        details = stack.inspect(service)
+        item = details[service]
         published = [
-            f"{item['HostIp']}:{item['HostPort']}"
-            for items in (details["NetworkSettings"]["Ports"] or {}).values()
-            for item in items or []
+            f"{port['HostIp']}:{port['HostPort']}"
+            for ports in (item["NetworkSettings"]["Ports"] or {}).values()
+            for port in ports or []
         ]
         allowed = {"postgres": [], "backend": [f"127.0.0.1:{API_PORT}"]}.get(
             service, [f"127.0.0.1:{PAGE_PORT}"]
         )
         check(published == allowed, f"{service}: published on {published or 'nothing'}")
-        check(details["HostConfig"]["RestartPolicy"]["Name"] in ("", "no"), f"{service}: no loop")
+        check(item["HostConfig"]["RestartPolicy"]["Name"] in ("", "no"), f"{service}: no loop")
 
-        table = stack.run("docker", "top", details["Id"], "-eo", "uid,pid,args").splitlines()[1:]
+        table = stack.run("docker", "top", item["Id"], "-eo", "uid,pid,args").splitlines()[1:]
         processes = [line.split(None, 2) for line in table]
         # The health check of PostgreSQL comes and goes; the server itself must not be root.
-        roots = [row[2] for row in processes if row[0] == "0" and "pg_isready" not in row[2]]
-        check(bool(processes) and not roots, f"{service}: no program runs as root {roots}")
-
-        if service == "postgres":
-            continue
-        variables = details["Config"]["Env"]
-        secret = [
-            item.split("=")[0]
-            for item in variables
-            if re.search(r"ota_owner|//postgres:|_ADMIN_|_OWNER_|BOOTSTRAP|MIGRATION", item)
-        ]
-        check(not secret, f"{service}: no administrator or owner access {secret}")
-        check(
-            not any(item.startswith("OTA_EVALUATOR_TOKEN") for item in variables),
-            f"{service}: no evaluator token",
-        )
+        users = {row[0] for row in processes if "pg_isready" not in row[2]}
+        right = users == {USERS[service]} if service in USERS else bool(users) and "0" not in users
+        check(right, f"{service}: does not run as root, users {sorted(users)}")
         if service == "backend":
             programs = [
                 row[2]
@@ -202,17 +303,32 @@ def check_isolation(stack: Stack) -> None:
             ]
             check(len(programs) == 1, f"backend: one process, found {len(programs)}")
             check("--reload" not in " ".join(programs), "backend: no reload mode")
-        else:
-            # By address, not by name: a name that is unknown proves less.
-            networks = stack.inspect("postgres")["NetworkSettings"]["Networks"].values()
-            address = next(iter(networks))["IPAddress"]
-            code = (
-                f"const s = require('net').connect(5432, '{address}');"
-                "s.on('connect', () => process.exit(0)).on('error', () => process.exit(3));"
-                "s.setTimeout(2000, () => process.exit(3))"
-            )
-            reached = stack.compose("exec", "-T", "page", "sh", "-c", f'node -e "{code}"; echo $?')
-            check(reached.strip() == "3", "page: cannot reach the database")
+
+
+def start_second_backend(stack: Stack) -> subprocess.Popen[str]:
+    return subprocess.Popen(
+        ("docker", "compose", "run", "--rm", "--no-deps", "backend"),
+        cwd=stack.copy,
+        env=stack.env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+
+
+def check_second_backend(second: subprocess.Popen[str], ids: list[str]) -> None:
+    """It finds the lock taken, ends after 20 s and leaves the running sessions alone."""
+
+    try:
+        said = second.communicate(timeout=40)[0]
+    except subprocess.TimeoutExpired:
+        second.kill()
+        said = "nothing, it is still running"
+    ended = second.returncode == 2 and "another owner holds" in said
+    check(ended, f"a second backend ends by itself: {(said.strip().splitlines() or [''])[-1]}")
+    states = {str(item.get("runner_state")) for item in sessions(ids)}
+    check(states == {"RUNNING"}, f"and changes nothing: {sorted(states)}")
 
 
 def check_paused(ids: list[str], before: list[dict[str, Any]], cause: str) -> None:
@@ -235,13 +351,19 @@ def run_sessions(ids: list[str]) -> list[dict[str, Any]]:
 
 
 def scenario(stack: Stack) -> None:
-    check_pins(stack)
+    images = base_images(stack)
+    check_pins(images)
     check_file(stack)
     if failures:
         raise RuntimeError("the files are wrong, nothing was started")
     started = time.monotonic()
-    stack.up("--build")
+    # The registry is asked while the images are built, because it can be slow.
+    with ThreadPoolExecutor() as pool:
+        asked = [pool.submit(platforms, stack, image) for image in images]
+        stack.up("--build")
     check(True, f"docker compose up --build: {time.monotonic() - started:.0f} s")
+    for image, answer in zip(images, asked, strict=True):
+        check_platforms(image, answer.result())
     wait_for("the page answers", lambda: answers(PAGE), 30)
     check(b"live comparison" in call("GET", PAGE)[1], f"{PAGE} opens the live comparison")
     check(answers(f"{API}/docs"), f"{API}/docs")
@@ -249,8 +371,8 @@ def scenario(stack: Stack) -> None:
     versions = stack.run("scripts/check-versions.sh", "--containers", must=False)
     print(versions, end="")
     check(versions.count(" ok\n") == 5, "five versions inside the containers")
-    check_logs(stack)
     check_isolation(stack)
+    second = start_second_backend(stack)
 
     status, body = call(
         "POST", f"{PAGE}/api/v1/comparisons/50", {"speed": 120}, Idempotency_Key=str(uuid.uuid4())
@@ -269,7 +391,9 @@ def scenario(stack: Stack) -> None:
     )
 
     set_speed(ids, 1)
-    before = run_sessions(ids)
+    run_sessions(ids)
+    check_second_backend(second, ids)
+    before = sessions(ids)
     # A clean stop while a page is connected to an open stream.
     stream = http.client.HTTPConnection("localhost", PAGE_PORT, timeout=30)
     stream.request("GET", f"/api/v1/sessions/{ids[0]}/stream")
@@ -324,7 +448,10 @@ def main() -> int:
                 print(stack.compose("ps", "--all", must=False))
                 print(stack.compose("logs", "--no-color", "--tail", "30", must=False))
             # This run's own project only: its containers, networks, volume and built images.
-            stack.compose("down", "--volumes", "--rmi", "local", "--timeout", "20", must=False)
+            stack.compose(
+                *("down", "--volumes", "--remove-orphans", "--rmi", "local", "--timeout", "20"),
+                must=False,
+            )
     seconds = time.monotonic() - began
     if failures:
         print(f"{len(failures)} checks FAILED in {seconds:.0f} s:", *failures, sep="\n  ")
