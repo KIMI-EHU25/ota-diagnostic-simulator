@@ -99,7 +99,8 @@ In the terminal of `docker compose up` press Ctrl-C once. For a start in the bac
 docker compose stop
 ```
 The page ends first, then the backend, then the database. The backend closes open streams,
-ends within 15 s and writes `Application shutdown complete.` Look at that line:
+ends within 15 s and writes `Application shutdown complete.` The terminal of `up` may no longer
+show that line, but the log has it:
 ```bash
 docker compose logs --tail 3 backend
 ```
@@ -139,7 +140,7 @@ Use `up` and not `docker compose restart`: `restart` does not wait for the datab
 | `the database refuses OTA_DB_ADMIN_PASSWORD` | See [A password does not fit](#a-password-does-not-fit). |
 | `may contain only letters, digits` | A password has a character that cannot stand in an address. |
 | `the database does not answer` | `docker compose logs postgres` has the reason. |
-| `No space left on device` | The disk of Docker is full. Look with `docker system df`, make room, then `up` again. |
+| `No space left on device`, in the log of `postgres` | The disk of Docker is full. The page and the API then answer with errors that do not name the disk. Look with `docker system df`, make room, then `up` again. |
 | `WRONG VERSION` | An image does not have the pinned program. The line names expected and found. |
 | `0 stored sessions in this volume` after you had some | The volume is a new one. It was removed, or the project has another name (`COMPOSE_PROJECT_NAME`). |
 
@@ -239,3 +240,9 @@ docker compose down --rmi local
   The passwords are therefore no secret from such a user.
 
 ## What was tried
+On macOS with Apple silicon, Colima 0.10.3, Docker Engine 29.5.2 and Compose v2.40.3, every
+command on this page was run as it stands.
+
+**Not tried:** a Linux computer, x86-64, Docker Desktop, and Podman. The commands use nothing
+that is special to macOS, and every base image exists for x86-64, but that is an expectation and
+not a result. On Linux a port in use is reported by Docker itself.
