@@ -303,16 +303,23 @@ async def _wait_for_parked(
     *,
     timeout: float = 60.0,
     what: str = "runner tasks to park on the manual clock",
+    all_running: bool = False,
 ) -> None:
     """Wait until every live task in ``session_ids`` sleeps on the clock again.
 
     A session without a task (finished, paused or cancelled) is not counted.  Until a
     woken task has either slept again or ended, the number of sleepers stays below the
     number of live tasks, so the predicate cannot pass during a tick.
+
+    With ``all_running`` every session is known to be RUNNING, so one without a task is
+    waiting for its new one.  After a speed change that takes a moment when the old task
+    needs longer to end than the command waits for it.
     """
 
     def parked() -> bool:
         alive = [sid for sid in session_ids if _task_alive(supervisor, sid)]
+        if all_running and len(alive) < len(session_ids):
+            return False
         return clock.pending_sleeps >= len(alive)
 
     await _wait_until(parked, timeout=timeout, what=what)
@@ -1159,7 +1166,7 @@ def test_due_time_absorbs_work_and_a_past_due_tick_restarts_the_schedule_from_no
 
 
 def test_instant_controls_work_between_ticks_with_ten_running_sessions(
-    speed_urls: DatabaseUrls,
+    speed_urls: DatabaseUrls, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Ten instant sessions: pause, cancel and speed change land between two ticks.
 
@@ -1260,6 +1267,9 @@ def test_instant_controls_work_between_ticks_with_ten_running_sessions(
                 # ---- speed change at instant: instant -> 120 -----------------
                 before_change = (await _runner_rows(owner, [changed_id]))[changed_id]
                 assert before_change["runner_state"] == "RUNNING"
+                # The sweep gives every running session without a task a new one each second.
+                # It has to wait here, or it would hide a speed change that starts none.
+                monkeypatch.setattr(runner_service, "TASK_SWEEP_INTERVAL_SECONDS", float("inf"))
                 changed_state = await supervisor.set_speed(changed_id, 120)
                 assert changed_state.state is RunnerStatus.RUNNING
                 assert changed_state.speed == 120
@@ -1272,7 +1282,10 @@ def test_instant_controls_work_between_ticks_with_ten_running_sessions(
                 assert speed_event["sim_ms"] == changed_at
                 assert speed_event["recorded_at"]
 
-                await _wait_for_parked(clock, supervisor, [changed_id], timeout=20.0)
+                await _wait_for_parked(
+                    clock, supervisor, [changed_id], timeout=20.0, all_running=True
+                )
+                monkeypatch.undo()
                 assert clock.pending_sleeps == 1
                 assert clock.sleeps == [pytest.approx(1.0 / 120)]
                 waiting_for = [
