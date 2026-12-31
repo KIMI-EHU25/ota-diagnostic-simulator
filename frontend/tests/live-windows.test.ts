@@ -47,7 +47,7 @@ function json(status: number, body: unknown): Response {
   });
 }
 
-/** The rules of the Web Locks API that count here: one holder, a queue, steal and signal. */
+/** The rules of the Web Locks API that count here: one holder, a queue, steal, ask and signal. */
 function lockManager() {
   interface Held {
     lose: (reason: unknown) => void;
@@ -57,14 +57,14 @@ function lockManager() {
   const waiting = (name: string) => queue.get(name) ?? [];
   function request(
     name: string,
-    options: { steal?: boolean; signal?: AbortSignal },
-    callback: () => Promise<unknown>,
+    options: { steal?: boolean; ifAvailable?: boolean; signal?: AbortSignal },
+    callback: (lock: { name: string } | null) => Promise<unknown>,
   ): Promise<unknown> {
     return new Promise((resolve, reject) => {
       const grant = () => {
         const mine: Held = { lose: reject };
         held.set(name, mine);
-        void callback()
+        void callback({ name })
           .then(resolve, reject)
           .finally(() => {
             if (held.get(name) !== mine) return;
@@ -75,6 +75,8 @@ function lockManager() {
       if (options.steal) {
         held.get(name)?.lose(new DOMException('taken', 'AbortError'));
         grant();
+      } else if (options.ifAvailable && held.has(name)) {
+        void callback(null).then(resolve, reject);
       } else if (held.has(name)) {
         queue.set(name, [...waiting(name), grant]);
         options.signal?.addEventListener('abort', () => {
@@ -97,7 +99,14 @@ function backend(simSeconds: number) {
   const log: string[] = [];
   const open = new Set<(message: Message) => void>();
   const breakers = new Map<string, () => void>();
-  const control = { most: 0, away: false, quiet: false, restarted: false };
+  const control = {
+    most: 0,
+    away: false,
+    quiet: false,
+    restarted: false,
+    /** While it is there, every reading of a state waits for it. */
+    slow: null as Promise<void> | null,
+  };
   let now = simSeconds;
   const paused = new Set<string>();
   const stateOf = (id: string): Snapshot => {
@@ -118,7 +127,10 @@ function backend(simSeconds: number) {
     log.push(`${init?.method ?? 'GET'} ${verb}${verb === 'stream' ? ` after ${after}` : ''}`);
     if (control.away) throw new TypeError('away');
     if (!ids.includes(id)) return json(404, { message: 'no such session' });
-    if (verb === 'diagnostics') return json(200, stateOf(id));
+    if (verb === 'diagnostics') {
+      await control.slow;
+      return json(200, stateOf(id));
+    }
     if (verb === 'report')
       return new Response(`{"id":"${id}","cutoff_sim_ms":0,"download_started_sim_ms":0}`);
     if (verb === 'events') return json(200, { items: eventsOf(id, after) });
@@ -311,6 +323,36 @@ describe('one window of the browser has the streams', () => {
     await vi.waitFor(() => expect(first.link()).toBe('live'));
     expect(server.open.size).toBe(3);
     first.source.dispose();
+  });
+
+  it('a window that was only used never takes them from one that got them while it was reading', async () => {
+    const server = backend(100);
+    const locks = lockManager();
+    const first = await openRun(server, locks);
+    const second = await openRun(server, locks);
+    await vi.waitFor(() => expect(first.link()).toBe('elsewhere'));
+    second.source.dispose();
+    await vi.waitFor(() => expect(server.open.size).toBe(0));
+    // Nobody has the streams when the first window is used, and its reading takes long.
+    let answer = () => undefined as void;
+    server.control.slow = new Promise((resolve) => (answer = () => resolve()));
+    server.take();
+    first.use();
+    await vi.waitFor(() => expect(server.take()).toContain('GET diagnostics'));
+    const other = backend(100);
+    const third = await openRun(other, locks);
+    await vi.waitFor(() => expect(third.link()).toBe('live'));
+    answer();
+    await vi.waitFor(() => expect(first.link()).not.toBe('reconnecting'));
+    expect([first.link(), third.link()]).toEqual(['elsewhere', 'live']);
+    expect([server.open.size, other.open.size]).toEqual([0, 3]);
+    // Its button is there again, and that one does take them.
+    server.control.slow = null;
+    first.source.continueHere();
+    await vi.waitFor(() => expect(first.link()).toBe('live'));
+    await vi.waitFor(() => expect(third.link()).toBe('elsewhere'));
+    first.source.dispose();
+    third.source.dispose();
   });
 
   it('a run that has ended is read to its end without a stream and takes them from nobody', async () => {

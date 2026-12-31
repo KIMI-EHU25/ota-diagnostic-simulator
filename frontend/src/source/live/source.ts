@@ -892,7 +892,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     }
   }
 
-  async function follow(): Promise<void> {
+  async function follow(onlyIfFree = false): Promise<void> {
     place = 'here';
     followEpoch += 1;
     const epoch = followEpoch;
@@ -903,7 +903,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     // An ended run needs no streams, so it takes them from nobody.
     const taken = run.every((client) => client.over)
       ? await turn.alone(all(readMissing))
-      : await turn.take(all(followOne));
+      : await turn.take(all(followOne), onlyIfFree);
     if (disposed || epoch !== followEpoch) return;
     if (taken) stopFollowing('elsewhere');
     else place = 'none';
@@ -921,14 +921,17 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     }
   }
 
-  /** Read the state, then go on from the own position; meanwhile no value is current. */
-  async function resume(): Promise<void> {
+  /**
+   * Read the state, then go on from the own position; meanwhile no value is current.  Reading
+   * can take long, so `onlyIfFree` counts when it is done, not when it began.
+   */
+  async function resume(onlyIfFree = false): Promise<void> {
     place = 'here';
     followEpoch += 1;
     const epoch = followEpoch;
     publish();
     await readAll();
-    if (!disposed && epoch === followEpoch) await follow();
+    if (!disposed && epoch === followEpoch) await follow(onlyIfFree);
   }
 
   const isElsewhere = (): boolean => place === 'elsewhere';
@@ -945,7 +948,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     used: () => {
       if (!isElsewhere()) return;
       void turn.free().then((free) => {
-        if (free && isElsewhere()) void resume();
+        if (free && isElsewhere()) void resume(true);
       });
     },
   });

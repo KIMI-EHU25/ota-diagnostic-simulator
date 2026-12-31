@@ -4,7 +4,8 @@
  * A browser opens six connections to one address and a run takes three for its streams, so
  * with a second set of streams the next command waits without an answer.  All windows of the
  * browser therefore share one turn, whatever run each of them shows.  Two Web Locks keep it:
- *   turn     belongs to the window shown or opened last; a newer window takes it away
+ *   turn     belongs to the window shown or opened last; a newer window takes it away, and
+ *            one that is only used gets it when no other has it
  *   streams  is held while connections are open, so a window opens its own only after the
  *            window before it has closed its
  * The browser gives both back when a window is closed or crashes.  Where it has no Web Locks
@@ -90,17 +91,26 @@ export class StreamTurn {
 
   /**
    * Take the streams, from another window too, and work until the work is done, `leave` is
-   * called or a newer window takes them.  True means that a newer window took them.
+   * called or a newer window takes them.  With `onlyIfFree` they are taken from nobody: the
+   * browser itself decides at that moment.  True means that another window has them.
    */
-  async take(work: (signal: AbortSignal) => Promise<void>): Promise<boolean> {
+  async take(work: (signal: AbortSignal) => Promise<void>, onlyIfFree = false): Promise<boolean> {
     const { locks } = this;
     if (locks === null) return this.alone(work);
     const hold = this.begin();
     try {
-      await locks.request(TURN, { steal: true }, () =>
-        locks.request(STREAMS, { signal: hold.signal }, () => work(hold.signal)),
+      const had = await locks.request(
+        TURN,
+        onlyIfFree ? { ifAvailable: true } : { steal: true },
+        async (lock) => {
+          if (lock === null) return false;
+          await locks.request(STREAMS, { signal: hold.signal }, () => work(hold.signal));
+          return true;
+        },
       );
-      return false;
+      if (had || this.hold !== hold) return false;
+      this.leave();
+      return true;
     } catch (error) {
       if (this.hold !== hold) return false;
       // A lock that is taken away ends its request with this error; any other is a refusal.
