@@ -23,9 +23,19 @@ def test_accumulated_server_log_contains_no_marker_password_sql_or_traceback(
     # Make sure the last request's logging has been flushed, and the server is alive.
     assert httpx.get(api_server.api_url + "/health/live", timeout=10.0).status_code == 200
     time.sleep(0.35)
-    log = api_server.read_log()
-    assert log.strip(), "the server wrote no log at all; the hygiene check would be vacuous"
+    # The terminal's log and every log file (OTA_LOG_FILE is set for this server).
+    files = sorted(api_server.log_path.parent.glob("file.log*"))
+    assert files, "the server wrote no log file"
+    logs = [api_server.read_log(), *(one.read_text(encoding="ascii") for one in files)]
+    for log in logs:
+        assert log.strip(), "the server wrote no log at all; the hygiene check would be vacuous"
+        _assert_clean(log, db_urls)
 
+    assert api_server.process is not None and api_server.process.poll() is None
+    assert httpx.get(api_server.api_url + "/health/ready", timeout=20.0).status_code == 200
+
+
+def _assert_clean(log: str, db_urls: DatabaseUrls) -> None:
     # In a full run the isolation and rollback tests have already registered markers;
     # when this file is run alone the list is empty and the check is limited to secrets
     # and SQL.  The isolation test also scans the log itself right after writing markers.
@@ -51,5 +61,5 @@ def test_accumulated_server_log_contains_no_marker_password_sql_or_traceback(
     ):
         assert fragment not in log, f"{fragment!r} reached the server log"
 
-    assert api_server.process is not None and api_server.process.poll() is None
-    assert httpx.get(api_server.api_url + "/health/ready", timeout=20.0).status_code == 200
+    # An access line would name a method with its target, and could echo a query string.
+    assert "HTTP/1.1" not in log, "an access line reached the server log"

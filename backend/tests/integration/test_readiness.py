@@ -7,11 +7,13 @@ import concurrent.futures
 import functools
 import io
 import pathlib
+import re
 import subprocess
 import sys
 import tarfile
 import time
 import uuid
+from collections.abc import Iterator
 
 import asyncpg
 import httpx
@@ -625,3 +627,66 @@ def test_server_log_has_no_secret_or_sql_from_startup_and_errors(
         assert fragment not in log, fragment
     assert "Traceback" not in log
     assert "X-Request-ID" not in log
+
+
+@pytest.fixture
+def own_urls(db_urls: DatabaseUrls) -> Iterator[DatabaseUrls]:
+    """A database of its own: only one server at a time may run the sessions of one."""
+
+    database = support.derived_database_name(db_urls, "log_file")
+    support.drop_database(db_urls, database)
+    try:
+        support.bootstrap_session_database(db_urls.with_database(database))
+        yield db_urls.with_database(database)
+    finally:
+        support.drop_database(db_urls, database)
+
+
+def test_the_log_file_has_every_line_of_the_terminal_and_nothing_else(
+    own_urls: DatabaseUrls, tmp_path: pathlib.Path
+) -> None:
+    terminal = tmp_path / "terminal.log"
+    log_file = tmp_path / "file.log"
+    extra_env = {"OTA_LOG_FILE": str(log_file)}
+    marker = "marker-in-a-query"
+
+    async def rename(old: str, new: str) -> None:
+        async with support.connected(own_urls.owner_dsn) as owner:
+            await owner.execute(f"ALTER VIEW technician.{old} RENAME TO {new}")
+
+    server = support.start_api_server(own_urls, terminal, extra_env=extra_env)
+    try:
+        with httpx.Client(base_url=server.api_url, timeout=30.0) as client:
+            vehicle = support.create_vehicle(client)
+            scenario = support.scenario_id_by_slug(client, "healthy")
+            session = support.create_session(client, vehicle["id"], scenario, speed=1)
+            assert client.post(f"/sessions/{session['id']}/start").status_code == 200
+            assert client.get("/vehicles", params={"cursor": marker}).status_code == 422
+            # One line of the API's own logger: a read that fails inside the server.
+            asyncio.run(rename("vehicles", "vehicles_away"))
+            try:
+                assert client.get("/vehicles", params={"limit": 7}).status_code >= 500
+            finally:
+                asyncio.run(rename("vehicles_away", "vehicles"))
+        # One line of the runner: the next server pauses the session that was running.
+        assert server.process is not None
+        server.process.kill()
+        server.process.wait(timeout=10.0)
+        server.stop()
+        server = support.start_api_server(own_urls, terminal, extra_env=extra_env)
+    finally:
+        server.stop()
+
+    shown = [re.sub(r"^[A-Z]+: +", "", line) for line in terminal.read_text().splitlines()]
+    stamped = re.compile(
+        r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z (?:INFO|WARNING|ERROR|CRITICAL) (.*)"
+    )
+    kept = [stamped.fullmatch(line) for line in log_file.read_text(encoding="ascii").splitlines()]
+    assert all(kept)
+    assert [match[1] for match in kept if match] == shown
+    for expected in ("Started server process", "request failed request_id=", "runner: paused "):
+        assert any(line.startswith(expected) for line in shown), (expected, shown)
+    whole = log_file.read_text()
+    assert marker not in whole and "limit=7" not in whole and "GET " not in whole
+    for role in (own_urls.owner, own_urls.app, own_urls.technician):
+        assert role.password and role.password not in whole

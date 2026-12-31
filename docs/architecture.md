@@ -47,6 +47,7 @@ flowchart LR
 | `ota_sim.runner` | Durable ownership, lifecycle and control transactions, limits, injectable clock and achieved-speed meter | The three domain packages, persistence, SQLAlchemy | API route modules |
 | `ota_sim.persistence` | Database settings, two distinct async pools, typed event payloads and the single append-only event writer | SQLAlchemy, asyncpg, domain contracts/config value types | API route modules or simulator engines |
 | `ota_sim.api` | Typed FastAPI read/create routes, validation, pagination, error envelope, readiness | persistence, domain contracts/config, FastAPI | running the simulator or diagnostics engine; technician read code imports only `TechnicianPool` |
+| `ota_sim.server_log` | The operator lines on the terminal and the optional log file of limited size (`OTA_LOG_FILE`) | Standard library only | Everything else |
 | `ota_sim.manage` | `bootstrap`, `migrate`, `seed` commands only | Alembic, SQLAlchemy, seed sources | API route code |
 
 `backend/tests/test_boundaries.py` scans every diagnostics module with an AST import test

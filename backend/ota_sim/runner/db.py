@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import sys
 from collections.abc import AsyncIterator
 from uuid import UUID
 
@@ -11,6 +10,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from ota_sim.persistence.pools import ApplicationPool
+from ota_sim.server_log import write_line
 
 
 class ConnectionLayerError(RuntimeError):
@@ -144,11 +144,9 @@ def emit_runner_log(
     kind, sqlstate = error_kind_and_sqlstate(error)
     sid = str(session_id) if session_id is not None else "none"
     second = str(sim_ms) if sim_ms is not None else "none"
-    print(
+    write_line(
         f"runner: {event} session_id={sid} sim_ms={second} reason={reason} "
-        f"error={kind} sqlstate={sqlstate}",
-        file=sys.stderr,
-        flush=True,
+        f"error={kind} sqlstate={sqlstate}"
     )
 
 

@@ -1,11 +1,20 @@
-"""Environment, lockfile and runtime-pin documentation checks for ENV-01/02."""
+"""Environment, lockfile and runtime-pin checks for ENV-01/02, and the server log file."""
 
 from __future__ import annotations
 
 import json
+import logging
+import os
 import re
+import subprocess
+import sys
 import tomllib
+from collections.abc import Iterator
 from pathlib import Path
+
+import pytest
+
+from ota_sim import server_log
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -176,3 +185,130 @@ def test_release_version_is_the_same_everywhere() -> None:
     names = [release, *uv_versions, *frontend_versions, *architecture_versions, *changelog_versions]
     assert {_release_name(name) for name in names} == {"0.2.0b2"}, names
     assert "unreleased" in headings[0] or re.search(r"\d{4}-\d{2}-\d{2}", headings[0])
+
+
+# The server log file: five files of 10 MiB, the terminal unchanged, a clear refusal.
+
+LIMIT = 10 * 1024 * 1024
+FILES = 5
+
+# Made up; nothing listens there, and the start must end before it matters.
+NOWHERE = {
+    "OTA_DATABASE_URL": "postgresql+asyncpg://ota_app:made-up-one@127.0.0.1:1/ota",
+    "OTA_TECHNICIAN_DATABASE_URL": "postgresql+asyncpg://ota_technician:made-up-two@127.0.0.1:1/ota",
+}
+
+
+@pytest.fixture
+def file_logger(tmp_path: Path) -> Iterator[tuple[logging.Logger, Path]]:
+    path = tmp_path / "server.log"
+    logger = logging.getLogger("test_server_log.file")
+    logger.propagate = False
+    logger.setLevel(logging.INFO)
+    handler = server_log.open_log_file(str(path))
+    logger.addHandler(handler)
+    yield logger, path
+    logger.removeHandler(handler)
+    handler.close()
+    for left in tmp_path.glob("server.log*"):
+        left.unlink()
+
+
+def test_the_log_keeps_five_files_of_ten_mebibytes_and_the_newest_lines(
+    file_logger: tuple[logging.Logger, Path],
+) -> None:
+    logger, path = file_logger
+    # A character outside ASCII needs more bytes than characters; the limit is in bytes.
+    padding = "\u4e2d" * 1300
+    total = 9_000
+    for number in range(total):
+        logger.info("line %06d %s", number, padding)
+        if number % 500 == 0:
+            assert len(list(path.parent.iterdir())) <= FILES
+    # Written as \\u4e2d, six bytes each: more than fifty mebibytes went into the log.
+    assert total * 1300 * 6 > 60 * 1024 * 1024
+
+    files = [path.with_name(f"server.log.{age}") for age in (4, 3, 2, 1)] + [path]
+    assert sorted(path.parent.iterdir()) == sorted(files)
+    sizes = [one.stat().st_size for one in files]
+    assert max(sizes) <= LIMIT, sizes
+    # The older ones are full: the limit is ten, not less.
+    assert min(sizes[:-1]) > LIMIT - 10_000, sizes
+
+    kept = [int(n) for one in files for n in re.findall(r" INFO line (\d+) ", one.read_text())]
+    assert kept[-1] == total - 1
+    assert kept[0] > 0
+    assert kept == list(range(kept[0], total)), "a line is missing or out of order"
+
+
+def test_a_log_file_that_fails_later_is_reported_once_and_disturbs_nothing(
+    file_logger: tuple[logging.Logger, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    logger, _ = file_logger
+    handler = logger.handlers[0]
+    assert isinstance(handler, logging.FileHandler)
+    logger.info("one good line")
+
+    class _Full:
+        def write(self, _: str) -> None:
+            raise OSError(28, "No space left on device")
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(stream, name)
+
+    stream, handler.stream = handler.stream, _Full()  # type: ignore[assignment]
+    try:
+        logger.info("secret-argument %s", 1)
+        logger.info("secret-argument %s", 2)
+    finally:
+        handler.stream = stream
+    shown = capsys.readouterr().err
+    assert shown == (
+        "server log: the log file cannot be written (OSError); every line still appears here\n"
+    )
+    logger.info("written again")
+    assert Path(handler.baseFilename).read_text().endswith(" INFO written again\n")
+
+
+def _start_server(log_file: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-m", "uvicorn", "ota_sim.api.app:app", "--port", "0"],
+        cwd=ROOT,
+        env={
+            **os.environ,
+            **NOWHERE,
+            "PYTHONPATH": str(ROOT / "backend"),
+            "OTA_LOG_FILE": log_file,
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+
+def test_a_log_file_that_cannot_be_written_refuses_the_start_with_one_sentence(
+    tmp_path: Path,
+) -> None:
+    closed = tmp_path / "closed"
+    closed.mkdir()
+    writable_file = closed / "server.log"
+    writable_file.touch()
+    closed.chmod(0o500)
+    pipe = tmp_path / "pipe"
+    os.mkfifo(pipe)
+    cases = {
+        str(tmp_path / "missing-folder" / "server.log"): "No such file or directory",
+        str(tmp_path): "it is not an ordinary file",
+        str(pipe): "it is not an ordinary file",
+    }
+    if os.geteuid() != 0:  # nothing is closed to the administrator
+        cases[str(closed / "new.log")] = "Permission denied"
+        cases[str(writable_file)] = "its folder allows no new files, which the older log files need"
+    try:
+        for path, reason in cases.items():
+            result = _start_server(path)
+            assert result.returncode == 1, (path, result.returncode)
+            assert result.stdout == ""
+            assert result.stderr == f"OTA_LOG_FILE cannot be written: {reason}.\n"
+    finally:
+        closed.chmod(0o700)

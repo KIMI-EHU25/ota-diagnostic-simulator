@@ -55,6 +55,7 @@ from ota_sim.runner.store import (
     StaleOwner,
     StateUnreadable,
 )
+from ota_sim.server_log import LogFileError, start_log_file
 
 # A command uses the application pool directly; a checked-out connection that dies
 # mid-command raises a SQLAlchemy DBAPI error rather than ConnectionLayerError.
@@ -633,5 +634,10 @@ def create_app(
 
 _configure_logging()
 _settings = load_settings()
+try:
+    start_log_file(_settings.log_file)
+except LogFileError as error:
+    # One sentence on the terminal and exit status 1, before anything is started.
+    raise SystemExit(str(error)) from None
 application_pool, technician_pool = create_pools(_settings)
 app = create_app(application_pool, technician_pool, _settings)

@@ -78,7 +78,10 @@ def api_server(
 ) -> Iterator[support.ApiServer]:
     log_path = tmp_path_factory.mktemp("ota-api-server") / "server.log"
     try:
-        server = support.start_api_server(db_urls, log_path)
+        # The log file is on for this server, so the last test can read all of it.
+        server = support.start_api_server(
+            db_urls, log_path, extra_env={"OTA_LOG_FILE": str(log_path.with_name("file.log"))}
+        )
     except Exception as exc:
         pytest.fail(f"the API server could not start: {exc}", pytrace=False)
     yield server

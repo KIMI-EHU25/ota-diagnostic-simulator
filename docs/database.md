@@ -174,6 +174,9 @@ startup error names the variable and never the value. An absent or empty token k
 ground truth closed: every request answers 403. A successful truth answer carries
 `Cache-Control: no-store`.
 
+`OTA_LOG_FILE` is optional and names a file for the server log, at most five files of
+10 MiB (see the recovery runbook, "The log file").
+
 ```bash
 export OTA_BOOTSTRAP_DATABASE_URL=postgresql+asyncpg://postgres:ADMIN_PW@127.0.0.1:PORT/postgres
 export OTA_MIGRATION_DATABASE_URL=postgresql+asyncpg://ota_owner:OWNER_PW@127.0.0.1:PORT/ota_dev_test

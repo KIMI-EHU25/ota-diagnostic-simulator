@@ -1,11 +1,12 @@
-"""Process settings: the two database URLs, the runner limits and the evaluator token.
+"""Process settings: database URLs, runner limits, evaluator token and log file.
 
 ``OTA_DATABASE_URL`` (the application role), ``OTA_TECHNICIAN_DATABASE_URL`` (the
 technician role) and the optional ``OTA_EVALUATOR_TOKEN`` are read here. Role names
 and passwords come from the URLs. No URL, password, token or other submitted value is
 ever included in an error message. An absent or empty token keeps the ground truth
 closed; a token that is not visible ASCII (a line break, a space, a non-ASCII letter,
-a byte that is not UTF-8) is a startup error, never a request error.
+a byte that is not UTF-8) is a startup error, never a request error. The optional
+``OTA_LOG_FILE`` names a file for the server log; empty is the same as absent.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from ota_sim.runner.limits import Limits, LimitsError
 APP_DATABASE_URL_ENV = "OTA_DATABASE_URL"
 TECHNICIAN_DATABASE_URL_ENV = "OTA_TECHNICIAN_DATABASE_URL"
 EVALUATOR_TOKEN_ENV = "OTA_EVALUATOR_TOKEN"
+LOG_FILE_ENV = "OTA_LOG_FILE"
 
 _REQUIRED_SCHEME = "postgresql+asyncpg://"
 
@@ -43,6 +45,7 @@ class Settings:
     technician_database_url: str = field(repr=False)
     limits: Limits = field(default_factory=Limits)
     evaluator_token: str | None = field(default=None, repr=False)
+    log_file: str | None = None
 
     def __post_init__(self) -> None:
         _check_evaluator_token(self.evaluator_token)
@@ -102,4 +105,5 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         technician_database_url=_require_url(source, TECHNICIAN_DATABASE_URL_ENV),
         limits=limits,
         evaluator_token=token,
+        log_file=source.get(LOG_FILE_ENV) or None,
     )

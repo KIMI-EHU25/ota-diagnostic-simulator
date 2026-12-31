@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
-import sys
 import time
 
 from sqlalchemy import text
@@ -30,6 +29,7 @@ from ota_sim.runner.store import (
     read_observed_outcome,
     write_resource_limit,
 )
+from ota_sim.server_log import write_line
 
 
 class OwnershipBusy(RuntimeError):
@@ -215,11 +215,9 @@ class OwnershipLock:
             if self._busy_since is None:
                 self._busy_since = now
             if now - self._busy_since >= OWNERSHIP_BUSY_TIMEOUT_SECONDS:
-                print(
+                write_line(
                     "runner: another owner holds the database ownership lock; "
-                    f"exiting after {int(OWNERSHIP_BUSY_TIMEOUT_SECONDS)} s without changes",
-                    file=sys.stderr,
-                    flush=True,
+                    f"exiting after {int(OWNERSHIP_BUSY_TIMEOUT_SECONDS)} s without changes"
                 )
                 os._exit(2)
             await asyncio.sleep(0.25)

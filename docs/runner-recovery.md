@@ -289,6 +289,23 @@ error kind and SQLSTATE of the failing operation (for example a raising trigger 
 `RaiseError` / `P0001`); it carries no trigger message. A task must never end with an
 unretrieved asyncio exception.
 
+### The log file
+
+`OTA_LOG_FILE` is optional. When it names a file, the server writes every line of its
+terminal log there as well, with the time in UTC and the level before it: the web server's
+own lines, the errors of the API and the operator lines above. As on the terminal there
+are no access lines, no submitted values and no passwords. A file ends at 10 MiB; it is
+then renamed to `<name>.1`, and four older files are kept (`.1` to `.4`), so the log never
+takes more than five files or 50 MiB. Without the setting, or with an empty one, there is
+no file.
+
+The folder must exist and allow new files, and each server needs a file of its own. If
+the file cannot be written, the start ends with one sentence that names the setting and
+the reason, and exit status 1; nothing has been started then. If writing fails later, for
+example on a full disk, the server says so once on the terminal and goes on. In
+containers Docker keeps the terminal log with the same limits, five files of 10 MiB, and
+this setting is not needed.
+
 ## Full-check commands
 
 Use only a disposable `_test` database (never port 5432):
