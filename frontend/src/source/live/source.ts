@@ -367,11 +367,16 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     if (disposed) return;
     const reads: LiveVehicleRead[] = [];
     let detail: VehicleDetail | null = null;
+    let missing: number[] = [];
     try {
       for (const client of clients) {
         if (client.view !== null) reads.push(readLiveVehicle(client.view, client));
       }
-      if (oneVehicle && clients[0]?.view) detail = readDetail(clients[0].view, clients[0]);
+      if (oneVehicle && clients[0]?.view) {
+        // First what the findings refer to now, then the picture, so that both are of one time.
+        missing = referredReports(clients[0]);
+        detail = readDetail(clients[0].view, clients[0]);
+      }
     } catch (error) {
       const message =
         error instanceof MissingField ? error.message : 'The live snapshot could not be read.';
@@ -435,7 +440,16 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
       sharedStop: sharedStop(),
     };
     emit();
-    if (oneVehicle) void readEvidence(clients[0]);
+    if (missing.length > 0) void readEvidence(clients[0], missing);
+  }
+
+  /** Tells the history which reports the findings refer to now; the answer: those to ask for. */
+  function referredReports({ history, view }: LiveClient): number[] {
+    if (history === null || view === null) return [];
+    const findings = Array.isArray(view.findings) ? (view.findings as FindingRefs[]) : [];
+    return history.refer(
+      findings.flatMap((one) => [one, ...one.evidence_history]).flatMap((one) => one.sample_refs),
+    );
   }
 
   let evidenceBusy = false;
@@ -443,14 +457,9 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
    * The reports that a finding refers to, complete and from the server.  The points of the charts
    * are only a choice, so nothing is taken from them.
    */
-  async function readEvidence(client: LiveClient): Promise<void> {
-    const { history, view } = client;
-    if (history === null || view === null || evidenceBusy) return;
-    const findings = Array.isArray(view.findings) ? (view.findings as FindingRefs[]) : [];
-    const missing = history.refer(
-      findings.flatMap((one) => [one, ...one.evidence_history]).flatMap((one) => one.sample_refs),
-    );
-    if (missing.length === 0) return;
+  async function readEvidence(client: LiveClient, missing: readonly number[]): Promise<void> {
+    const { history } = client;
+    if (history === null || evidenceBusy) return;
     evidenceBusy = true;
     const { signal } = runAbort;
     try {

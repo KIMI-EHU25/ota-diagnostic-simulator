@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { HistoryPoint } from '@/contracts';
-import type { LiveEvent } from '@/source/live';
+import { LiveClient, type LiveEvent } from '@/source/live';
 import { HISTORY, reducePoints } from '@/source/live/history';
 import { backend, openVehicle, recorded, type Snapshot } from './support/vehicle';
 
@@ -152,6 +152,47 @@ describe('the reports of a finding', () => {
     source.dispose();
   });
 
+  it('go when the finding refers to others now', async () => {
+    const { server, source, history } = await opened();
+    await vi.waitFor(() => expect([...history().evidence.keys()].sort()).toEqual(FOUND));
+    const state = structuredClone(run.state);
+    state.evaluated_sim_ms += 1000;
+    state.session.sim_ms += 1000;
+    Object.assign(state.findings[0], { sample_refs: [FOUND[2], LAST], evidence_history: [] });
+    server.open.forEach((send) => send('state', state));
+    await vi.waitFor(() =>
+      expect([...history().evidence.keys()].sort()).toEqual([FOUND[2], LAST].sort()),
+    );
+    source.dispose();
+  });
+
+  it('are never those of another session', async () => {
+    const before = structuredClone(run.state);
+    before.findings = [];
+    const { server, source, history } = await opened(before);
+    const own = server.events;
+    server.events = own.map((event) => ({ ...event, session_id: 'of-somebody-else' }));
+    server.log.length = 0;
+    const next = (ms: number) => {
+      const state = structuredClone(run.state);
+      state.evaluated_sim_ms += ms;
+      state.session.sim_ms += ms;
+      server.open.forEach((send) => send('state', state));
+    };
+    next(1000);
+    const asked = () => server.log.filter((line) => line.endsWith('/events')).length;
+    await vi.waitFor(() => expect(asked()).toBeGreaterThan(1), { timeout: 5_000 });
+    const kept = numbers(history().points);
+    for (const n of history().evidence.keys()) expect(kept).toContain(n);
+    expect(history().evidence.size).toBeLessThan(FOUND.length);
+    // The right answer afterwards is taken: nothing was given up for good.
+    server.events = own;
+    await vi.waitFor(() => expect([...history().evidence.keys()].sort()).toEqual(FOUND), {
+      timeout: 5_000,
+    });
+    source.dispose();
+  });
+
   it('one that the server does not have is asked for once', async () => {
     const state = structuredClone(run.state);
     state.findings[0].sample_refs = [LOST];
@@ -169,6 +210,24 @@ describe('the reports of a finding', () => {
     expect(asked()).toBe(before);
     expect(history().evidence.has(LOST)).toBe(false);
     source.dispose();
+  });
+});
+
+describe('a report that is not complete', () => {
+  it('ends the connection and never reaches the history, whatever is missing', () => {
+    const one = recorded('bundle 0');
+    const at = one.events.findIndex((event) => event.sample !== null);
+    const report = one.events[at];
+    for (const field of Object.keys(report.sample!)) {
+      const client = new LiveClient(one.id, true);
+      for (const event of one.events.slice(0, at)) expect(client.event(event)).toBeNull();
+      const sample = Object.fromEntries(
+        Object.entries(report.sample!).filter(([name]) => name !== field),
+      );
+      expect([field, client.event({ ...report, sample })]).toEqual([field, 'invalid']);
+      expect(client.history!.view(0).reports).toBe(0);
+      expect(client.event(report)).toBeNull();
+    }
   });
 });
 
