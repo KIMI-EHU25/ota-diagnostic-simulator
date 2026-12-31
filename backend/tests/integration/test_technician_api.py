@@ -715,7 +715,7 @@ def test_stream_rejects_bad_cursor_numbering_and_unknown_session(api_client: htt
 
 
 def test_stream_state_matches_diagnostics_at_the_same_numbered_position(
-    api_server: support.ApiServer, api_client: httpx.Client
+    api_server: support.ApiServer, api_client: httpx.Client, db_urls: DatabaseUrls
 ) -> None:
     created = _new_session(api_client, speed=5)
     session_id = created["id"]
@@ -728,9 +728,13 @@ def test_stream_state_matches_diagnostics_at_the_same_numbered_position(
     clocks = 0
     compared = 0
     with (
+        contextlib.ExitStack() as held,
         httpx.Client(base_url=api_server.api_url, timeout=STREAM_TIMEOUT) as c,
         c.stream("GET", f"/sessions/{session_id}/stream", params={"after": 0}) as response,
     ):
+        # The session runs, but stands still until the first state was compared: a busy
+        # computer may need longer for that than the second between two events.
+        held.enter_context(support.SecondsByHand(db_urls, session_id))
         assert response.status_code == 200
         lines = response.iter_lines()
         assert next(lines) == "retry: 2000"
@@ -750,8 +754,10 @@ def test_stream_state_matches_diagnostics_at_the_same_numbered_position(
                 states += 1
                 current = _snapshot(api_client, session_id)
                 if current.last_event_id == state.last_event_id:
+                    assert current.session.runner_state == "RUNNING"
                     assert current.clock_free() == state.clock_free()
                     compared += 1
+                    held.close()
             elif kind == "clock":
                 clock = contract.Clock.model_validate(json.loads(block["data"]))
                 assert last_state is not None
