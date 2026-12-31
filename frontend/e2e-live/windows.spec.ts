@@ -82,6 +82,15 @@ async function atStop(page: Page): Promise<void> {
 const runners = async (ids: readonly string[]): Promise<string[]> =>
   (await sessionsOf(ids)).map(({ runner_state }) => runner_state);
 
+async function setSpeed(id: string, speed: number): Promise<number> {
+  const answer = await fetch(`${API}/sessions/${id}/speed`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ speed }),
+  });
+  return answer.status;
+}
+
 test('three windows of one browser, one visible: all load, Pause is answered, three streams', async () => {
   const tabs = await Tabs.start();
   try {
@@ -217,6 +226,8 @@ test('hidden for 20 s at 120x and over the stop: shown again, every stored event
       .toEqual(['OPERATOR_PAUSED', 'OPERATOR_PAUSED', 'OPERATOR_PAUSED']);
     // At the stop, however long the way there took; then over it, still hidden.
     await sleep(18_500 - (Date.now() - hiddenAt));
+    // Slower from here: at 120x the run would end 4 s later, perhaps before it is shown again.
+    for (const id of ids) expect(await setSpeed(id, 10)).toBe(200);
     for (const id of ids) await fetch(`${API}/sessions/${id}/resume`, { method: 'POST' });
     await expect
       .poll(async () => Math.min(...(await sessionsOf(ids)).map(({ sim_ms }) => sim_ms)), {
@@ -230,6 +241,8 @@ test('hidden for 20 s at 120x and over the stop: shown again, every stored event
     expect(await runners(ids)).toContain('RUNNING');
     await tab.show();
     await tab.until(`document.querySelector('.link-state').innerText === 'Live link'`, 5_000);
+    // Quickly to the end. A vehicle that has ended already refuses it.
+    for (const id of ids) expect([200, 409]).toContain(await setSpeed(id, 120));
     await tab.until(`document.querySelector('.link-state').innerText === 'Ended'`, VIRTUAL_TIME);
     const received = await tab.read<Record<string, { event_id: number }[]>>('received');
     const asked = await tab.read<Record<string, number[]>>('asked');
