@@ -344,6 +344,61 @@ async def connected(dsn: str, *, timeout: float = 15.0) -> AsyncIterator[asyncpg
         await connection.close()
 
 
+class SecondsByHand:
+    """Hold a running session still, and let its simulated seconds pass one by one.
+
+    A tick begins with an update of the session's ``runner_states`` row.  While this holds
+    that row the tick waits (its own limit is 30 s) and the session stays RUNNING; every
+    reader still sees the last second.  So a test can look at one second for as long as a
+    busy computer needs.
+    """
+
+    def __init__(self, urls: DatabaseUrls, session_id: str) -> None:
+        self._dsn, self._session_id = urls.owner_dsn, uuid.UUID(session_id)
+        self._runner = asyncio.Runner()
+        self._connection: asyncpg.Connection | None = None
+        self.sim_ms = 0
+
+    def __enter__(self) -> SecondsByHand:
+        self._connection = self._runner.run(asyncpg.connect(self._dsn, timeout=15.0))
+        self._runner.run(self._connection.execute("BEGIN"))
+        self.sim_ms = self._runner.run(self._let_go_and_hold())
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        assert self._connection is not None
+        self._runner.run(self._connection.close())
+        self._runner.close()
+
+    async def _let_go_and_hold(self) -> int:
+        assert self._connection is not None
+        # One message, so a tick that waits gets the row and the next one finds it held.
+        await self._connection.execute(
+            "ROLLBACK; BEGIN; SELECT 1 FROM runner.runner_states "
+            f"WHERE session_id = '{self._session_id}' FOR UPDATE"
+        )
+        return int(
+            await self._connection.fetchval(
+                "SELECT sim_ms FROM runner.runner_states WHERE session_id = $1", self._session_id
+            )
+        )
+
+    def next(self, *, timeout: float) -> int:
+        """Wait until the next second has passed and hold the session there."""
+
+        async def scenario() -> int:
+            deadline = asyncio.get_running_loop().time() + timeout
+            while asyncio.get_running_loop().time() < deadline:
+                now = await self._let_go_and_hold()
+                if now != self.sim_ms:
+                    return now
+                await asyncio.sleep(0.02)
+            raise AssertionError(f"no tick within {timeout:.0f} s after {self.sim_ms}")
+
+        self.sim_ms = self._runner.run(scenario())
+        return self.sim_ms
+
+
 async def snapshot_tables(
     connection: asyncpg.Connection, *, include_alembic: bool = False
 ) -> dict[str, str]:
