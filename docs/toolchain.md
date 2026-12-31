@@ -85,6 +85,31 @@ Observed: Colima 0.10.3, Docker client 29.10.2, Docker server 29.5.2, Docker Com
 v2.40.3. `docker version` reports the client negotiating Docker API 1.54 with the
 server. Compose is the `docker compose` plugin.
 
+## Container images
+
+[containers.md](containers.md) starts the whole simulator in containers. The images use the same
+patch versions as the local setup and are pinned by the digest of the multi-platform index:
+
+| Program | Image | Digest of the index | Found inside |
+|---|---|---|---|
+| Python | `python:3.12.13-slim` | `sha256:229a2c5bfa27522db7815ea81f9bed70af17ccb9de9fc7ad142b1877b5830d36` | 3.12.13 |
+| uv (build only) | `ghcr.io/astral-sh/uv:0.12.3` | `sha256:2d890623d310b57771ce840f0da5eed5fc6d657da05ffaa45d82797b53fa3abc` | 0.12.3 |
+| Node.js, npm | `node:22.24.0-slim` | `sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e` | 22.24.0, 10.9.9 |
+| PostgreSQL | `postgres:16.14` | `sha256:95206741a5b214807675e14165369d05b93a9cf692223b616d07cca227e74b0b` | 16.14 |
+
+`scripts/check-versions.sh` compares all five programs with the pins and ends with an error on a
+wrong or missing one: without an option on this computer, with `--containers` inside the
+running containers. Both image builds run it, and `prepare-database` refuses a server that is
+not PostgreSQL 16. The script reads Python, Node and npm from `.python-version`,
+`.node-version` and `frontend/package.json`; uv and PostgreSQL stand in the script itself.
+
+To change a version, change the pin, the tag and the digest together. This prints the digest of
+the index:
+
+```bash
+docker buildx imagetools inspect python:3.12.13-slim
+```
+
 ## Reproduction checks
 
 Run on 2026-12-24 with the Node 22 directory first on `PATH`:
