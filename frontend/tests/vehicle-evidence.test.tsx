@@ -121,7 +121,12 @@ describe('the four charts', () => {
         .flat()
         .map((p) => Number(p.split(',')[0])),
     );
-    const hatched = Number(html.match(/<rect x="([\d.]+)"[^>]*data-silent/)![1]);
+    const area = /<rect x="([\d.]+)"[^>]*fill="url\(#([\w-]+)\)"[^>]*data-silent/.exec(html)!;
+    const hatched = Number(area[1]);
+    // Real hatching and no plain area: the pattern is there, with lines, one for each chart.
+    expect(html).toMatch(new RegExp(`<pattern id="${area[2]}"[^>]*><line `));
+    const names = [...html.matchAll(/<pattern id="([\w-]+)"/g)].map((match) => match[1]);
+    expect(new Set(names).size).toBe(4);
     expect(hatched).toBeCloseTo(last, 1);
     expect(drawn(points(), false, 165)).not.toContain('data-silent');
   });

@@ -114,6 +114,24 @@ test('the values of a stalled vehicle, readable, also on a phone', async ({ brow
       (name) => !/^(policy_id|profile|version|schema_version)$/.test(name),
     ).length,
   );
+  // No word of the lists is broken: every word of a cell stands in one line.
+  await page.getByText('The same as a table').click();
+  const broken = await page.evaluate(() => {
+    const found: string[] = [];
+    for (const cell of document.querySelectorAll('.table-scroll th, .table-scroll td')) {
+      const texts = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
+      for (let node = texts.nextNode(); node !== null; node = texts.nextNode())
+        for (const word of node.textContent!.matchAll(/\S+/g)) {
+          const range = document.createRange();
+          range.setStart(node, word.index);
+          range.setEnd(node, word.index + word[0].length);
+          if (new Set([...range.getClientRects()].map((one) => Math.round(one.top))).size > 1)
+            found.push(word[0]);
+        }
+    }
+    return [...new Set(found)];
+  });
+  expect(broken).toEqual([]);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
   const contrast = await contrastViolations(page);
   expect(contrast.violations).toEqual([]);

@@ -27,6 +27,17 @@
   overflow-wrap: anywhere;
 }
 
+/* Words stay whole in the lists: a narrow window scrolls them sideways in their own frame. */
+.vehicle-page .panel .table-scroll th,
+.vehicle-page .panel .table-scroll td {
+  overflow-wrap: normal;
+  white-space: nowrap;
+}
+
+.vehicle-page .panel .table-scroll .between td {
+  white-space: normal;
+}
+
 .panel {
   background: var(--panel);
   border: 1px solid var(--line);
@@ -263,8 +274,9 @@
   fill: var(--owner);
 }
 
-.chart-area .silent {
-  fill: var(--hatch);
+.chart-area .hatch-line {
+  stroke: var(--hatch-ink);
+  stroke-width: 2;
 }
 
 .chart-area .evidence-mark line {

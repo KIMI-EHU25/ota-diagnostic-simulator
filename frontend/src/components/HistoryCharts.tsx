@@ -6,7 +6,15 @@
  * virtual second; it never gives a value for a second without a report.
  */
 
-import { memo, useEffect, useMemo, useState, type KeyboardEvent, type PointerEvent } from 'react';
+import {
+  memo,
+  useEffect,
+  useId,
+  useMemo,
+  useState,
+  type KeyboardEvent,
+  type PointerEvent,
+} from 'react';
 import type { DeliveredReport, HistoryPoint, VehicleHistory } from '@/contracts';
 import { formatAt, formatSecondsValue, tOf, trimDecimal } from '@/format';
 
@@ -167,6 +175,8 @@ const ChartBody = memo(function ChartBody({
   silentFrom: number | null;
 }) {
   const { width, from, to } = scale;
+  // The same hatching as in the comparison; each drawing needs a name of its own for it.
+  const hatch = `silent-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
   const x = (simMs: number) => Number(xOf(scale, simMs).toFixed(2));
   const y = (value: number) => Number(yOf(top, value).toFixed(2));
   return (
@@ -191,14 +201,27 @@ const ChartBody = memo(function ChartBody({
         </text>
       ))}
       {silentFrom !== null && (
-        <rect
-          x={x(silentFrom)}
-          width={x(to) - x(silentFrom)}
-          y={PAD.top}
-          height={HEIGHT - PAD.top - PAD.bottom}
-          className="silent"
-          data-silent
-        />
+        <>
+          <defs>
+            <pattern
+              id={hatch}
+              width="7"
+              height="7"
+              patternUnits="userSpaceOnUse"
+              patternTransform="rotate(45)"
+            >
+              <line x1="0" y1="0" x2="0" y2="7" className="hatch-line" />
+            </pattern>
+          </defs>
+          <rect
+            x={x(silentFrom)}
+            width={x(to) - x(silentFrom)}
+            y={PAD.top}
+            height={HEIGHT - PAD.top - PAD.bottom}
+            fill={`url(#${hatch})`}
+            data-silent
+          />
+        </>
       )}
       {marks.map((report) => (
         <g
