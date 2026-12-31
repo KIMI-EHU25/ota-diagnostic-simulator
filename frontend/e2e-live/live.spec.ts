@@ -627,3 +627,46 @@ test('start 502, Repeat, Pause, Play: all three go on by state, not by /start', 
   expect(all.filter((x) => x.endsWith('/resume')).length).toBeGreaterThanOrEqual(3);
   await page.close();
 });
+
+test('one vehicle paused before the stop: Play brings it there first, then all three go on', async ({
+  browser,
+}) => {
+  const page = await browser.newPage();
+  await openLive(page);
+  const ids = await startRun(page);
+  const states = async () =>
+    (
+      (await Promise.all(ids.map(async (id) => (await fetch(`${API}/sessions/${id}`)).json()))) as {
+        runner_state: string;
+        pause_reason: string | null;
+        sim_ms: number;
+      }[]
+    ).map((one) => `${one.runner_state} ${one.pause_reason ?? ''}`.trim());
+  const command = (id: string, verb: string) =>
+    fetch(`${API}/sessions/${id}/${verb}`, { method: 'POST' });
+  await command(ids[1], 'pause');
+  await page.getByRole('button', { name: '120x' }).click();
+  const [there, before] = ['OPERATOR_PAUSED BARRIER', 'OPERATOR_PAUSED OPERATOR'];
+  await expect.poll(states, { timeout: VIRTUAL_TIME }).toEqual([there, before, there]);
+  const codes = await page
+    .locator('th.vehicle-head')
+    .evaluateAll((all) => all.map((one) => (one as HTMLElement).dataset.vehicle!));
+  const notice = page.locator('[data-shared-stop]');
+  await expect(notice).toContainText(`${codes[1]} has not reached the shared stop at t = 600 s.`);
+  const play = page.getByRole('button', { name: 'Play', exact: true });
+  await play.click();
+  const results = page.locator('.command-results li');
+  await expect(results).toHaveText([
+    `Play: ${codes[0]}: waits — it stands at the shared stop until all are there.`,
+    `Play: ${codes[1]}: done`,
+    `Play: ${codes[2]}: waits — it stands at the shared stop until all are there.`,
+  ]);
+  await expect.poll(states, { timeout: VIRTUAL_TIME }).toEqual([there, there, there]);
+  await expect(notice).toHaveCount(0);
+  await expect(page.getByText('All three owners last saw 50 %')).toBeVisible();
+  await expect(page.locator('.dock-state small')).toContainText('t = 600 s');
+  await page.getByRole('button', { name: '10x' }).click();
+  await play.click();
+  await expect.poll(states).toEqual(['RUNNING', 'RUNNING', 'RUNNING']);
+  await page.close();
+});

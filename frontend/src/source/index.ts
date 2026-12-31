@@ -1,6 +1,7 @@
 export type {
   ComparisonSource,
   ReportFormat,
+  SharedStop,
   SourceCapabilities,
   SourceCheckpoint,
   SourceLink,

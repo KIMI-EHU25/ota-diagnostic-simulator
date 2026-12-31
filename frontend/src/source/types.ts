@@ -17,7 +17,8 @@ export type SourceStatus = 'loading' | 'error' | 'ready';
 export type SourceLink =
   'none' | 'live' | 'reconnecting' | 'elsewhere' | 'restart-paused' | 'ended';
 
-export type CommandOutcome = 'done' | 'refused' | 'not-confirmed';
+/** 'waiting': nothing was sent, the vehicle stands at the shared stop until the others come. */
+export type CommandOutcome = 'done' | 'refused' | 'not-confirmed' | 'waiting';
 
 export interface VehicleCommandResult {
   vehicleId: string;
@@ -87,10 +88,20 @@ export interface SourceState {
   remainingMs?: Readonly<Record<SyntheticVehicleCode, number | null>>;
   /** Clock time (epoch ms) of the last message; of the oldest values while some are not current. */
   lastMessageAt?: number | null;
+  /** Some vehicles stand at the shared stop and others have not reached it yet. */
+  sharedStop?: SharedStop | null;
   /** Only a source that was opened with one session: that vehicle with its whole history. */
   detail?: VehicleDetail | null;
   /** A refusal of a new run beside the still-usable open run. */
   notice?: string | null;
+}
+
+export interface SharedStop {
+  sim_ms: number;
+  /** Synthetic codes of the vehicles that are still before the stop. */
+  missing: readonly string[];
+  /** One of them is running, so it arrives by itself. */
+  coming: boolean;
 }
 
 export interface ComparisonSource {
@@ -106,6 +117,8 @@ export interface ComparisonSource {
   retry(): CommandResult | Promise<CommandResult> | void;
   /** Start only one vehicle that is still CREATED (a refused start can be made up for). */
   startVehicle?(vehicleId: string): Promise<CommandResult>;
+  /** Play for every vehicle, also for those that wait at the shared stop. */
+  playWithoutWaiting?(): Promise<CommandResult>;
   dismissNotice?(): void;
   /** Save the report of one vehicle as a file. */
   saveReport?(vehicleId: string, format: ReportFormat): Promise<CommandResult>;

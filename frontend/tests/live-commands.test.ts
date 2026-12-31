@@ -98,7 +98,14 @@ function backend(runner = 'CREATED') {
       return json(502, { message: 'answer lost' });
     return json(200, { id, runner_state: session.runner_state });
   }) as typeof fetch;
+  /** Put a vehicle somewhere, as the server would tell it. */
+  const put = (id: string, session: Record<string, unknown>) => {
+    const state = sessions.get(id)!;
+    Object.assign(state.session, session);
+    if (session.sim_ms !== undefined) state.evaluated_sim_ms = session.sim_ms;
+  };
   return {
+    put,
     fetchImpl,
     sent,
     keys,
@@ -386,6 +393,114 @@ describe('what the timer, "Try again", "Repeat" and "Play" may send', () => {
     server.take();
     await source.play();
     expect(server.take()).toEqual(RESUME);
+    source.dispose();
+  });
+});
+
+describe('Play while not all vehicles have reached the shared stop', () => {
+  const STOP = 640_000;
+  const PLACES = {
+    before: { runner_state: 'OPERATOR_PAUSED', pause_reason: 'OPERATOR', sim_ms: STOP - 19_000 },
+    'at the stop': { runner_state: 'OPERATOR_PAUSED', pause_reason: 'BARRIER', sim_ms: STOP },
+    past: { runner_state: 'OPERATOR_PAUSED', pause_reason: 'OPERATOR', sim_ms: STOP + 5_000 },
+    ended: { runner_state: 'FINISHED', pause_reason: null, sim_ms: STOP + 455_000 },
+  } as const;
+  type Place = keyof typeof PLACES;
+  const names = Object.keys(PLACES) as Place[];
+  async function opened(places: readonly Place[], change?: Record<string, unknown>) {
+    const server = backend('OPERATOR_PAUSED');
+    places.forEach((place, index) => server.put(ids[index], PLACES[place]));
+    if (change !== undefined) server.put(ids[0], change);
+    const source = make(server, ids);
+    await source.startComparison();
+    return { server, source };
+  }
+
+  for (const a of names)
+    for (const b of names)
+      for (const c of names) {
+        const places = [a, b, c];
+        const waits = places.includes('before') && places.includes('at the stop');
+        it(`${places.join(', ')}: ${waits ? 'who stands at the stop waits' : 'as always'}`, async () => {
+          const { server, source } = await opened(places);
+          const lines = await source.play();
+          expect(server.take()).toEqual(
+            places.flatMap((place, index) =>
+              place === 'ended' || (place === 'at the stop' && waits)
+                ? []
+                : [`${'ABC'[index]} resume`],
+            ),
+          );
+          expect(lines.map((line) => line.outcome)).toEqual(
+            places.map((place) =>
+              place === 'ended' ? 'refused' : place === 'at the stop' && waits ? 'waiting' : 'done',
+            ),
+          );
+          source.dispose();
+        });
+      }
+
+  it('says who is missing, and Play goes on with all three when it is there', async () => {
+    const { server, source } = await opened(['before', 'at the stop', 'at the stop']);
+    const code = String(source.getState().vehicles[0].vehicle.synthetic_code);
+    expect(source.getState().sharedStop).toEqual({ sim_ms: STOP, missing: [code], coming: false });
+    await source.play();
+    expect(server.take()).toEqual(['A resume']);
+    expect(source.getState().sharedStop).toMatchObject({ missing: [code], coming: true });
+    server.put(ids[0], PLACES['at the stop']);
+    await source.retry();
+    expect(source.getState().sharedStop).toBeNull();
+    await source.play();
+    expect(server.take()).toEqual(RESUME);
+    source.dispose();
+  });
+
+  it('nothing is said while the last one is just arriving by itself', async () => {
+    const running = { runner_state: 'RUNNING', pause_reason: null, sim_ms: STOP - 1000 };
+    const { source } = await opened(['before', 'at the stop', 'at the stop'], running);
+    expect(source.getState().sharedStop).toBeNull();
+    source.dispose();
+  });
+
+  it('a vehicle that never arrives is no dead end: the others go on when the person says so', async () => {
+    const { server, source } = await opened(['before', 'at the stop', 'at the stop']);
+    server.fail('A resume', 503, 503, 503);
+    const lines = await source.play();
+    expect(lines.map((line) => line.outcome)).toEqual(['not-confirmed', 'waiting', 'waiting']);
+    // "Repeat" asks for that vehicle only, as before.
+    server.take();
+    await source.retry();
+    expect(server.take()).toEqual(['A resume']);
+    const all = await source.playWithoutWaiting!();
+    expect(server.take()).toEqual(RESUME);
+    expect(all.map((line) => line.outcome)).toEqual(['not-confirmed', 'done', 'done']);
+    source.dispose();
+  });
+
+  it('one that waits after a restart of the backend is brought there as well', async () => {
+    const restarted = { runner_state: 'RESTART_PAUSED', pause_reason: 'BACKEND_RESTART' };
+    const { server, source } = await opened(['before', 'at the stop', 'at the stop'], restarted);
+    await source.play();
+    expect(server.take()).toEqual(['A resume']);
+    source.dispose();
+  });
+
+  it('nobody waits for one that was cancelled before the stop', async () => {
+    const cancelled = { runner_state: 'CANCELLED', pause_reason: null };
+    const { server, source } = await opened(['before', 'at the stop', 'at the stop'], cancelled);
+    expect(source.getState().sharedStop).toBeNull();
+    await source.play();
+    expect(server.take()).toEqual(['B resume', 'C resume']);
+    source.dispose();
+  });
+
+  it('speed and one vehicle started alone are not concerned', async () => {
+    const { server, source } = await opened(['before', 'at the stop', 'at the stop']);
+    await source.setSpeed(120);
+    expect(server.take()).toEqual(['A speed', 'B speed', 'C speed']);
+    server.put(ids[0], { runner_state: 'CREATED', pause_reason: null, sim_ms: 0 });
+    await source.startVehicle!(ids[0]);
+    expect(server.take()).toEqual(['A start']);
     source.dispose();
   });
 });

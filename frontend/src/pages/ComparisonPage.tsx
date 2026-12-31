@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
-import type { CommandResult, ComparisonSource, ReportFormat } from '@/source';
+import type { CommandResult, ComparisonSource, ReportFormat, SharedStop } from '@/source';
 import { assessVehicle } from '@/diagnosis';
 import { MatrixTable, type VehicleEntry } from '@/components/MatrixTable';
 import { TransportDock } from '@/components/TransportDock';
@@ -29,6 +29,39 @@ function permutationsOf(count: number): number[][] {
     Array.from({ length: count }, (_, index) => index),
   );
   return result;
+}
+
+/** Some vehicles wait at the stop.  The person can always go on without the missing one. */
+function SharedStopNotice({
+  stop,
+  origin,
+  goOn,
+}: {
+  stop: SharedStop;
+  origin: number;
+  goOn: () => void;
+}) {
+  const names = stop.missing.join(' and ');
+  const one = stop.missing.length === 1;
+  const where = `the shared stop at ${formatAt(stop.sim_ms, origin)}`;
+  return (
+    <div className="banner banner-notice" role="status" data-shared-stop={stop.missing.join(' ')}>
+      <div>
+        <b>
+          {stop.coming
+            ? `${names} ${one ? 'is' : 'are'} still on the way to ${where}. Play goes on with all three when ${one ? 'it has' : 'they have'} arrived.`
+            : `${names} ${one ? 'has' : 'have'} not reached ${where}. Play brings only ${one ? 'it' : 'them'} there and the others wait; after that Play goes on with all three.`}
+        </b>
+        <p>
+          Going on without {one ? 'it' : 'them'} is possible, but this run then has no common
+          comparison at the stop.
+        </p>
+      </div>
+      <button type="button" className="btn" onClick={goOn}>
+        Go on without {one ? 'it' : 'them'}
+      </button>
+    </div>
+  );
 }
 
 export function ComparisonPage({
@@ -300,6 +333,13 @@ export function ComparisonPage({
                   }
                 />
               </>
+            )}
+            {state.sharedStop && source.playWithoutWaiting !== undefined && (
+              <SharedStopNotice
+                stop={state.sharedStop}
+                origin={origin ?? 0}
+                goOn={() => void run(() => source.playWithoutWaiting?.(), 'Play')}
+              />
             )}
             {(commandResults ?? state.lastResults) !== null &&
               (commandResults ?? state.lastResults) !== undefined && (

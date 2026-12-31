@@ -11,10 +11,12 @@
 
 import type { VehicleAtPosition, VehicleDetail } from '@/contracts';
 import type {
+  CommandOutcome,
   CommandResult,
   ComparisonSource,
   ReportFormat,
   SourceCapabilities,
+  SharedStop,
   SourceState,
   VehicleCommandResult,
 } from '@/source/types';
@@ -61,6 +63,7 @@ const REPORT_TYPES = { html: 'text/html', json: 'application/json' } as const;
 const PERHAPS_CREATED =
   'It is not known whether a new run was created. Press Compare 50% Conditions again: the same request is used.';
 const NO_ANSWER = `No answer after ${ANSWER_MS / 1000} s.`;
+const AT_STOP = 'it stands at the shared stop until all are there.';
 const NOT_REACHED = 'The server could not be reached.';
 const STRANGE = 'The answer did not come from the simulator. Is there a sign-in page in between?';
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -429,6 +432,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
               engineVersion: String(first.session.engine_version ?? ''),
             },
       detail,
+      sharedStop: sharedStop(),
     };
     emit();
     if (oneVehicle) void readEvidence(clients[0]);
@@ -492,7 +496,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
 
   function outcome(
     vehicleId: string,
-    result: 'done' | 'refused' | 'not-confirmed',
+    result: CommandOutcome,
     reason: string | null,
   ): VehicleCommandResult {
     return { vehicleId, outcome: result, reason };
@@ -1001,19 +1005,47 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     }
   }
 
+  /**
+   * The vehicles at the shared stop, and those of the run that have not reached it.  Where the stop
+   * is says a vehicle that the server has paused there: its own virtual time.
+   */
+  function atSharedStop(): { simMs: number; there: LiveClient[]; missing: LiveClient[] } | null {
+    const there = clients.filter(({ view }) => view?.session.pause_reason === 'BARRIER');
+    if (there.length === 0) return null;
+    const simMs = timeOf(there[0]);
+    const missing = clients.filter(
+      (client) =>
+        client.view !== null &&
+        !TERMINAL.has(client.view.session.runner_state) &&
+        timeOf(client) < simMs,
+    );
+    return missing.length === 0 ? null : { simMs, there, missing };
+  }
+
+  /** What the page says about it: not while all are just arriving, one after the other. */
+  function sharedStop(): SharedStop | null {
+    const stop = atSharedStop();
+    if (stop === null) return null;
+    const coming = stop.missing.some((one) => one.view?.session.runner_state === 'RUNNING');
+    if (coming && !lastCommandResults?.some((one) => one.outcome === 'waiting')) return null;
+    const missing = stop.missing.map((one) => String(one.view?.session.synthetic_code));
+    return { sim_ms: stop.simMs, missing, coming };
+  }
+
   function command(
     kind: 'play' | 'pause' | 'seekToEnd' | 'setSpeed',
     speed?: number,
     repeated?: LiveClient[],
     sentAt?: ReadonlyMap<string, number>,
+    wait = true,
   ): Promise<CommandResult> {
     if (clients.length === 0) return kind === 'play' ? startComparison() : Promise.resolve([]);
     const run = clients;
     return inOrder(
       kind === 'setSpeed' ? 'speed' : 'run',
-      `${kind} ${speed ?? ''} ${repeated === undefined ? '' : 'repeated'}`,
+      `${kind} ${speed ?? ''} ${repeated === undefined ? '' : 'repeated'} ${wait ? '' : 'all'}`,
       // Meanwhile a new run may have taken the place of the one that was meant.
-      async () => (run === clients ? commandNow(kind, speed, repeated, sentAt) : []),
+      async () => (run === clients ? commandNow(kind, speed, repeated, sentAt, wait) : []),
     );
   }
 
@@ -1022,6 +1054,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     speed?: number,
     repeated?: LiveClient[],
     sentAt?: ReadonlyMap<string, number>,
+    wait = true,
   ): Promise<CommandResult> {
     lastFailed = null;
     unsavedReport = null;
@@ -1087,9 +1120,16 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
       kind === 'play' && anyCreated && repeated === undefined
         ? clients.filter((client) => client.view?.session.runner_state === 'CREATED')
         : null;
+    // The comparison at the shared stop needs all of them there, so nobody leaves it before.
+    const waiting =
+      kind === 'play' && repeated === undefined && wait ? (atSharedStop()?.there ?? []) : [];
     for (const client of clients) {
       if (playTargets !== null && !playTargets.includes(client)) continue;
       if (!targets.includes(client)) continue;
+      if (waiting.includes(client)) {
+        pre.set(client.sessionId, outcome(client.sessionId, 'waiting', AT_STOP));
+        continue;
+      }
       const runner = client.view?.session.runner_state;
       if (runner === undefined) {
         pre.set(client.sessionId, outcome(client.sessionId, 'refused', 'does not run'));
@@ -1118,7 +1158,8 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
         continue;
       }
       if (kind === 'play' && runner === 'RUNNING') {
-        pre.set(client.sessionId, outcome(client.sessionId, 'refused', 'is already running'));
+        const word = wait ? 'refused' : 'done';
+        pre.set(client.sessionId, outcome(client.sessionId, word, 'is already running'));
         continue;
       }
       if (kind === 'seekToEnd' && runner === 'CREATED') {
@@ -1150,6 +1191,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
         (client) => byId.get(client.sessionId) ?? outcome(client.sessionId, 'done', null),
       );
       lastCommandResults = full;
+      publish();
       return full;
     });
   }
@@ -1278,6 +1320,7 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
         ),
       );
     },
+    playWithoutWaiting: () => command('play', undefined, undefined, undefined, false),
     retry,
     startVehicle,
     saveReport,

@@ -3,6 +3,7 @@ import type { CommandResult } from '@/source';
 function outcomeWord(outcome: string): string {
   if (outcome === 'done') return 'done';
   if (outcome === 'refused') return 'refused';
+  if (outcome === 'waiting') return 'waits';
   return 'not confirmed';
 }
 
