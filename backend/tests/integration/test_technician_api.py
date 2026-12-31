@@ -692,6 +692,37 @@ def test_stream_replays_an_ended_session_state_and_end(
     ]
 
 
+def test_injected_durations_do_not_change_the_policy_of_the_answer(
+    api_client: httpx.Client, db_urls: DatabaseUrls
+) -> None:
+    """A stall that fails 130 s or 1,800 s after it began is judged by the same policy."""
+
+    async def freeze(session_id: str, timeout_s: int) -> None:
+        fault = {"transfer_freeze": {"at_download_ms": 400_000, "timeout_ms": timeout_s * 1000}}
+        async with connected(db_urls.owner_dsn) as connection:
+            await connection.execute(
+                "UPDATE private.simulation_configs SET config = config || $2::jsonb "
+                "WHERE session_id = $1",
+                UUID(session_id),
+                json.dumps({"faults": fault}),
+            )
+
+    answers = {}
+    for timeout_s in (130, 300, 1800):
+        session_id = _new_session(api_client, scenario="actual_stall")["id"]
+        asyncio.run(freeze(session_id, timeout_s))
+        _start(api_client, session_id)
+        answers[timeout_s] = _finished_snapshot(api_client, session_id)
+    for timeout_s, answer in answers.items():
+        started = answer.evidence.download_started_sim_ms
+        assert answer.session.sim_ms - started == (400 + timeout_s) * 1000
+        (finding,) = answer.findings
+        assert finding.detected_sim_ms - started == 520_000
+        assert finding.policy_version == answer.policy.version
+        assert answer.policy == answers[300].policy
+        assert answer.policy.hash == answer.session.policy_hash
+
+
 def test_stream_rejects_bad_cursor_numbering_and_unknown_session(api_client: httpx.Client) -> None:
     created = _new_session(api_client)
     session_id = created["id"]
