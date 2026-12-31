@@ -3,11 +3,27 @@ import type { CommandResult } from '@/source';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export type AddressRun =
-  { kind: 'none' } | { kind: 'invalid' } | { kind: 'run'; ids: readonly string[] };
+  | { kind: 'none' }
+  | { kind: 'invalid' }
+  | { kind: 'run'; ids: readonly string[] }
+  | { kind: 'vehicle'; id: string; run: readonly string[] | null };
 
-/** Read `?run=ID,ID,ID`; nothing is a valid run unless it is exactly three different ids. */
+/**
+ * Read `?run=ID,ID,ID`; nothing is a valid run unless it is exactly three different ids.
+ * `?session=ID` is one vehicle; a run beside it is the way back.
+ */
 export function readRunAddress(search: string): AddressRun {
-  const raw = new URLSearchParams(search).get('run');
+  const query = new URLSearchParams(search);
+  const id = query.get('session')?.trim();
+  if (id !== undefined) {
+    if (!UUID.test(id)) return { kind: 'invalid' };
+    const run = readRun(query.get('run'));
+    return { kind: 'vehicle', id, run: run.kind === 'run' ? run.ids : null };
+  }
+  return readRun(query.get('run'));
+}
+
+function readRun(raw: string | null): Exclude<AddressRun, { kind: 'vehicle' }> {
   if (raw === null) return { kind: 'none' };
   const ids = raw.split(',').map((id) => id.trim());
   if (ids.length !== 3 || ids.some((id) => !UUID.test(id)) || new Set(ids).size !== 3) {
@@ -18,6 +34,11 @@ export function readRunAddress(search: string): AddressRun {
 
 export function runAddress(ids: readonly string[]): string {
   return `?run=${ids.map(encodeURIComponent).join(',')}`;
+}
+
+export function vehicleAddress(id: string, run: readonly string[] | null | undefined): string {
+  const back = run?.length === 3 ? `&${runAddress(run).slice(1)}` : '';
+  return `?session=${encodeURIComponent(id)}${back}`;
 }
 
 /** A second click while one creation is in flight does nothing. */

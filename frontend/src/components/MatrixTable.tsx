@@ -1,22 +1,16 @@
 import type { CSSProperties, ReactNode } from 'react';
-import type { FindingView, VehicleAtPosition } from '@/contracts';
 import type { ReportFormat } from '@/source';
 import type { SourceWords } from '@/source/words';
 import type { Assessment, ConclusionKind, KeyRow } from '@/diagnosis';
 import {
   NO_CAUSE_NOTE,
-  checkObservedText,
-  checkResultWord,
-  checkTitle,
   evidenceGradeWords,
   keyRowForFinding,
   movingNote,
   nextCheckText,
   summaryLabel,
-  titleForFinding,
 } from '@/diagnosis';
 import {
-  comparedEntries,
   formatAt,
   formatEta,
   formatMB,
@@ -27,14 +21,18 @@ import {
   formatT,
   humanizeIdentifier,
 } from '@/format';
+import {
+  checksCell,
+  conclusionCell,
+  evidenceList,
+  historyList,
+  notKnownReason,
+  type VehicleEntry,
+} from './Conclusion';
 import { ProgressBar } from './ProgressBar';
-import { StatusIcon } from './StatusIcon';
 import { TraceChart } from './TraceChart';
 
-export interface VehicleEntry {
-  vehicle: VehicleAtPosition;
-  assessment: Assessment;
-}
+export type { VehicleEntry };
 
 interface MatrixTableProps {
   entries: readonly VehicleEntry[];
@@ -52,6 +50,8 @@ interface MatrixTableProps {
   remainingMs?: Readonly<Record<string, number | null>>;
   /** Only for a source that can save a report. */
   onSaveReport?: (code: string, format: ReportFormat) => void;
+  /** Only for a source whose vehicles have a page of their own. */
+  vehicleLink?: (code: string) => ReactNode;
 }
 
 type RowKey =
@@ -69,14 +69,6 @@ type RowKey =
   | 'summary';
 
 const UNKNOWN_ROWS: ReadonlySet<RowKey> = new Set(['owner', 'received', 'moving', 'age', 'last']);
-
-const PHASE_WORDS: Record<string, string> = {
-  FINDING_OPENED: 'Opened',
-  FINDING_SUSPENDED: 'Suspended',
-  FINDING_RESUMED: 'Resumed',
-  FINDING_RECOVERED: 'Recovered',
-  FINDING_ENDED_UNRESOLVED: 'Ended unresolved',
-};
 
 function tint(kind: ConclusionKind): string {
   if (kind === 'failed') return 'high';
@@ -289,38 +281,6 @@ function renderLast(entry: VehicleEntry, t0: number, words: SourceWords): ReactN
   );
 }
 
-function evidenceList(finding: FindingView, t0: number): ReactNode {
-  const entries = comparedEntries(finding.compared_values, t0);
-  if (entries.length === 0) return <span className="muted">No compared values reported.</span>;
-  return (
-    <dl className="evidence-list">
-      {entries.map((item) => (
-        <div key={item.key}>
-          <dt>{item.label}</dt>
-          <dd>{item.value}</dd>
-        </div>
-      ))}
-    </dl>
-  );
-}
-
-function historyList(finding: FindingView, t0: number): ReactNode {
-  if (finding.evidence_history.length === 0) {
-    return <span className="muted">No finding event recorded yet.</span>;
-  }
-  return (
-    <ol className="history-list">
-      {finding.evidence_history.map((event, index) => (
-        <li key={`${event.phase}-${event.sim_ms}-${index}`}>
-          <b>{PHASE_WORDS[event.phase] ?? humanizeIdentifier(event.phase)}</b> at{' '}
-          {formatAt(event.sim_ms, t0)}
-          {event.reason ? ` — ${event.reason}` : ''}
-        </li>
-      ))}
-    </ol>
-  );
-}
-
 function ruleCell(entry: VehicleEntry, t0: number): ReactNode {
   const findings = entry.assessment.findings;
   if (findings.length === 0) {
@@ -375,77 +335,6 @@ function summaryCell(entry: VehicleEntry, t0: number): ReactNode {
   );
 }
 
-function conclusionCell(entry: VehicleEntry, t0: number): ReactNode {
-  const { assessment } = entry;
-  const { conclusion } = assessment;
-  return (
-    <div className={`conclusion conclusion-${conclusion.kind}`}>
-      <div className="conclusion-title">
-        <StatusIcon kind={conclusion.kind} />
-        <span>{conclusion.title}</span>
-      </div>
-      <p>{conclusion.text}</p>
-      {conclusion.detail && conclusion.detail !== conclusion.text && (
-        <small>{conclusion.detail}</small>
-      )}
-      {assessment.suspendedFindings.map((finding) => (
-        <p
-          className="earlier-finding"
-          key={finding.occurrence_id}
-          data-suspended={finding.occurrence_id}
-        >
-          {`${titleForFinding(finding)}, confirmed at ${formatAt(
-            finding.detected_sim_ms,
-            t0,
-          )}. Not confirmed at present.`}
-        </p>
-      ))}
-    </div>
-  );
-}
-
-function notKnownReason(entry: VehicleEntry): string {
-  const active = [...entry.assessment.openFindings, ...entry.assessment.suspendedFindings];
-  if (active.length > 0) {
-    return [...new Set(active.map((finding) => finding.uncertainty))].join(' ');
-  }
-  if (entry.assessment.assessment === 'UNKNOWN') {
-    return entry.assessment.conclusion.text;
-  }
-  return '';
-}
-
-function checksCell(entry: VehicleEntry): ReactNode {
-  const { checks } = entry.assessment;
-  const result = entry.vehicle.result;
-  if (checks.length === 0) {
-    return <span className="muted">No check result at this position.</span>;
-  }
-  return (
-    <ul className="checks" aria-label="Engine checks">
-      {checks.map((check) => {
-        const observed = result ? checkObservedText(check, result.sim_ms) : null;
-        return (
-          <li
-            key={check.code}
-            className={`check check-${check.result.toLowerCase()}`}
-            data-check={check.code}
-            data-check-result={check.result}
-          >
-            <span className="check-name">{checkTitle(check)}</span>{' '}
-            <span className="check-result">{checkResultWord(check.result)}</span>
-            <span className="check-reason">
-              {' — '}
-              {check.reason}
-              {observed ? ` ${observed}.` : ''}
-            </span>
-          </li>
-        );
-      })}
-    </ul>
-  );
-}
-
 export function MatrixTable({
   entries,
   positionMs,
@@ -460,6 +349,7 @@ export function MatrixTable({
   notCurrentNote = words.linkReconnecting,
   remainingMs,
   onSaveReport,
+  vehicleLink,
 }: MatrixTableProps) {
   const simAt = (entry: VehicleEntry): number | null => {
     const at = vehiclePositionMs?.[entry.vehicle.vehicle.synthetic_code];
@@ -744,6 +634,7 @@ export function MatrixTable({
                       })()}
                     </small>
                   )}
+                  {vehicleLink?.(entry.vehicle.vehicle.synthetic_code)}
                 </th>
               ))}
             </tr>

@@ -2,18 +2,56 @@ import { StrictMode, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import './styles.css';
+import './vehicle.css';
 import { createLiveSource } from '@/source/live';
 import type { LiveComparisonSource } from '@/source/live';
 import { LIVE_WORDS } from '@/source/words';
 import { ComparisonPage } from '@/pages/ComparisonPage';
-import { AddressKeeper, NewRunGate, readRunAddress, type AddressRun } from '@/pages/live-runs';
+import { VehiclePage } from '@/pages/VehiclePage';
+import {
+  AddressKeeper,
+  NewRunGate,
+  readRunAddress,
+  runAddress,
+  vehicleAddress,
+  type AddressRun,
+} from '@/pages/live-runs';
 
 function currentAddress(): AddressRun {
   return typeof window === 'undefined' ? { kind: 'none' } : readRunAddress(window.location.search);
 }
 
 function addressKey(address: AddressRun): string {
+  if (address.kind === 'vehicle') return vehicleAddress(address.id, address.run);
   return address.kind === 'run' ? address.ids.join(',') : address.kind;
+}
+
+/** A link that changes the view in this window; every other use of it is left to the browser. */
+function ViewLink({
+  to,
+  open,
+  className,
+  children,
+}: {
+  to: string;
+  open: (search: string) => void;
+  className?: string;
+  children: ReactNode;
+}) {
+  return (
+    <a
+      href={to}
+      className={className}
+      onClick={(event) => {
+        if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)
+          return;
+        event.preventDefault();
+        open(to);
+      }}
+    >
+      {children}
+    </a>
+  );
 }
 
 function LiveShell({ children }: { children: ReactNode }) {
@@ -65,7 +103,11 @@ export function LiveApp({ initialSearch }: { initialSearch?: string } = {}) {
 
   function replaceByAddress(next: AddressRun): void {
     sourceRef.current?.dispose();
-    if (next.kind === 'run') {
+    if (next.kind === 'vehicle') {
+      const opened = createLiveSource({ sessionId: next.id });
+      adopt(opened, next);
+      void opened.startComparison();
+    } else if (next.kind === 'run') {
       const opened = createLiveSource({ sessionIds: next.ids });
       adopt(opened, next);
       keeper.current.setSource(opened, opened.getState().runIds, searchNow(), writeAddress);
@@ -77,15 +119,7 @@ export function LiveApp({ initialSearch }: { initialSearch?: string } = {}) {
 
   useEffect(() => {
     const first = initialSearch !== undefined ? readRunAddress(initialSearch) : currentAddress();
-    if (first.kind === 'run') {
-      const opened = createLiveSource({ sessionIds: first.ids });
-      sourceRef.current = opened;
-      setSource(opened);
-      addressRef.current = first;
-      setAddress(first);
-      keeper.current.setSource(opened, opened.getState().runIds, searchNow(), writeAddress);
-      void opened.startComparison();
-    }
+    if (first.kind === 'run' || first.kind === 'vehicle') replaceByAddress(first);
     const onPop = (): void => {
       const next: AddressRun =
         typeof window === 'undefined' ? { kind: 'none' } : readRunAddress(window.location.search);
@@ -110,6 +144,13 @@ export function LiveApp({ initialSearch }: { initialSearch?: string } = {}) {
     // Only a new source gets a new owner; ids and address follow through the keeper.
   }, [source]);
 
+  /** From the comparison to one vehicle and back: another view, and the old source is closed. */
+  function openView(search: string): void {
+    window.history.pushState({}, '', `${window.location.pathname}${search}`);
+    replaceByAddress(readRunAddress(search));
+    window.scrollTo(0, 0);
+  }
+
   async function newRun(): Promise<void> {
     if (creating) return;
     setCreating(true);
@@ -127,8 +168,35 @@ export function LiveApp({ initialSearch }: { initialSearch?: string } = {}) {
     }
   }
 
+  if (source !== null && address.kind === 'vehicle') {
+    return (
+      <VehiclePage
+        source={source}
+        back={
+          <ViewLink to={address.run === null ? '?' : runAddress(address.run)} open={openView}>
+            {address.run === null ? 'To the live comparison' : 'Back to the comparison'}
+          </ViewLink>
+        }
+      />
+    );
+  }
+
   if (source !== null) {
-    return <ComparisonPage source={source} onNewRun={() => void newRun()} />;
+    return (
+      <ComparisonPage
+        source={source}
+        onNewRun={() => void newRun()}
+        vehicleLink={(id, code) => (
+          <ViewLink
+            to={vehicleAddress(id, source.getState().runIds)}
+            open={openView}
+            className="vehicle-link"
+          >
+            In detail<span className="vh">: {code}</span>
+          </ViewLink>
+        )}
+      />
+    );
   }
 
   if (address.kind === 'invalid') {
@@ -136,7 +204,10 @@ export function LiveApp({ initialSearch }: { initialSearch?: string } = {}) {
       <LiveShell>
         <section className="state-panel" role="alert">
           <h1>The address is not a run</h1>
-          <p>Use three different run ids in the address, or compare 50% conditions in a new run.</p>
+          <p>
+            Use three different run ids or one session id in the address, or compare 50% conditions
+            in a new run.
+          </p>
           <button
             type="button"
             className="btn btn-primary"
@@ -150,7 +221,7 @@ export function LiveApp({ initialSearch }: { initialSearch?: string } = {}) {
     );
   }
 
-  if (address.kind === 'run') {
+  if (address.kind === 'run' || address.kind === 'vehicle') {
     return (
       <LiveShell>
         <section className="state-panel" role="status">

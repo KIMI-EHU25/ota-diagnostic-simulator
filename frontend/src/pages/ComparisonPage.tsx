@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
 import type { CommandResult, ComparisonSource, ReportFormat } from '@/source';
 import { assessVehicle } from '@/diagnosis';
 import { MatrixTable, type VehicleEntry } from '@/components/MatrixTable';
@@ -34,9 +34,12 @@ function permutationsOf(count: number): number[][] {
 export function ComparisonPage({
   source,
   onNewRun,
+  vehicleLink,
 }: {
   source: ComparisonSource;
   onNewRun?: () => void;
+  /** The way to the page of one vehicle; only a live run has one. */
+  vehicleLink?: (sessionId: string, code: string) => ReactNode;
 }) {
   const state = useSyncExternalStore(source.subscribe, source.getState, source.getState);
   const [orderIndex, setOrderIndex] = useState(0);
@@ -287,6 +290,14 @@ export function ComparisonPage({
                   }
                   remainingMs={state.remainingMs}
                   onSaveReport={source.saveReport === undefined ? undefined : saveReport}
+                  vehicleLink={
+                    vehicleLink === undefined
+                      ? undefined
+                      : (code) => {
+                          const id = state.vehicleSessionIds?.[code];
+                          return id === undefined ? null : vehicleLink(id, code);
+                        }
+                  }
                 />
               </>
             )}

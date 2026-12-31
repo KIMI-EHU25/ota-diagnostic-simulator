@@ -1,0 +1,185 @@
+/* The page of one vehicle and the way to it; only the live build has this file. */
+.vehicle-link {
+  display: inline-block;
+  font-size: 12.5px;
+  margin-top: 4px;
+}
+
+.vehicle-page {
+  display: grid;
+  gap: 14px;
+  align-content: start;
+  padding-top: 16px;
+}
+
+.vehicle-page > .link-state,
+.vehicle-page > .page-head {
+  margin: 0;
+}
+
+.vehicle-page > * {
+  min-width: 0;
+}
+
+.vehicle-page .panel,
+.vehicle-page .panel p,
+.vehicle-page .panel td {
+  overflow-wrap: anywhere;
+}
+
+.panel {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 14px 16px;
+}
+
+.panel h2 {
+  font-size: 15px;
+  font-weight: 600;
+  margin-bottom: 10px;
+}
+
+.panel p + p,
+.panel h2 + .sub {
+  margin-top: 6px;
+}
+
+.vehicle-now {
+  display: grid;
+  gap: 14px;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  grid-template-rows: auto auto 1fr;
+}
+
+.vehicle-now > .not-current-note {
+  grid-column: 1 / -1;
+}
+
+.panel-facts {
+  grid-column: 1;
+  grid-row: span 3;
+}
+
+.panel-assessment,
+.panel-unknown,
+.panel-next {
+  grid-column: 2;
+}
+
+.facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 8px;
+}
+
+/* The heading of the checks stands apart from the conclusion above it. */
+.panel .checks-heading {
+  font-size: 14px;
+  margin: 14px 0 6px;
+}
+
+.fact {
+  border: 1px solid var(--line);
+  padding: 9px 11px;
+}
+
+.fact dt {
+  font-size: 12.5px;
+  color: var(--ink2);
+}
+
+.fact-mark {
+  display: inline-block;
+  width: 1.3em;
+  color: var(--ink2);
+}
+
+.fact-value {
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.fact dd small {
+  display: block;
+  margin-top: 2px;
+}
+
+.fact[data-state='UNKNOWN'] {
+  background: repeating-linear-gradient(135deg, var(--panel) 0 9px, var(--hatch) 9px 10px);
+}
+
+.fact[data-state='NOT_REPORTED'] .fact-value,
+.fact[data-state='NOT_APPLICABLE'] .fact-value {
+  font-weight: 400;
+  font-style: italic;
+}
+
+.fact[data-state='NOT_REPORTED'] {
+  outline: 1px dashed var(--edge);
+  outline-offset: -4px;
+}
+
+.assessment-state {
+  font-size: 18px;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+
+.stages {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 22px;
+  padding-left: 1.5em;
+}
+
+.stages li small {
+  display: block;
+}
+
+.stages li[aria-current='step'] b {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.policy {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 10px 0;
+}
+
+.policy th,
+.policy td {
+  border-bottom: 1px solid var(--line);
+  font-weight: 400;
+  padding: 5px 8px 5px 0;
+  text-align: left;
+  vertical-align: top;
+}
+
+.policy th[scope='rowgroup'],
+.policy thead th {
+  font-weight: 600;
+  padding-top: 10px;
+}
+
+.panel code {
+  font-size: 12px;
+  color: var(--ink2);
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 900px) {
+  .vehicle-now {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: none;
+  }
+
+  .panel-facts,
+  .panel-assessment,
+  .panel-unknown,
+  .panel-next {
+    grid-column: 1;
+    grid-row: auto;
+  }
+}
