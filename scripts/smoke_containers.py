@@ -149,6 +149,8 @@ def check_file(stack: Stack) -> None:
     }
     expected = {"backend": [f"127.0.0.1:{API_PORT}"], "page": [f"127.0.0.1:{PAGE_PORT}"]}
     check(ports == expected, f"compose.yaml publishes only page and API, on 127.0.0.1: {ports}")
+    loops = [name for name, item in services.items() if item.get("restart", "no") != "no"]
+    check(not loops, f"compose.yaml starts nothing again by itself {loops}")
 
 
 def check_isolation(stack: Stack) -> None:
@@ -227,6 +229,8 @@ def run_sessions(ids: list[str]) -> list[dict[str, Any]]:
 def scenario(stack: Stack) -> None:
     check_pins(stack)
     check_file(stack)
+    if failures:
+        raise RuntimeError("the files are wrong, nothing was started")
     started = time.monotonic()
     stack.up("--build")
     check(True, f"docker compose up --build: {time.monotonic() - started:.0f} s")
