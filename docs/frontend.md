@@ -142,6 +142,38 @@ invented-source test (`frontend/tests/fixtures/inventedSource.ts` +
 with other vehicle codes, one report at a time, no seek, no speed choices and an
 interruption with recovery.
 
+## The page of one vehicle
+
+`live.html?session=ID` shows one session in detail; `&run=ID,ID,ID` beside it is the way back to
+its comparison. The head of each column in the live comparison links to it. It uses the same live
+source as the comparison, opened with `sessionId`: one stream, the same rule for the windows of
+a browser, the same words and the same assessment code (`components/Conclusion.tsx`,
+`diagnosis/`). It has no control that sends a command.
+
+Four kinds of statements stand under their own headings: what the reports say, what the engine
+concludes, what is not known, and the next check. A value has one of four states from the server:
+`CURRENT` (a measured zero is a value), `UNKNOWN` with the last value and its time,
+`NOT_REPORTED` and `NOT_APPLICABLE`. They differ in word, sign and frame. The policy table is made
+from `policy.parameters` of the answer; `diagnosis/detail.ts` has words for the settings and no
+number.
+
+`source/live/history.ts` keeps the run in a limited space: at most 1,200 reports and 500 lines of
+the log. With more reports it leaves some out and counts them. These stay: the smallest and the
+largest value of each curve, both edges of each gap, the first report of each stage, the reports a
+finding refers to and the newest 250; the rest goes to the local extremes and then evenly. A point
+is always a delivered report, never a mean. The reports a finding stands on are kept beside the
+points, complete; one that has passed already is read from `GET /events`.
+
+The four charts (`components/HistoryCharts.tsx`) have one axis and one cursor, by pointer or keys
+(it is a slider for assistive technology). The cursor names what was reported in its virtual
+second, and otherwise says that there was no report and how old the last one was, or that this
+page does not keep every report there. No line crosses a gap, a missing value is not a zero, and
+nothing is drawn after the last delivered report. The same data stand in a table.
+
+The live comparison keeps the newest 1,200 events only and says so under the chart when its
+beginning is missing. While some vehicles stand at the shared stop and others have not reached it,
+Play brings only the others on; "Go on without it" is the way out when one never arrives.
+
 ## Regenerating and checking the recording
 
 ```bash
