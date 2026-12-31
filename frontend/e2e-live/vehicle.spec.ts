@@ -235,6 +235,7 @@ test('an opened finding marks its reports in all charts, and no filter changes t
   await expect(page.locator('[data-line="began"]')).toHaveText(/t = 485 s$/);
   await expect(page.locator('[data-line="confirmed"]')).toHaveText(/t = 515 s$/);
   await expect(page.locator('[data-there="false"]')).toHaveCount(0);
+  expect((await contrastViolations(page)).violations).toEqual([]);
   const evidence = await page.locator('.finding').innerText();
   const all = (await drawn(page)).lines;
   await page.getByLabel('Severity').selectOption({ label: 'Medium' });
