@@ -463,10 +463,25 @@ class _TechnicianStreamResponse(StreamingResponse):
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         transport = _transport_of(send)
+        if transport is not None:
+            # Report "writable" only when every byte has left the connection's buffer.
+            transport.set_write_buffer_limits(high=0)
+
+        async def send_and_drain(message: Any) -> None:
+            """Return when the message has left the program, not when it is queued.
+
+            The server waits for a full buffer before a write, not after it. An empty
+            piece, which writes nothing, makes it wait here. So the next event page is
+            read only after this one has left, and one page is the most that waits.
+            """
+
+            await send(message)
+            if message.get("more_body") and message.get("body"):
+                await send({"type": "http.response.body", "body": b"", "more_body": True})
 
         async def limited_send(message: Any) -> None:
             try:
-                await asyncio.wait_for(send(message), SEND_TIMEOUT_SECONDS)
+                await asyncio.wait_for(send_and_drain(message), SEND_TIMEOUT_SECONDS)
             except TimeoutError:
                 # The reader stopped taking bytes. Abort the connection: a polite
                 # close waits for the unsent bytes and would hold SIGTERM.
@@ -486,6 +501,9 @@ class _TechnicianStreamResponse(StreamingResponse):
                 type(exc).__name__,
             )
         finally:
+            if transport is not None:
+                # The connection may serve other requests after this one.
+                transport.set_write_buffer_limits()
             self.registry.open = max(0, self.registry.open - 1)
             self.head.release()
 

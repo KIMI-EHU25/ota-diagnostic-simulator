@@ -419,6 +419,10 @@ evidence, policy); `GET .../events` (public numbered pages with a bound cursor);
 `end`; shared reader per session, at most ten state messages a second, 200-event
 pages, bounded cursor and `Last-Event-ID`/`after`, 32 open streams per process, 10 s
 slow-reader timeout, 204 at an exhausted cursor, stream ends on a refused state).
+A page is read only after the one before has left the program, so at most 200 events wait
+for one client, however long the session is. A client that takes nothing for 10 s loses
+its connection and its place; it returns with the number of its last event and gets every
+later event once and in order.
 `ASSESSMENT_CHANGED` is written in the tick transaction only when the assessment
 body differs from the last stored one, after finding events and before the terminal
 event; never by a command or a restart pause. It counts in the event-row limit. A

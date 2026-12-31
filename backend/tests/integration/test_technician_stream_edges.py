@@ -20,18 +20,22 @@ import contextlib
 import http.client
 import itertools
 import json
+import re
 import signal
 import socket
 import threading
 import time
+import tracemalloc
 from collections.abc import Callable, Iterator
 from typing import Any
 from uuid import UUID
 
 import httpx
 import pytest
+import uvicorn
 
 from ota_sim.api import contract_models as contract
+from ota_sim.api import technician_routes as routes
 from ota_sim.api import technician_views as views
 from ota_sim.api.technician_routes import StreamRegistry
 
@@ -192,10 +196,17 @@ class _TableLock:
 
 
 def _open_stream(
-    server: support.ApiServer, session_id: str, *, after: int, timeout: float
+    server: support.ApiServer,
+    session_id: str,
+    *,
+    after: int | None,
+    timeout: float,
+    last_event_id: int | None = None,
 ) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse]:
     connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=timeout)
-    connection.request("GET", f"/api/v1/sessions/{session_id}/stream?after={after}")
+    query = "" if after is None else f"?after={after}"
+    headers = {} if last_event_id is None else {"Last-Event-ID": str(last_event_id)}
+    connection.request("GET", f"/api/v1/sessions/{session_id}/stream{query}", headers=headers)
     return connection, connection.getresponse()
 
 
@@ -220,12 +231,19 @@ class _StreamThread(threading.Thread):
     """Read one SSE stream in the background and let the test wait on its blocks."""
 
     def __init__(
-        self, server: support.ApiServer, session_id: str, *, after: int, timeout: float = 30.0
+        self,
+        server: support.ApiServer,
+        session_id: str,
+        *,
+        after: int | None = None,
+        last_event_id: int | None = None,
+        timeout: float = 30.0,
     ) -> None:
         super().__init__(daemon=True)
         self._server = server
         self._session_id = session_id
         self._after = after
+        self._last_event_id = last_event_id
         self._timeout = timeout
         self.status: int | None = None
         self.blocks: list[dict[str, str]] = []
@@ -237,7 +255,11 @@ class _StreamThread(threading.Thread):
     def run(self) -> None:
         try:
             connection, response = _open_stream(
-                self._server, self._session_id, after=self._after, timeout=self._timeout
+                self._server,
+                self._session_id,
+                after=self._after,
+                timeout=self._timeout,
+                last_event_id=self._last_event_id,
             )
             self._connection = connection
             self.status = response.status
@@ -486,8 +508,12 @@ def _big_paused_report_session(server: support.ApiServer, urls: DatabaseUrls) ->
     return session_id, total
 
 
-def _stuck_connection(server: support.ApiServer, target: str) -> socket.socket:
+def _stuck_connection(
+    server: support.ApiServer, target: str, *, taken: bytearray | None = None
+) -> socket.socket:
     """Open a GET with a 4096-byte receive buffer, read headers, then stop reading.
+
+    ``taken`` receives the bytes that were read, for a test that needs them.
 
     Set before connect: the small buffer must exist for the handshake, otherwise the
     kernel auto-tunes the receive window and several Linux megabytes fit in the socket.
@@ -500,14 +526,28 @@ def _stuck_connection(server: support.ApiServer, target: str) -> socket.socket:
     stuck.sendall(
         f"GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".encode("ascii")
     )
-    assert stuck.recv(4096).startswith(b"HTTP/1.1 200")
+    first = stuck.recv(4096)
+    assert first.startswith(b"HTTP/1.1 200")
+    if taken is not None:
+        taken.extend(first)
     return stuck
 
 
-def _stuck_stream(server: support.ApiServer, session_id: str) -> socket.socket:
+def _stuck_stream(
+    server: support.ApiServer, session_id: str, *, taken: bytearray | None = None
+) -> socket.socket:
     """Open a stream, read its headers once, then stop reading."""
 
-    return _stuck_connection(server, f"/api/v1/sessions/{session_id}/stream?after=0")
+    return _stuck_connection(server, f"/api/v1/sessions/{session_id}/stream?after=0", taken=taken)
+
+
+def _whole_event_ids(raw: bytes) -> list[int]:
+    """The numbers of the events that arrived whole; a cut last one does not count."""
+
+    # The chunk sizes of HTTP stand between two messages, never inside an "id" line that
+    # is followed by its event line.
+    whole = raw[: raw.rfind(b"\n\n") + 2]
+    return [int(number) for number in re.findall(rb"id: (\d+)\nevent: session_event\n", whole)]
 
 
 def test_a_stuck_reader_is_aborted_at_the_send_limit_so_sigterm_ends_the_server(
@@ -548,12 +588,16 @@ def test_the_send_limit_gives_the_slow_reader_place_back_after_ten_seconds(
         extra_env={"OTA_MAX_STREAMS": "1"},
     )
     stuck: socket.socket | None = None
+    back: _StreamThread | None = None
+    taken = bytearray()
     try:
-        session_id, _ = _big_ended_session(server, stream_urls)
+        session_id, total = _big_ended_session(server, stream_urls)
         # The only stream place (OTA_MAX_STREAMS=1) is held until the 10 s send
         # limit ends the response, and not a moment before.
         opened = time.monotonic()
-        stuck = _stuck_stream(server, session_id)
+        stuck = _stuck_stream(server, session_id, taken=taken)
+        while len(_whole_event_ids(bytes(taken))) < 20:
+            taken.extend(stuck.recv(4096))
         time.sleep(1.0)
         assert _stream_status(server, session_id, after=0) == 429
         released = _wait_for_http(
@@ -573,10 +617,162 @@ def test_the_send_limit_gives_the_slow_reader_place_back_after_ten_seconds(
             while chunk := stuck.recv(65536):
                 got += len(chunk)
         assert got < 3_000_000, got
+
+        # The client comes back with the number of the last event it has. It gets every
+        # later event exactly once and in order, up to the end of the session.
+        have = _whole_event_ids(bytes(taken))
+        assert have == list(range(1, len(have) + 1))
+        back = _StreamThread(server, session_id, last_event_id=have[-1], timeout=60.0)
+        back.start()
+        back.wait_done(timeout=120.0)
+        assert back.error is None and back.status == 200
+        missed = [int(block["id"]) for block in back.blocks if "id" in block]
+        assert have + missed == list(range(1, total + 1))
+        assert back.blocks[-1]["event"] == "end"
     finally:
+        if back is not None:
+            back.close()
         if stuck is not None:
             stuck.close()
         server.stop()
+
+
+# --------------------------------------------------------------------------------------
+# A2b: never more than 256 events wait for one client inside the program
+# --------------------------------------------------------------------------------------
+
+MOST_WAITING_EVENTS = 256
+
+
+def _append_reports(urls: DatabaseUrls, session_id: str, count: int) -> None:
+    """Like ``_append_filler_events``, but with the largest usual event, a report."""
+
+    async def scenario() -> None:
+        async with connected(urls.owner_dsn) as connection:
+            await connection.execute(
+                """
+                INSERT INTO runner.session_events
+                  (session_id, event_id, sim_ms, recorded_at, event_type, visibility,
+                   schema_version, payload)
+                SELECT $1, last.event_id + gs, e.sim_ms, e.recorded_at, e.event_type,
+                       e.visibility, e.schema_version, e.payload
+                FROM (SELECT max(event_id) AS event_id FROM runner.session_events
+                      WHERE session_id = $1) AS last,
+                     (SELECT * FROM runner.session_events
+                      WHERE session_id = $1 AND event_type LIKE 'TELEMETRY%'
+                      ORDER BY event_id DESC LIMIT 1) AS e,
+                     generate_series(1, $2::int) AS gs
+                """,
+                UUID(session_id),
+                count,
+            )
+
+    asyncio.run(scenario())
+
+
+async def _held_for_a_client_that_never_reads(
+    session_id: str, monkeypatch: pytest.MonkeyPatch
+) -> tuple[int, int, int]:
+    """Stream to a client that never reads, until the server gives it up.
+
+    The real server runs in this process, so that its connection can be measured.
+    Whenever a page has been read from the database, the events that wait inside the
+    program are counted: this page, and what has not left the connection's buffer.
+    Returns the most that ever waited, the last event read, and the peak of memory.
+    """
+
+    from ota_sim.api.app import create_app
+    from ota_sim.persistence.pools import ApplicationPool, TechnicianPool
+    from ota_sim.persistence.settings import load_settings
+
+    settings = load_settings()
+    app_pool = ApplicationPool(settings.app_database_url)
+    tech_pool = TechnicianPool(settings.technician_database_url)
+    app = create_app(app_pool, tech_pool, settings)
+    registry: StreamRegistry = app.state.streams
+    transports: list[Any] = []
+    find_transport = routes._transport_of
+    read_page = registry._read_page
+    sent = ""
+    most = last = 0
+
+    def transport_of(send: Any) -> Any:
+        transports.append(find_transport(send))
+        return transports[-1]
+
+    async def counted_page(session: Any, after: int, up_to: int) -> tuple[str, int]:
+        nonlocal sent, most, last
+        page, last = await read_page(session, after, up_to)
+        in_buffer = transports[-1].get_write_buffer_size()
+        # An event waits while its end, an empty line, has not left the buffer.
+        waiting = sent[len(sent) - in_buffer :].count("\n\n") if in_buffer else 0
+        most = max(most, waiting + page.count("\n\n"))
+        # More than a connection's buffer holds; older text has left it for certain.
+        sent = (sent + page)[-600_000:]
+        return page, last
+
+    monkeypatch.setattr(routes, "_transport_of", transport_of)
+    monkeypatch.setattr(registry, "_read_page", counted_page)
+    # The limit itself has its own test; here the client may be given up sooner.
+    monkeypatch.setattr(routes, "SEND_TIMEOUT_SECONDS", 1.0)
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    config = uvicorn.Config(app, log_level="critical", lifespan="off")
+    server = uvicorn.Server(config)
+    client = socket.socket()
+    client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    client.setblocking(False)
+    tracemalloc.start()
+    serving = asyncio.create_task(server._serve([listener]))
+    try:
+        loop = asyncio.get_running_loop()
+        while not server.started:
+            await asyncio.sleep(0.02)
+        await loop.sock_connect(client, listener.getsockname())
+        target = f"/api/v1/sessions/{session_id}/stream?after=0"
+        await loop.sock_sendall(
+            client, f"GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".encode("ascii")
+        )
+        async with asyncio.timeout(60.0):
+            while not transports or registry.open:
+                await asyncio.sleep(0.02)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+        client.close()
+        server.should_exit = True
+        await serving
+        listener.close()
+        await app_pool.dispose()
+        await tech_pool.dispose()
+    return most, last, peak
+
+
+def test_at_most_256_events_wait_for_a_client_that_does_not_read(
+    api_client: httpx.Client, db_urls: DatabaseUrls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    peaks: list[int] = []
+    # Small events fill the connection's buffer with the most of them, reports are the
+    # largest; the last session is eight times as long as the one before.
+    for append, count in (
+        (_append_filler_events, 5000),
+        (_append_reports, 5000),
+        (_append_reports, 40000),
+    ):
+        created = _new_session(api_client, speed="instant")
+        _start(api_client, created["id"])
+        ended = _finished_snapshot(api_client, created["id"])
+        append(db_urls, created["id"], count)
+        with monkeypatch.context() as patch:
+            most, last, peak = asyncio.run(
+                _held_for_a_client_that_never_reads(created["id"], patch)
+            )
+        # The client was really behind: the server stopped long before the last event.
+        assert 0 < last < ended.last_event_id + count
+        assert 0 < most <= MOST_WAITING_EVENTS, (count, most)
+        peaks.append(peak)
+    # 35,000 more events are more than 20 MB of text; none of that is held.
+    assert peaks[2] - peaks[1] < 5_000_000, peaks
 
 
 # --------------------------------------------------------------------------------------
