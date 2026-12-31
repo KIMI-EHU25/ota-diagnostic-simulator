@@ -1,0 +1,24 @@
+# Only what the two images need goes to the builder; everything else stays outside,
+# above all .env, .git, local environments and test data.
+*
+!.node-version
+!.python-version
+!alembic.ini
+!pyproject.toml
+!uv.lock
+!backend/migrations
+!backend/ota_sim
+!docker/prepare_database.py
+!frontend/.npmrc
+!frontend/live.html
+!frontend/package.json
+!frontend/package-lock.json
+!frontend/src
+!frontend/tsconfig.json
+!frontend/vite.container.config.ts
+!frontend/vite.live.config.ts
+!frontend/words-first.ts
+!scripts/check-versions.sh
+**/__pycache__
+**/*.py[cod]
+**/.DS_Store

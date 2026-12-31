@@ -1,0 +1,118 @@
+# The whole simulator on one computer: docker compose up --build
+#
+# Page  http://localhost:5173    API  http://localhost:8000/docs
+#
+# Both ports are published on 127.0.0.1 only and the database on none.  There is no login,
+# so do not change that.  docs/containers.md has every command and the limits.
+name: ota-diagnostic-simulator
+
+# The passwords below are synthetic defaults for the network of this project on your own
+# computer.  They protect nothing outside it.  To change them, set the variables in the
+# shell or in a file named .env before the first start.
+x-app-urls: &app-urls
+  OTA_DATABASE_URL: postgresql+asyncpg://ota_app:${OTA_DB_APP_PASSWORD:-synthetic-app}@postgres:5432/ota_local
+  OTA_TECHNICIAN_DATABASE_URL: postgresql+asyncpg://ota_technician:${OTA_DB_TECHNICIAN_PASSWORD:-synthetic-technician}@postgres:5432/ota_local
+
+x-own-program: &own-program
+  init: true
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  # Nothing starts again by itself: a failure stays visible, and `docker compose up`
+  # is the one way back.
+  restart: "no"
+
+services:
+  postgres:
+    # PostgreSQL 16.14, pinned by the digest of the multi-platform index
+    image: postgres:16.14@sha256:95206741a5b214807675e14165369d05b93a9cf692223b616d07cca227e74b0b
+    environment:
+      POSTGRES_PASSWORD: ${OTA_DB_ADMIN_PASSWORD:-synthetic-admin}
+    volumes:
+      - database:/var/lib/postgresql/data
+    networks: [database]
+    healthcheck:
+      # Over TCP: while the image creates a new cluster, its temporary server answers on
+      # the socket only and would look ready too early.
+      test: ["CMD", "pg_isready", "--host=127.0.0.1", "--username=postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    stop_grace_period: 30s
+    restart: "no"
+
+  # Runs bootstrap, migrate and seed, then ends.  The only service with the administrator
+  # and the owner password.
+  prepare-database:
+    <<: *own-program
+    build:
+      context: .
+      dockerfile: docker/backend.Dockerfile
+    command: ["python", "docker/prepare_database.py"]
+    environment:
+      <<: *app-urls
+      OTA_BOOTSTRAP_DATABASE_URL: postgresql+asyncpg://postgres:${OTA_DB_ADMIN_PASSWORD:-synthetic-admin}@postgres:5432/postgres
+      OTA_MIGRATION_DATABASE_URL: postgresql+asyncpg://ota_owner:${OTA_DB_OWNER_PASSWORD:-synthetic-owner}@postgres:5432/ota_local
+      OTA_DB_ADMIN_PASSWORD: ${OTA_DB_ADMIN_PASSWORD:-synthetic-admin}
+      OTA_DB_OWNER_PASSWORD: ${OTA_DB_OWNER_PASSWORD:-synthetic-owner}
+      OTA_DB_APP_PASSWORD: ${OTA_DB_APP_PASSWORD:-synthetic-app}
+      OTA_DB_TECHNICIAN_PASSWORD: ${OTA_DB_TECHNICIAN_PASSWORD:-synthetic-technician}
+    networks: [database]
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  # One process, one owner of the simulation.  Never scale this service.
+  backend:
+    <<: *own-program
+    build:
+      context: .
+      dockerfile: docker/backend.Dockerfile
+    environment:
+      <<: *app-urls
+    ports:
+      - "127.0.0.1:${OTA_API_PORT:-8000}:8000"
+    networks: [database, page]
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request as r; r.urlopen('http://127.0.0.1:8000/api/v1/health/ready', timeout=4)"
+      interval: 3s
+      timeout: 5s
+      retries: 20
+    # The program itself ends open connections after 10 s and is gone within 15 s.
+    stop_grace_period: 30s
+    depends_on:
+      postgres: { condition: service_healthy }
+      prepare-database: { condition: service_completed_successfully }
+
+  page:
+    <<: *own-program
+    build:
+      context: .
+      dockerfile: docker/page.Dockerfile
+    ports:
+      - "127.0.0.1:${OTA_PAGE_PORT:-5173}:5173"
+    networks: [page]
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:5173/live.html').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"
+      interval: 3s
+      timeout: 5s
+      retries: 20
+    depends_on:
+      backend: { condition: service_healthy }
+
+networks:
+  # Without a way out of the computer; the page is not in it.
+  database:
+    internal: true
+  page:
+
+volumes:
+  # Survives `docker compose down`.
+  database:
