@@ -14,6 +14,7 @@ import contextlib
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -156,6 +157,18 @@ def _advisory_lock_is_free(urls: DatabaseUrls) -> bool:
     return _run(scenario())
 
 
+def _assert_next_tick_a_second_later(rows: list[dict[str, Any]], written: dict[str, Any]) -> None:
+    """At 1x nothing follows ``written`` in the log before a second has passed."""
+
+    since = datetime.fromisoformat(written["recorded_at"])
+    later = [
+        (datetime.fromisoformat(row["recorded_at"]) - since).total_seconds()
+        for row in rows
+        if row["event_id"] > written["event_id"]
+    ]
+    assert all(seconds > 0.9 for seconds in later), later
+
+
 def _event_types(events: list[dict[str, Any]]) -> list[str]:
     return [event["event_type"] for event in events]
 
@@ -213,7 +226,6 @@ def test_start_and_resume_rules_for_created_running_and_paused_sessions(
     assert started_state["runner"]["runner_state"] == "RUNNING"
     started_at = _runner_row(e2e_urls, created_id)["started_at"]
     assert started_at is not None
-    assert started_state["event_max"] == 4
     assert_checkpoint_tuple(started_state)
     events = _events_of(e2e_urls, created_id)
     assert _event_types(events)[:4] == [
@@ -222,6 +234,13 @@ def test_start_and_resume_rules_for_created_running_and_paused_sessions(
         "TELEMETRY_RECEIVED",
         "ASSESSMENT_CHANGED",
     ]
+    # The start wrote these three and nothing else: rows of one transaction have the same
+    # time.  On a busy computer the first tick, a second later, may be there already.
+    rows = _rows(e2e_urls, created_id)["events"]
+    start_time = rows[1]["recorded_at"]
+    assert [row["event_id"] for row in rows if row["recorded_at"] == start_time] == [2, 3, 4]
+    assert [row["event_id"] for row in rows if row["sim_ms"] == 0] == [1, 2, 3, 4]
+    _assert_next_tick_a_second_later(rows, rows[3])
 
     # A second start and a resume while RUNNING are both 200 and write nothing:
     # no second start event, no resume event, the start time is unchanged.
@@ -270,7 +289,13 @@ def test_start_and_resume_rules_for_created_running_and_paused_sessions(
     resume_events = [e for e in resumed_events if e["event_type"] == "SESSION_RESUMED"]
     assert len(resume_events) == 1
     assert resume_events[0]["sim_ms"] == paused_sim
-    assert resumed_events[-1]["event_type"] == "SESSION_RESUMED"
+    # It comes right after what was there at the pause, and the resume wrote nothing else.
+    # The next tick, a second later, may be there already.
+    rows = _rows(e2e_urls, paused_restart_id)["events"]
+    resume_row = rows[len(paused_rows["events"])]
+    assert resume_row["event_type"] == "SESSION_RESUMED"
+    assert [r for r in rows if r["recorded_at"] == resume_row["recorded_at"]] == [resume_row]
+    _assert_next_tick_a_second_later(rows, resume_row)
     _assert_contiguous_ids([event["event_id"] for event in resumed_events], context="paused resume")
     # Resuming the now RUNNING session again stays 200 with no new event.
     again = e2e_client.post(f"/sessions/{paused_restart['id']}/resume")
@@ -350,6 +375,7 @@ def test_concurrent_starts_of_one_created_session_record_a_single_start_event(
     def call(_: int) -> httpx.Response:
         return httpx.post(f"{e2e_server.api_url}/sessions/{session_id}/start", timeout=30.0)
 
+    before_start = time.monotonic()
     with ThreadPoolExecutor(max_workers=8) as pool:
         responses = list(pool.map(call, range(8)))
     assert [response.status_code for response in responses] == [200] * 8, [
@@ -372,7 +398,8 @@ def test_concurrent_starts_of_one_created_session_record_a_single_start_event(
     # never runs away or writes a second event for the same second.
     after = _wait_for_session(e2e_client, session_id, lambda body: body["sim_ms"] >= 1000)
     assert after["runner_state"] == "RUNNING"
-    assert after["sim_ms"] < 5000
+    # Never ahead of the real time, however long this computer needed to look.
+    assert after["sim_ms"] <= (time.monotonic() - before_start) * 1000
     final_state = _state(e2e_urls, UUID(session_id))
     assert_checkpoint_tuple(final_state)
     final_events = _events_of(e2e_urls, UUID(session_id))
