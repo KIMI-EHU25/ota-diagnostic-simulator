@@ -716,6 +716,9 @@ async def _held_for_a_client_that_never_reads(
     # The limit itself has its own test; here the client may be given up sooner.
     monkeypatch.setattr(routes, "SEND_TIMEOUT_SECONDS", 1.0)
     listener = socket.socket()
+    # A fixed size, which connections inherit: Linux would let it grow by megabytes, and a
+    # whole session could leave the program although the client reads nothing.
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
     listener.bind(("127.0.0.1", 0))
     config = uvicorn.Config(app, log_level="critical", lifespan="off")
     server = uvicorn.Server(config)
