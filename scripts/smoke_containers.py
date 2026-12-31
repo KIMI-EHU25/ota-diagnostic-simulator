@@ -70,8 +70,8 @@ class Stack:
         return self.run("docker", "compose", *arguments, must=must)
 
     def up(self, *arguments: str) -> None:
-        # Comes back when the page has been started, which waits for a ready backend.
-        self.compose("up", "--detach", *arguments)
+        # Comes back when the database, the backend and the page are healthy.
+        self.compose("up", "--detach", "--wait", *arguments)
 
     def inspect(self, service: str) -> dict[str, Any]:
         names = self.compose("ps", "--all", "--quiet", service).split()
@@ -179,9 +179,13 @@ def check_isolation(stack: Stack) -> None:
             check(len(programs) == 1, f"backend: one process, found {len(programs)}")
             check("--reload" not in " ".join(programs), "backend: no reload mode")
         else:
+            # By address, not by name: a name that is unknown proves less.
+            networks = stack.inspect("postgres")["NetworkSettings"]["Networks"].values()
+            address = next(iter(networks))["IPAddress"]
             code = (
-                "require('net').connect(5432, 'postgres')"
-                ".on('connect', () => process.exit(0)).on('error', () => process.exit(3))"
+                f"const s = require('net').connect(5432, '{address}');"
+                "s.on('connect', () => process.exit(0)).on('error', () => process.exit(3));"
+                "s.setTimeout(2000, () => process.exit(3))"
             )
             reached = stack.compose("exec", "-T", "page", "sh", "-c", f'node -e "{code}"; echo $?')
             check(reached.strip() == "3", "page: cannot reach the database")
