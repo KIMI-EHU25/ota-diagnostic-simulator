@@ -304,3 +304,41 @@ test('killed backend at the stop: every text is readable while the values are no
   await expect(page.locator('.dock-state b')).toHaveText('Paused');
   await page.close();
 });
+
+test('three windows with the comparison and one with a vehicle: one set of streams, none after leaving', async ({
+  browser,
+}) => {
+  const context = await browser.newContext();
+  const streams = await countStreams(context);
+  const first = await context.newPage();
+  await openLive(first);
+  const ids = await startRun(first);
+  await button(first, '10x').click();
+  const others = [await context.newPage(), await context.newPage()];
+  for (const page of others) {
+    await page.goto(first.url());
+    await expect(link(page)).toHaveText('Live link');
+  }
+  const vehicle = await context.newPage();
+  await vehicle.goto(`${LIVE}?session=${ids[0]}&run=${ids.join(',')}`);
+  await expect(link(vehicle)).toHaveText('Live link');
+  for (const page of [first, ...others]) await expect(link(page)).toContainText(ELSEWHERE);
+  await expect.poll(() => streams.now()).toBe(1);
+  // In the same window to the comparison and back: the streams of the view before are closed.
+  await vehicle.getByRole('link', { name: 'Back to the comparison' }).click();
+  await expect(vehicle.locator('th.vehicle-head')).toHaveCount(3);
+  await expect(link(vehicle)).toHaveText('Live link');
+  await expect.poll(() => streams.now()).toBe(3);
+  await vehicle.getByRole('link', { name: 'In detail' }).first().click();
+  await expect(vehicle.locator('h1')).toHaveText(/^SYN-/);
+  await expect(link(vehicle)).toHaveText('Live link');
+  await expect.poll(() => streams.now()).toBe(1);
+  // After leaving no stream stays open, until another window is used.
+  await vehicle.close();
+  await expect.poll(() => streams.now()).toBe(0);
+  await first.locator('h1').click();
+  await expect(link(first)).toHaveText('Live link');
+  expect(streams.now()).toBe(3);
+  expect(streams.most()).toBe(3);
+  await context.close();
+});
