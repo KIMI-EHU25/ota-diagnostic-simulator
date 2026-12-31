@@ -1,4 +1,4 @@
-import { expect, test, type Locator } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 import {
   activeName,
   cell,
@@ -367,7 +367,9 @@ test('every visible control works: play/pause, speed, checkpoints, rules and rep
   await page.getByRole('button', { name: 'Play', exact: true }).click();
   await waitForPlaying(page);
   await expect(dockStatus).toContainText('Playing');
-  await page.waitForTimeout(250);
+  const shownSeconds = async () =>
+    Number((await dockStatus.innerText()).match(/t = (\d+(?:\.\d+)?) s/)?.[1] ?? 0);
+  await expect.poll(shownSeconds).toBeGreaterThan(600);
   await page.getByRole('button', { name: 'Pause', exact: true }).click();
   await expect(page.locator('main')).toHaveAttribute('data-playback', 'paused');
   const pausedAt = await dockStatus.innerText();
@@ -562,6 +564,20 @@ async function contrastOf(locator: Locator): Promise<number> {
   });
 }
 
+/** The pointer is off every button, and each change of colour has come to its end. */
+async function pointerAway(page: Page): Promise<void> {
+  await page.mouse.move(0, 0);
+  await expect(page.locator('button:hover')).toHaveCount(0);
+  await coloursAtRest(page);
+}
+
+/** Asking for the transitions also starts those that the last change of state calls for. */
+async function coloursAtRest(page: Page): Promise<void> {
+  await page.evaluate(() =>
+    Promise.all(document.getAnimations().map((one) => one.finished.catch(() => undefined))),
+  );
+}
+
 test('the replay sentence and Recorded replay mark remain in view at the bottom', async ({
   page,
 }) => {
@@ -588,8 +604,7 @@ test('every enabled control keeps 4.5 contrast in every state', async ({ page })
   await gotoReady(page);
   await page.getByRole('button', { name: '400 s', exact: true }).click();
   await page.getByRole('button', { name: '10x', exact: true }).click();
-  await page.mouse.move(0, 0);
-  await page.waitForTimeout(150);
+  await pointerAway(page);
   const buttons = page.locator('button:not(:disabled)');
   const count = await buttons.count();
   expect(count).toBeGreaterThan(8);
@@ -598,14 +613,14 @@ test('every enabled control keeps 4.5 contrast in every state', async ({ page })
     const name =
       (await button.getAttribute('aria-label')) ??
       (await button.innerText()).replace(/\s+/g, ' ').trim();
-    await page.mouse.move(0, 0);
+    await pointerAway(page);
     expect(await contrastOf(button), `normal ${name}`).toBeGreaterThanOrEqual(4.5);
     await button.hover();
+    await coloursAtRest(page);
     expect(await contrastOf(button), `hover ${name}`).toBeGreaterThanOrEqual(4.5);
-    await page.mouse.move(0, 0);
-    await page.waitForTimeout(150);
+    await pointerAway(page);
     await button.focus();
-    await page.waitForTimeout(50);
+    await coloursAtRest(page);
     expect(await contrastOf(button), `focus ${name}`).toBeGreaterThanOrEqual(4.5);
   }
   const pressed = page.locator('button[aria-pressed="true"]:not(:disabled)');
@@ -613,16 +628,14 @@ test('every enabled control keeps 4.5 contrast in every state', async ({ page })
   for (let index = 0; index < (await pressed.count()); index += 1) {
     const button = pressed.nth(index);
     const name = (await button.innerText()).trim();
-    await page.mouse.move(0, 0);
-    await page.waitForTimeout(150);
+    await pointerAway(page);
     expect(await contrastOf(button), `pressed ${name}`).toBeGreaterThanOrEqual(4.5);
     await button.hover();
-    await page.waitForTimeout(150);
+    await coloursAtRest(page);
     expect(await contrastOf(button), `pressed+hover ${name}`).toBeGreaterThanOrEqual(4.5);
-    await page.mouse.move(0, 0);
-    await page.waitForTimeout(150);
+    await pointerAway(page);
     await button.focus();
-    await page.waitForTimeout(50);
+    await coloursAtRest(page);
     expect(await contrastOf(button), `pressed+focus ${name}`).toBeGreaterThanOrEqual(4.5);
   }
 });
