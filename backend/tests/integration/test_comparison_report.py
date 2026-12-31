@@ -556,7 +556,8 @@ def test_compare_keeps_request_order_and_refuses_bad_ids(client: httpx.Client) -
 
 
 def test_compare_marks_different_virtual_times_when_one_started(client: httpx.Client) -> None:
-    running = _new_session(client, scenario="healthy", speed=120)
+    # At 1x it runs for 18 minutes, so it still does when the answer is made.
+    running = _new_session(client, scenario="healthy", speed=1)
     _start(client, running["id"])
     _wait_for(client, running["id"], lambda s: s["sim_ms"] > 0, what="the first tick")
     created = _new_session(client, scenario="healthy")
@@ -798,9 +799,10 @@ def test_bundle_running_limit_lets_only_created_sessions_start_later(
 ) -> None:
     # One slow single session owns one live place; the three bundle sessions need
     # the other two first and get 429 for the third, then start once a place frees.
+    # At 1x none of them gets to the barrier meanwhile, where it would give its place back.
     single = _new_session(client, scenario="healthy", speed=1)
     _start(client, single["id"])
-    bundle = _start_bundle(client, comparison_urls, speed=60)
+    bundle = _start_bundle(client, comparison_urls, speed=1)
     first, second, third = bundle["session_ids"]
 
     _start(client, first)
