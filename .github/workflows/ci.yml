@@ -390,6 +390,23 @@ jobs:
       - name: Browser tests of the live page
         run: ./scripts/test-live-page.sh
 
+  # The containers as a new user starts them: a clean copy of the commit, one command, the
+  # three addresses, one comparison, four interruptions, and everything removed again.  The
+  # script uses the ports 5173 and 8000 and needs Python 3.12, which ubuntu-24.04 has.
+  containers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Show the versions of Docker and Compose
+        run: |
+          docker version
+          docker compose version
+      - name: Start the containers from a clean copy and check them
+        run: python3 scripts/smoke_containers.py
+
   migration:
     runs-on: ubuntu-latest
     timeout-minutes: 15
