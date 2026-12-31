@@ -44,6 +44,12 @@ async function shown(server: ReturnType<typeof backend>) {
     plain(html.match(new RegExp(`<section[^>]*"${name}-heading".*?</section>`))?.[0] ?? '');
   return { html, text: plain(html), fact, section, source };
 }
+const evidenceOf = (state: Snapshot) => (state.evidence as unknown as { state: string }).state;
+/** The vehicle that sent its final report. */
+const finished = () => {
+  const one = vehicles().find((v) => evidenceOf(v.last) === 'FINAL')!;
+  return [one.last, one.events] as const;
+};
 const running = (state: Snapshot) => state.session.runner_state === 'RUNNING';
 
 describe('the address of one vehicle', () => {
@@ -83,6 +89,50 @@ describe('opening one vehicle', () => {
     expect(text).toContain('There is no session with this address on this backend.');
     for (const word of ['data-fact', 'data-assessment', 'Unknown', 'SYN-'])
       expect(html).not.toContain(word);
+  });
+});
+
+describe('a press on the page of one vehicle', () => {
+  it('makes no new run, also when its session is not there', async () => {
+    const server = backend(vehicles()[0].last);
+    server.missing = true;
+    const source = await openVehicle(server);
+    expect(source.getState().vehicles).toEqual([]);
+    server.log.length = 0;
+    await source.play();
+    await source.retry();
+    await source.startComparison();
+    expect(server.log.length).toBeGreaterThan(0);
+    expect(server.log.filter((line) => !line.startsWith('GET '))).toEqual([]);
+    source.dispose();
+  });
+
+  it('after a restart of the backend it names the comparison, not a Play that is not here', async () => {
+    const one = vehicles()[0];
+    const state = one.stateAt(running);
+    state.session.runner_state = 'RESTART_PAUSED';
+    const { text } = await shown(upTo(one, state));
+    expect(text).toContain('Paused by a backend restart — the comparison can go on with Play');
+    expect(text).not.toContain('press Play');
+  });
+});
+
+describe('the time without reports on the charts', () => {
+  it('is drawn while no reports come and after an end without a final one, not otherwise', async () => {
+    const lost = withFinding('TELEMETRY_STALE');
+    const drawn = async (state: Snapshot) => {
+      const { html, source } = await shown(upTo(lost, state));
+      return [source.getState().detail!.evidence_state, html.includes('data-silent')];
+    };
+    expect(await drawn(lost.stateAt((s) => evidenceOf(s) === 'CURRENT'))).toEqual([
+      'CURRENT',
+      false,
+    ]);
+    expect(await drawn(lost.stateAt((s) => evidenceOf(s) === 'STALE'))).toEqual(['STALE', true]);
+    expect(await drawn(lost.last)).toEqual(['ENDED', true]);
+    const { html, source } = await shown(backend(...finished()));
+    expect(source.getState().detail!.evidence_state).toBe('FINAL');
+    expect(html).not.toContain('data-silent');
   });
 });
 

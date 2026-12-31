@@ -128,6 +128,10 @@ describe('the four charts', () => {
     const names = [...html.matchAll(/<pattern id="([\w-]+)"/g)].map((match) => match[1]);
     expect(new Set(names).size).toBe(4);
     expect(hatched).toBeCloseTo(last, 1);
+    // The axis goes on to the present: 65 s with reports, then 100 s without any.
+    const first = Number(curve(html, 'throughput')[0][0].split(',')[0]);
+    const width = Number(/<rect [^>]*width="([\d.]+)"[^>]*data-silent/.exec(html)![1]);
+    expect(width / (hatched - first)).toBeCloseTo(100 / 65, 2);
     expect(drawn(points(), false, 165)).not.toContain('data-silent');
   });
 
@@ -180,6 +184,38 @@ describe('an opened finding', () => {
       expect(named.map((match) => Number(match[1]))).toEqual(numbers);
       expect(new Set(named.map((match) => match[2]))).toEqual(new Set(['true']));
     });
+
+  it('says what the finding is now: open, open again, suspended, resolved or ended', async () => {
+    const { findings } = await whole(withFinding('DOWNLOAD_STALLED'));
+    const words = (status: FindingView['status'], phase: string) => {
+      const [entry] = findings[0].evidence_history;
+      const finding = {
+        ...findings[0],
+        status,
+        resolved_sim_ms: status === 'RESOLVED' ? T0 + 700_000 : null,
+        evidence_history: [{ ...entry, phase, sim_ms: T0 + 600_000 }],
+      } as FindingView;
+      const html = renderToStaticMarkup(
+        <FindingPanel
+          finding={finding}
+          open={false}
+          onToggle={() => undefined}
+          evidence={new Map()}
+          evidenceState="CURRENT"
+          ageMs={0}
+          t0SimMs={T0}
+        />,
+      );
+      return /<p>(.*?)\. /.exec(html)![1];
+    };
+    expect(words('OPEN', 'FINDING_OPENED')).toBe('Open since t = 600 s');
+    expect(words('OPEN', 'FINDING_RESUMED')).toBe('Open again since t = 600 s');
+    expect(words('SUSPENDED', 'FINDING_SUSPENDED')).toBe(
+      'Suspended since t = 600 s: not confirmed at present',
+    );
+    expect(words('RESOLVED', 'FINDING_RESOLVED')).toBe('Resolved at t = 700 s');
+    expect(words('ENDED_UNRESOLVED', 'FINDING_ENDED')).toBe('Ended at t = 600 s without recovery');
+  });
 
   it('values have their unit, and a moment is a time and not a duration', () => {
     const shown = Object.fromEntries(
