@@ -5,11 +5,13 @@ from __future__ import annotations
 from decimal import Decimal
 
 import pytest
+from pydantic import ValidationError
 
 from ota_sim.composition.headless import HeadlessRunner
 from ota_sim.diagnostics.engine import DiagnosticEngine
 from ota_sim.diagnostics.policy import load_policy_v1
 from ota_sim.observation.contracts import OtaStage
+from ota_sim.simulation.config import Faults, TransferFreeze
 from ota_sim.simulation.scenarios import CORE_CASES, core_config
 
 T0 = 40_000  # first DOWNLOADING entry for the default 40 s pre-download path
@@ -120,6 +122,28 @@ def test_actual_stall_a_opens_at_520_and_fails_at_700_without_recovery():
         "FINDING_OPENED",
         "FINDING_ENDED_UNRESOLVED",
     ]
+
+
+@pytest.mark.parametrize("timeout_s", [129, 1801])
+def test_the_transfer_timeout_is_refused_outside_130_to_1800_seconds(timeout_s: int):
+    with pytest.raises(ValidationError, match="timeout_ms"):
+        TransferFreeze(at_download_ms=400_000, timeout_ms=timeout_s * 1000)
+
+
+@pytest.mark.parametrize("timeout_s", [130, 180, 1800])
+def test_the_transfer_timeout_moves_the_failure_but_not_the_detection(timeout_s: int):
+    freeze = TransferFreeze(at_download_ms=400_000, timeout_ms=timeout_s * 1000)
+    config = core_config("actual_stall").model_copy(
+        update={"faults": Faults(transfer_freeze=freeze)}
+    )
+    result = HeadlessRunner(config).run()
+    assert result.final_state.failure_reason.value == "TRANSFER_TIMEOUT"
+    assert result.final_state.sim_ms == at(400 + timeout_s)
+    finding = finding_at(result, "DOWNLOAD_STALLED")
+    assert finding.first_seen_sim_ms == at(400)
+    assert finding.detected_sim_ms == at(520)
+    assert finding.policy_hash == load_policy_v1().policy_hash
+    assert finding.threshold == finding_at(case("actual_stall"), "DOWNLOAD_STALLED").threshold
 
 
 def test_stale_display_b_gap_480_qualifies_485_opens_515_resolves_695():
