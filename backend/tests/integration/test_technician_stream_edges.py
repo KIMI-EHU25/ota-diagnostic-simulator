@@ -409,7 +409,7 @@ def test_stream_does_not_resync_when_only_the_shared_view_lags(
         state = viewer.wait_until(lambda b: b.get("event") == "state", timeout=15.0)
         seen = contract.Snapshot.model_validate(json.loads(state["data"])).last_event_id
 
-        # Hold the shared reader in its snapshot read. Ticks still write events,
+        # Hold the shared reader in its snapshot read. The runner still writes events,
         # so the database head moves on while the shared view stays behind.
         with _TableLock(db_urls.owner_dsn, "observed.diagnostic_policies"):
             _wait_for(
@@ -417,9 +417,14 @@ def test_stream_does_not_resync_when_only_the_shared_view_lags(
                 timeout=10.0,
                 what="the shared reader to wait on the policy lock",
             )
-            time.sleep(0.35)
+            # The waiting reader cannot know more than this. The change of speed writes
+            # the next event at once: the reader gives up after 4 s, and a busy computer
+            # may need longer than that for the ticks up to the next report.
+            behind = _session_head(api_client, session_id)
+            changed = api_client.patch(f"/sessions/{session_id}/speed", json={"speed": 5})
+            assert changed.status_code == 200, changed.text[:300]
             cursor = _session_head(api_client, session_id)
-            assert cursor > seen
+            assert cursor > behind >= seen
 
             reader = _StreamThread(api_server, session_id, after=cursor)
             reader.start()
