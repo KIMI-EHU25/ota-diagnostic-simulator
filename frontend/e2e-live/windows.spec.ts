@@ -21,7 +21,7 @@ import { RECORD_EVENTS, Tabs } from './support/tabs';
 const ELSEWHERE = 'The live connection is in another window. Values here are not current.';
 const TABLE = `document.querySelectorAll('th.vehicle-head').length === 3`;
 
-test.afterEach(cancelAll);
+test.afterEach(() => cancelAll());
 
 /**
  * The streams that are open in all windows of one browser.  The pages tell the time of each

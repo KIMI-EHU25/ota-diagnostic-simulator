@@ -13,13 +13,15 @@ const FLAGS = process.env.FLAGS!;
 export const VIRTUAL_TIME = 60_000;
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-export async function cancelAll(): Promise<void> {
+/** Ends what a test left running, except these sessions. */
+export async function cancelAll(except: readonly string[] = []): Promise<void> {
   const ctx = await request.newContext({ baseURL: API });
   try {
     for (let attempt = 0; attempt < 20; attempt += 1) {
       const listed = await (await ctx.get(`${API}/sessions?limit=200`)).json();
       const active = (listed.items ?? []).filter(
-        (item: { runner_state: string }) => !['FINISHED', 'CANCELLED'].includes(item.runner_state),
+        (item: { id: string; runner_state: string }) =>
+          !['FINISHED', 'CANCELLED'].includes(item.runner_state) && !except.includes(item.id),
       );
       if (active.length === 0) return;
       for (const item of active) {

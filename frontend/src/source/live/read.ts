@@ -429,6 +429,7 @@ export function readLiveVehicle(snapshot: LiveSnapshot, client: LiveClient): Liv
     result,
     findings,
     observed_outcome: observed,
+    beginning_left_out: client.beginningLeftOut,
     result_missing:
       raw.diagnosis_missing === null || raw.diagnosis_missing === undefined
         ? null

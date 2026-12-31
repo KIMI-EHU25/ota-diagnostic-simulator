@@ -15,7 +15,7 @@ import {
   startRun,
 } from './support/live';
 
-test.afterEach(cancelAll);
+test.afterEach(() => cancelAll());
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
 const link = (page: Page) => page.locator('.link-state');

@@ -4,7 +4,7 @@
  */
 
 import type { ReactNode } from 'react';
-import type { FindingView, VehicleAtPosition } from '@/contracts';
+import type { ComparedValues, FindingView, VehicleAtPosition } from '@/contracts';
 import type { Assessment } from '@/diagnosis';
 import { checkObservedText, checkResultWord, checkTitle, titleForFinding } from '@/diagnosis';
 import { comparedEntries, formatAt, humanizeIdentifier } from '@/format';
@@ -15,7 +15,7 @@ export interface VehicleEntry {
   assessment: Assessment;
 }
 
-const PHASE_WORDS: Record<string, string> = {
+export const PHASE_WORDS: Record<string, string> = {
   FINDING_OPENED: 'Opened',
   FINDING_SUSPENDED: 'Suspended',
   FINDING_RESUMED: 'Resumed',
@@ -23,7 +23,7 @@ const PHASE_WORDS: Record<string, string> = {
   FINDING_ENDED_UNRESOLVED: 'Ended unresolved',
 };
 
-export function evidenceList(finding: FindingView, t0: number): ReactNode {
+export function evidenceList(finding: { compared_values: ComparedValues }, t0: number): ReactNode {
   const entries = comparedEntries(finding.compared_values, t0);
   if (entries.length === 0) return <span className="muted">No compared values reported.</span>;
   return (

@@ -183,3 +183,217 @@
     grid-row: auto;
   }
 }
+
+/* Four charts with one cursor. */
+.readout {
+  position: sticky;
+  top: 74px;
+  z-index: 5;
+  background: var(--sunk);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 8px 12px;
+}
+
+.readout dl {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 4px 14px;
+  margin-top: 6px;
+}
+
+.readout dt {
+  font-size: 12.5px;
+  color: var(--ink2);
+}
+
+.readout dd {
+  font-weight: 600;
+}
+
+.chart-area {
+  cursor: crosshair;
+  margin: 10px 0;
+  touch-action: pan-y;
+}
+
+.chart-area figcaption {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 14px;
+  font-size: 13px;
+  margin-top: 6px;
+}
+
+.chart-area svg {
+  display: block;
+  max-width: 100%;
+}
+
+.chart-area .grid {
+  stroke: var(--line);
+}
+
+.chart-area .tick {
+  fill: var(--ink2);
+  font-size: 11.5px;
+}
+
+.chart-area polyline {
+  fill: none;
+  stroke: var(--received);
+  stroke-width: 2;
+  stroke-linejoin: round;
+}
+
+.chart-area .curve circle {
+  fill: var(--received);
+}
+
+.chart-area .curve-received polyline {
+  stroke-width: 4.5;
+}
+
+.chart-area .curve-displayed polyline {
+  stroke: var(--owner);
+  stroke-width: 1.6;
+}
+
+.chart-area .curve-displayed circle {
+  fill: var(--owner);
+}
+
+.chart-area .silent {
+  fill: var(--hatch);
+}
+
+.chart-area .evidence-mark line {
+  stroke: var(--med);
+  stroke-dasharray: 2 3;
+}
+
+.chart-area .evidence-mark circle {
+  fill: none;
+  stroke: var(--med);
+  stroke-width: 1.6;
+}
+
+.chart-area .cursor line {
+  stroke: var(--ink);
+}
+
+.chart-area .cursor circle {
+  fill: var(--panel);
+  stroke: var(--ink);
+  stroke-width: 2;
+}
+
+.table-scroll {
+  max-height: 420px;
+  overflow: auto;
+  margin-top: 8px;
+}
+
+.table-scroll table {
+  border-collapse: collapse;
+  width: 100%;
+}
+
+.table-scroll th,
+.table-scroll td {
+  border-bottom: 1px solid var(--line);
+  font-weight: 400;
+  padding: 4px 10px 4px 0;
+  text-align: left;
+  vertical-align: top;
+}
+
+.table-scroll thead th {
+  background: var(--panel);
+  font-weight: 600;
+  position: sticky;
+  top: 0;
+}
+
+.table-scroll .between td {
+  color: var(--ink2);
+  font-style: italic;
+}
+
+.point-table {
+  margin-top: 8px;
+}
+
+/* Findings and the log. */
+.finding {
+  border-top: 1px solid var(--line);
+  padding: 10px 0;
+}
+
+.finding h3 {
+  font-size: 15px;
+}
+
+.finding h4 {
+  font-size: 13px;
+  font-weight: 600;
+  margin: 12px 0 4px;
+}
+
+.finding-toggle {
+  background: none;
+  border: 0;
+  cursor: pointer;
+  font-weight: 600;
+  padding: 2px 4px 2px 0;
+  text-align: left;
+}
+
+.finding-body {
+  padding: 6px 0 0 18px;
+}
+
+.finding-reports,
+.finding-history {
+  padding-left: 1.3em;
+}
+
+.finding-history > li + li {
+  margin-top: 10px;
+}
+
+.log-filter {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  margin-bottom: 8px;
+}
+
+.log-filter input,
+.log-filter select {
+  background: var(--sunk);
+  border: 1px solid var(--edge);
+  border-radius: 4px;
+  font: inherit;
+  padding: 3px 6px;
+}
+
+.log-filter input {
+  color: inherit;
+  width: 6.5em;
+}
+
+@media (max-width: 760px) {
+  .readout {
+    top: 96px;
+  }
+
+  .readout dl {
+    grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+  }
+
+  .finding-body {
+    padding-left: 4px;
+  }
+}

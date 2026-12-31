@@ -197,6 +197,8 @@ export interface VehicleAtPosition {
   result: DiagnosticResultView | null;
   findings: readonly FindingView[];
   observed_outcome: ObservedOutcome | null;
+  /** True when the page keeps only the newest reports and the beginning is not among them. */
+  beginning_left_out?: boolean;
   /** Why there is no present result; only a source that can say it sets this. */
   result_missing?: ResultMissing | null;
 }

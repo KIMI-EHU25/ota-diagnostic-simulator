@@ -54,6 +54,19 @@ function sourceFor(state: SourceState): ComparisonSource {
   };
 }
 
+describe('a long run', () => {
+  it('says under the chart that its beginning is missing, and only there', () => {
+    const { vehicles } = stateWith();
+    const long = vehicles.map((one, index) => ({ ...one, beginning_left_out: index === 1 }));
+    const html = renderToStaticMarkup(
+      <ComparisonPage source={sourceFor(stateWith({ vehicles: long }))} />,
+    );
+    expect(html.match(/the beginning is missing/g)).toHaveLength(1);
+    const cell = `data-row="trace" data-vehicle="${long[1].vehicle.synthetic_code}"`;
+    expect(html.split(cell)[1].split('</td>')[0]).toContain('the beginning is missing');
+  });
+});
+
 describe('a source that is not the recording uses its own words', () => {
   it('live mark, notice, loading, error and empty words come from the source', () => {
     const loading = renderToStaticMarkup(

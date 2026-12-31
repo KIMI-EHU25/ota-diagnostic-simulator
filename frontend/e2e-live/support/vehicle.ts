@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import type { Page } from '@playwright/test';
 import { API, LIVE } from './live';
 
@@ -26,8 +27,19 @@ const post = async (path: string, body?: unknown): Promise<{ id: string }> => {
 };
 let made = 0;
 
+/** Changes what the simulation of a session does, in the database of this test. */
+function configure(id: string, change: Record<string, unknown>): void {
+  const url = process.env.OTA_MIGRATION_DATABASE_URL!.replace('+asyncpg', '');
+  const sql = `UPDATE private.simulation_configs SET config = config || '${JSON.stringify(change)}'::jsonb WHERE session_id = '${id}'`;
+  execFileSync('psql', [url, '-XAtq', '-v', 'ON_ERROR_STOP=1', '-c', sql]);
+}
+
 /** A session of its own, made and started through the API and not by a page. */
-export async function newSession(scenario: string, speed: number | 'instant'): Promise<string> {
+export async function newSession(
+  scenario: string,
+  speed: number | 'instant',
+  change?: Record<string, unknown>,
+): Promise<string> {
   const listed = (await (await fetch(`${API}/scenarios?limit=50`)).json()) as {
     items: { id: string; slug: string }[];
   };
@@ -44,6 +56,7 @@ export async function newSession(scenario: string, speed: number | 'instant'): P
     seed: 42,
     speed,
   });
+  if (change !== undefined) configure(session.id, change);
   await post(`/sessions/${session.id}/start`);
   return session.id;
 }
@@ -61,3 +74,34 @@ export function requestsOf(page: Page): string[] {
 }
 
 export const fact = (page: Page, name: string) => page.locator(`[data-fact="${name}"]`);
+
+/** The five values under the cursor, and the second they belong to. */
+export const readout = (page: Page) =>
+  page.evaluate(() => {
+    const at = document.querySelector('.readout b')!.textContent!;
+    const values = [...document.querySelectorAll<HTMLElement>('.readout [data-value]')].map(
+      (one) => [one.dataset.value!, one.querySelector('dd')!.textContent!] as const,
+    );
+    const note = document.querySelector('.readout .sub')!.textContent!;
+    return { at, note, values: Object.fromEntries(values) as Record<string, string> };
+  });
+
+/** What is drawn: the places of each curve, counted in the page itself. */
+export const drawn = (page: Page) =>
+  page.evaluate(() => {
+    const curves: Record<string, number> = {};
+    for (const curve of document.querySelectorAll<HTMLElement>('[data-curve]'))
+      curves[curve.dataset.curve!] =
+        curve.querySelectorAll('circle').length +
+        [...curve.querySelectorAll('polyline')].reduce(
+          (sum, line) => sum + line.getAttribute('points')!.split(' ').length,
+          0,
+        );
+    return {
+      curves,
+      marks: [...document.querySelectorAll('[data-chart]')].map((chart) =>
+        [...chart.querySelectorAll<HTMLElement>('[data-mark]')].map((m) => Number(m.dataset.mark)),
+      ),
+      lines: document.querySelectorAll('.log tbody tr').length,
+    };
+  });

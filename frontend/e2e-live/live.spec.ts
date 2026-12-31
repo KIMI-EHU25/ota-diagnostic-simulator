@@ -16,7 +16,7 @@ import {
   storedOf,
 } from './support/live';
 
-test.afterEach(cancelAll);
+test.afterEach(() => cancelAll());
 
 function requests(page: Page): string[] {
   const log: string[] = [];

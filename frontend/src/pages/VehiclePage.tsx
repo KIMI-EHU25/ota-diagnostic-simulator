@@ -1,9 +1,12 @@
-import { useMemo, useSyncExternalStore, type ReactNode } from 'react';
+import { useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
 import type { ComparisonSource } from '@/source';
 import { ASSESSMENT_WORDS, runWords } from '@/diagnosis/detail';
 import type { FindingView } from '@/contracts';
 import { NO_CAUSE_NOTE, assessVehicle, nextCheckText, titleForFinding } from '@/diagnosis';
 import { checksCell, conclusionCell, notKnownReason } from '@/components/Conclusion';
+import { EventLog } from '@/components/EventLog';
+import { FindingPanel } from '@/components/FindingPanel';
+import { HistoryCharts } from '@/components/HistoryCharts';
 import { PolicyPanel } from '@/components/PolicyPanel';
 import { StageList, VehicleFacts } from '@/components/VehicleFacts';
 import { formatAt, formatClock } from '@/format';
@@ -38,6 +41,20 @@ export function VehiclePage({ source, back }: { source: ComparisonSource; back: 
         : assessVehicle(vehicle, detail.evaluated_sim_ms, t0),
     [vehicle, detail, t0],
   );
+  const [opened, setOpened] = useState<ReadonlySet<string>>(new Set());
+  const findings = vehicle?.findings;
+  const evidence = detail?.history.evidence;
+  /** The reports of all opened findings, now and in their history, for the charts. */
+  const marks = useMemo(() => {
+    const numbers = (findings ?? [])
+      .filter((one) => opened.has(one.occurrence_id))
+      .flatMap((one) => [one, ...one.evidence_history])
+      .flatMap((one) => one.sample_refs);
+    return [...new Set(numbers)]
+      .sort((a, b) => a - b)
+      .map((number) => evidence?.get(number))
+      .filter((report) => report !== undefined);
+  }, [findings, evidence, opened]);
   const linkWord = {
     none: null,
     live: words.linkLive,
@@ -162,6 +179,34 @@ export function VehiclePage({ source, back }: { source: ComparisonSource; back: 
                 <p className="sub">From the diagnostic policy. It is a check, not a repair.</p>
               </section>
             </div>
+            <section className="panel" aria-labelledby="findings-heading">
+              <h2 id="findings-heading">Findings and their evidence</h2>
+              {vehicle.findings.length === 0 && (
+                <p>The engine has found nothing so far that a rule describes.</p>
+              )}
+              {vehicle.findings.map((finding) => (
+                <FindingPanel
+                  key={finding.occurrence_id}
+                  finding={finding}
+                  open={opened.has(finding.occurrence_id)}
+                  onToggle={() => setOpened(toggled(opened, finding.occurrence_id))}
+                  evidence={detail.history.evidence}
+                  evidenceState={detail.evidence_state}
+                  ageMs={assessment.ageMs}
+                  t0SimMs={t0}
+                />
+              ))}
+            </section>
+            <section className="panel" aria-labelledby="charts-heading">
+              <h2 id="charts-heading">Reports over virtual time</h2>
+              <HistoryCharts
+                history={detail.history}
+                marks={marks}
+                nowSimMs={detail.evaluated_sim_ms}
+                silent={detail.evidence_state === 'STALE' || detail.evidence_state === 'ENDED'}
+                t0SimMs={t0}
+              />
+            </section>
             <section className="panel" aria-labelledby="stages-heading">
               <h2 id="stages-heading">Reported stages so far</h2>
               <StageList
@@ -169,6 +214,10 @@ export function VehiclePage({ source, back }: { source: ComparisonSource; back: 
                 complete={detail.history.read >= detail.history.events}
                 t0SimMs={t0}
               />
+            </section>
+            <section className="panel" aria-labelledby="log-heading">
+              <h2 id="log-heading">Event log</h2>
+              <EventLog history={detail.history} findings={vehicle.findings} t0SimMs={t0} />
             </section>
             <section className="panel" aria-labelledby="policy-heading">
               <h2 id="policy-heading">Diagnostic policy of this session</h2>
@@ -179,6 +228,12 @@ export function VehiclePage({ source, back }: { source: ComparisonSource; back: 
       </main>
     </div>
   );
+}
+
+function toggled(opened: ReadonlySet<string>, id: string): ReadonlySet<string> {
+  const next = new Set(opened);
+  if (!next.delete(id)) next.add(id);
+  return next;
 }
 
 function NotKnown({

@@ -137,6 +137,14 @@ const VALUE_LABELS: Record<string, string> = {
   sample_count: 'Samples',
   window_ms: 'Window',
   retries: 'Retries',
+  mean_mbps: 'Mean rate',
+  retries_in_window: 'Retries in the window',
+  threshold_gt: 'Allowed at most',
+  window_end_report_sim_ms: 'Window ends with the report at',
+  fresh_reports: 'Fresh reports in a row',
+  spacing_ms: 'Time between them',
+  terminal_stage: 'Final stage',
+  failure_code: 'Failure code',
 };
 
 export function comparedValueLabel(key: string): string {
@@ -152,7 +160,8 @@ export function formatComparedValue(key: string, value: JsonScalar, t0SimMs: num
   if (parsed !== null && /^[+-]?\d+(\.\d+)?$/.test(value)) {
     return formatComparedNumber(key, parsed, t0SimMs);
   }
-  if (key === 'last_reported_stage' || key === 'stage') return formatStage(value);
+  if (key === 'last_reported_stage' || key === 'stage' || key === 'terminal_stage')
+    return formatStage(value);
   if (key === 'last_report_sim_ms' || key === 'sim_ms') return formatAt(parsed ?? 0, t0SimMs);
   return value;
 }
@@ -160,10 +169,10 @@ export function formatComparedValue(key: string, value: JsonScalar, t0SimMs: num
 function formatComparedNumber(key: string, value: number, t0SimMs: number): string {
   if (key.endsWith('_pct')) return formatPercent(value);
   if (key === 'gap_pp') return `${trimDecimal(value, 3)} percentage points`;
-  if (key === 'throughput_mbps') return `${trimDecimal(value, 3)} Mbps`;
+  if (key.endsWith('_mbps')) return `${trimDecimal(value, 3)} Mbps`;
   if (key === 'retained_bytes') return `${formatMB(value)} MB`;
   if (key.endsWith('_ms')) {
-    if (key === 'last_report_sim_ms' || key === 'sim_ms') return formatAt(value, t0SimMs);
+    if (key === 'sim_ms' || key.endsWith('_sim_ms')) return formatAt(value, t0SimMs);
     return formatSecondsValue(value);
   }
   return trimDecimal(value, 3);

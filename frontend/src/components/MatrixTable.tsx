@@ -444,14 +444,22 @@ export function MatrixTable({
         return currentSimMs === null ? (
           <span className="muted">{words.noReport}</span>
         ) : (
-          <TraceChart
-            reports={entry.vehicle.reports}
-            unknown={entry.assessment.unknown}
-            currentSimMs={currentSimMs}
-            axisMaxMs={axisMaxMs}
-            t0SimMs={t0SimMs}
-            vehicleLabel={entry.vehicle.vehicle.synthetic_code}
-          />
+          <>
+            <TraceChart
+              reports={entry.vehicle.reports}
+              unknown={entry.assessment.unknown}
+              currentSimMs={currentSimMs}
+              axisMaxMs={axisMaxMs}
+              t0SimMs={t0SimMs}
+              vehicleLabel={entry.vehicle.vehicle.synthetic_code}
+            />
+            {entry.vehicle.beginning_left_out === true && (
+              <small className="trace-limit">
+                Only the newest reports are kept here, the beginning is missing. The page of the
+                vehicle in detail reads all of them.
+              </small>
+            )}
+          </>
         );
       },
     },

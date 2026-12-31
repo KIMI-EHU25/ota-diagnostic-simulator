@@ -46,6 +46,8 @@ export class LiveClient {
   samples: LiveSample[] = [];
   log: LogEntry[] = [];
   hole: readonly [number, number] | null = null;
+  /** Reports of the beginning are not here: passed over, or given up for newer ones. */
+  beginningLeftOut = false;
   stale = false;
   over = false;
   done = false;
@@ -125,6 +127,7 @@ export class LiveClient {
       return false;
     }
     if (this.history === null && this.S - this.p > LIMITS.points) {
+      this.beginningLeftOut = true;
       this.hole = [this.hole === null ? this.p : this.hole[0], this.S - LIMITS.points];
       this.chart = [];
       this.samples = [];
@@ -160,6 +163,7 @@ export class LiveClient {
       this.samples.push(sample);
       if (this.chart.length > LIMITS.points)
         this.chart.splice(0, this.chart.length - LIMITS.points);
+      if (this.samples.length > LIMITS.points) this.beginningLeftOut = true;
       if (this.samples.length > LIMITS.points)
         this.samples.splice(0, this.samples.length - LIMITS.points);
     }
