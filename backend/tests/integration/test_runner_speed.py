@@ -1399,7 +1399,7 @@ def test_instant_controls_work_between_ticks_with_ten_running_sessions(
 
 
 def test_speed_change_resets_achieved_and_the_next_tick_uses_the_new_interval(
-    speed_urls: DatabaseUrls,
+    speed_urls: DatabaseUrls, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """60x -> 1x -> 60x on a 16-tick healthy session; achieved reflects the new speed.
 
@@ -1459,16 +1459,21 @@ def test_speed_change_resets_achieved_and_the_next_tick_uses_the_new_interval(
                 assert clock.sleeps == sleeps_before
                 assert (await _runner_rows(owner, [changed_id]))[changed_id] == row
 
-                # 60x -> 1x: reset achieved, next tick one NEW interval later.
+                # 60x -> 1x: reset achieved, next tick one NEW interval later.  The sweep
+                # waits meanwhile, or it would hide a speed change that starts no task.
+                monkeypatch.setattr(runner_service, "TASK_SWEEP_INTERVAL_SECONDS", float("inf"))
                 changed_at_clock = clock.monotonic()
                 to_slow = await supervisor.set_speed(changed_id, 1)
                 assert to_slow.state is RunnerStatus.RUNNING
                 assert to_slow.speed == 1
                 assert to_slow.sim_ms == 3 * TICK_MS
                 assert supervisor.achieved_speed(changed_id) is None
+                # The command waits 0.25 s for the old task; it may take longer to end.
+                await _wait_until(task_before.done, timeout=20.0, what="the old task to end")
+                await _wait_for_parked(
+                    clock, supervisor, [changed_id], timeout=20.0, all_running=True
+                )
                 assert supervisor._tasks[changed_id] is not task_before
-                assert task_before.done()
-                await _wait_for_parked(clock, supervisor, [changed_id], timeout=20.0)
                 assert _next_deadline(clock) == pytest.approx(changed_at_clock + 1.0, abs=1e-9)
                 assert clock.sleeps[-1] == pytest.approx(1.0, abs=1e-9)
                 events = (await all_session_rows(owner, changed_id))["events"]
@@ -1495,7 +1500,10 @@ def test_speed_change_resets_achieved_and_the_next_tick_uses_the_new_interval(
                 assert back.speed == 60
                 assert back.sim_ms == row["sim_ms"]
                 assert supervisor.achieved_speed(changed_id) is None
-                await _wait_for_parked(clock, supervisor, [changed_id], timeout=20.0)
+                await _wait_for_parked(
+                    clock, supervisor, [changed_id], timeout=20.0, all_running=True
+                )
+                monkeypatch.undo()
                 assert _next_deadline(clock) == pytest.approx(back_at_clock + 1.0 / 60, abs=1e-9)
                 assert clock.sleeps[-1] == pytest.approx(1.0 / 60, abs=1e-9)
 
