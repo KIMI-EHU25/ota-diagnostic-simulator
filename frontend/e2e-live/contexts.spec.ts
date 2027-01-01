@@ -75,6 +75,41 @@ test('three documents with one head; / leads to the technician; lab and evaluati
   }
 });
 
+test('leaving while a comparison is being made: its late answer does not take the page back', async ({
+  browser,
+}) => {
+  const page = await browser.newPage();
+  const sent: string[] = [];
+  page.on('request', (one) => {
+    if (one.method() !== 'GET') sent.push(new URL(one.url()).pathname);
+  });
+  for (const [name, search] of [
+    ['History', '?view=history'],
+    ['Overview', ''],
+  ]) {
+    let release = (): void => undefined;
+    const held = new Promise<void>((done) => (release = done));
+    await page.route('**/comparisons/50', async (route) => {
+      await held;
+      await route.continue().catch(() => undefined);
+    });
+    await page.goto(LIVE);
+    await button(page, 'Compare 50% Conditions').click();
+    await expect.poll(() => sent.length).toBe(1);
+    await head(page, name).click();
+    release();
+    await page.waitForTimeout(1_000);
+    expect(new URL(page.url()).search).toBe(search);
+    await expect(head(page, name)).toHaveAttribute('aria-current', 'page');
+    // Nothing is started behind the back of the person, and the next press works.
+    expect(sent.splice(0)).toEqual(['/api/v1/comparisons/50']);
+    await page.unroute('**/comparisons/50');
+  }
+  await startRun(page);
+  await expect(page.locator('th.vehicle-head')).toHaveCount(3);
+  await page.close();
+});
+
 test('the list of requests: each context has its own, and nothing else is allowed', () => {
   const asks = (by: Asked['by'], line: string, comparison: string[] = []) => {
     const [method, path] = line.split(' ');
