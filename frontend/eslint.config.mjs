@@ -12,6 +12,7 @@ const LAYERS = new Set([
   'playback',
   'diagnosis',
   'format',
+  'frame',
   'components',
   'pages',
 ]);
@@ -43,6 +44,10 @@ const LAYER_RULES = {
     forbidNames: ['vehicles', 'scenarios'],
     reason: 'diagnosis must not import source, vehicles, scenarios, playback, components or pages',
   },
+  frame: {
+    forbidLayers: ['contracts', 'source', 'playback', 'diagnosis', 'components', 'pages'],
+    reason: 'frame is shared by all documents and must not know any of them',
+  },
   format: {
     leaf: true,
     reason: 'format is a leaf helper layer and must not import any app layer',
@@ -60,6 +65,19 @@ const LAYER_RULES = {
     reason: 'pages must not import source/recorded, playback or recorded JSON',
   },
 };
+
+/**
+ * Three documents that must not know each other: the technician's, the lab and the evaluation.
+ * What all of them may use knows none of them.  Everything that is not named here is the
+ * technician's.
+ */
+const SHARED = /^(format|frame)(\/|$)|^source\/live\/ask(\.ts)?$|^styles\.css$/;
+
+function contextOf(relativePath) {
+  const [first] = relativePath.split('/');
+  if (first === 'lab' || first === 'evaluation') return first;
+  return SHARED.test(relativePath) ? 'shared' : 'technician';
+}
 
 const toPosix = (value) => value.split(path.sep).join('/');
 
@@ -113,6 +131,10 @@ const architectureRule = {
       boundary: '{{from}} must not import "{{specifier}}": {{reason}}.',
       outside:
         '{{from}} must not import "{{specifier}}": imports must stay inside frontend/src (no engine internals, scripts or public recording files).',
+      context:
+        '{{from}} ({{own}}) must not import "{{specifier}}" ({{other}}): technician, lab and evaluation share only format, frame, styles.css and source/live/ask.ts.',
+      hidden:
+        '{{from}} loads something whose name is not written out: the borders between technician, lab and evaluation cannot be checked.',
       recorded:
         '{{from}} must not import "{{specifier}}": only src/main.tsx and src/source/** may use the recorded source adapter.',
     },
@@ -147,6 +169,16 @@ const architectureRule = {
       }
 
       const target = resolved.rel;
+      const own = contextOf(fromFile);
+      const other = contextOf(target);
+      if (other !== own && other !== 'shared') {
+        context.report({
+          node,
+          messageId: 'context',
+          data: { from: fromFile, specifier, own, other },
+        });
+        return;
+      }
       const segments = target.split('/');
       const targetLayer = layerOf(target);
       const targetStem = path.posix.basename(target).replace(/\.[^.]+$/, '');
@@ -216,7 +248,19 @@ const architectureRule = {
           typeof node.source.quasis[0]?.value.cooked === 'string'
         ) {
           check(node.source, node.source.quasis[0].value.cooked);
+        } else {
+          context.report({ node, messageId: 'hidden', data: { from: fromFile } });
         }
+      },
+      TSImportType(node) {
+        check(node, (node.source ?? node.argument.literal).value);
+      },
+      // `new URL('../lab/x.ts', import.meta.url)` and `import.meta.glob` load files as well.
+      MetaProperty(node) {
+        const { parent } = node;
+        if (parent.type !== 'MemberExpression') return;
+        if (parent.property.name === 'env') return;
+        context.report({ node, messageId: 'hidden', data: { from: fromFile } });
       },
     };
   },
