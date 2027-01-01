@@ -87,6 +87,10 @@ erDiagram
   index on `(session_id, code, scope) WHERE status IN ('OPEN','SUSPENDED')` enforces at most
   one active occurrence. `sample_refs`, `compared_values` and `evidence_history` are jsonb;
   status/resolution, timestamps and serialized arrays/objects are checked.
+  A session of an older release keeps its stored entries as they are, also after an update.
+  Its open finding gets reports by the present choice (see
+  [diagnostic-policy.md](diagnostic-policy.md#the-reports-that-a-finding-names)) with the next
+  second that supports it; the entries in its `evidence_history` stay.
 - `private.scenario_presets`: `id uuid` PK, unique `(slug, version)`, `title`, `config
   jsonb`; seed inserts five version-1 presets named after the core cases.
 - `private.simulation_configs`: `session_id` PK/FK, `scenario_preset_id` FK, `seed bigint`,

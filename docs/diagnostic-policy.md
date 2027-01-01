@@ -274,6 +274,43 @@ status; policy version and hash; a concrete suggested next check; and a bounded 
 statement. Compared values use strings for non-integer decimals and contain no fabricated
 confidence or percent score.
 
+### The reports that a finding names
+
+`sample_refs` names at most `evidence_sample_limit` (16) delivered reports. They are chosen so
+that a reader can work the rule out again from them and the time of the entry, without any other
+report. This holds for the opening, for going on after a suspension, for the recovery, and for the
+present support of an open finding:
+
+| Rule | Always among the named reports |
+|---|---|
+| DOWNLOAD_STALLED | the last report before the bytes stood still (the baseline), the first with the same bytes, the newest |
+| NETWORK_THROUGHPUT_LOW | reports one complete window apart, from the newest back to the baseline of the first window, so that every moment of the required time lies in a shown window |
+| PROGRESS_REPORTING_MISMATCH | the report before the gap, the first with it, the newest; the bytes grow from each to the next |
+| EXCESSIVE_RETRIES | the report before the first counted retry and the reports in which the counter rose, as many as fit; where a counter falls, single steps |
+| TELEMETRY_STALE | the last accepted report; for the recovery the consecutive heartbeats that ended the silence |
+| VERIFICATION_FAILED, and every end by a final report | that report |
+| recoveries | the time without the condition from its first to its newest report; for retries also two reports that show new bytes |
+
+What room is left goes to other reports, spread over the time between. Four rules limit the choice:
+
+- Nothing from before the last recovery of the same rule, except the report that was in force at
+  that moment; nothing from behind a break that ends the window of the rule; nothing later than
+  the entry.
+- A baseline that was not delivered is not replaced by another report. The finding then stands on
+  what there is.
+- Where a window has more reports than are named, `compared_values` says so with three entries:
+  `reports_in_window`, `first_report_sim_ms` and `last_report_sim_ms`. Without them every report
+  of the window is named.
+- After an interruption of a condition the present support shows only the time since then. The
+  reports of the opening stay in the history.
+
+For a slow download the bytes also have to rise in every interval of a window. Sixteen reports
+cannot show that for more intervals than they have; all delivered reports of the session can.
+
+The choice changes no time, value or conclusion. Up to v0.2.0-beta.2 the first and the last eight
+reports of the whole unbroken download were named, and for retries only the newest one. Those
+were often not enough, and entries of that time stay as they are.
+
 Returned results are read-only snapshots. `compared_values` on findings, evidence history and
 events is a read-only dict (`FrozenValues`): assignment, deletion, `update`, `pop`, `clear`,
 `setdefault` and `|=` raise `TypeError`, including after `model_copy`, `copy.deepcopy` and
