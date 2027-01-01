@@ -53,6 +53,8 @@ COMPARED_VALUE_KEYS = {
     "terminal_stage",
     "throughput_mbps",
     "unchanged_elapsed_ms",
+    "reports_in_window",
+    "first_report_sim_ms",
 }
 
 # Case names, case labels and private simulator / runner vocabulary. Matching is done by name
@@ -580,7 +582,11 @@ def test_part_two_holds_only_later_data_and_the_observed_end(recording: dict[str
         if path == ("t0_sim_ms",):
             assert value == T0_SIM_MS
         elif path[-1] == "last_report_sim_ms":
-            assert value == T0_SIM_MS + 400_000
+            # Also the newest report of a selection, which is never an older one.
+            assert value == T0_SIM_MS + 400_000 or value > split_sim_ms
+        elif path[-1] == "first_report_sim_ms":
+            # A condition that began before the barrier: the baselines at 395 and 480 s.
+            assert value in (T0_SIM_MS + 395_000, T0_SIM_MS + 480_000)
         else:
             assert value > split_sim_ms, path
 

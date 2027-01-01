@@ -197,7 +197,13 @@ def test_suspended_retry_finding_reports_window_count_at_suspension():
     suspended = [event for event in result.events if event.code == RETRIES][-1]
     finding = result.finding(RETRIES)
     assert finding is not None
-    expected = {"retries_in_window": 2, "window_ms": 600_000, "threshold_gt": 5}
+    # The count is that of the suspension; the named reports, and how many there were, are
+    # those of the last support.
+    expected = {"retries_in_window": 2, "window_ms": 600_000, "threshold_gt": 5} | {
+        "reports_in_window": 121,
+        "first_report_sim_ms": 0,
+        "last_report_sim_ms": 600_000,
+    }
     assert suspended.event_type.value == "FINDING_SUSPENDED"
     assert suspended.sim_ms == 620_000
     assert suspended.evidence.compared_values == expected

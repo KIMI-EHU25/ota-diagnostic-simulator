@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+import pathlib
 from collections.abc import Iterator
 from uuid import uuid4
 
 import asyncpg
+import httpx
 import pytest
 
+from ota_sim.composition.headless import HeadlessRunner
+from ota_sim.diagnostics.policy import load_default_policy
 from ota_sim.persistence.pools import ApplicationPool
 from ota_sim.runner.store import (
     StateUnreadable,
@@ -17,6 +21,7 @@ from ota_sim.runner.store import (
     load_runtime,
     start_session_transaction,
 )
+from ota_sim.simulation.scenarios import core_config
 
 from . import support
 from .support import DatabaseUrls
@@ -203,3 +208,39 @@ def test_version_1_checkpoints_resume_through_the_database(
             )
 
     asyncio.run(scenario())
+
+
+def test_a_server_killed_inside_the_window_of_a_stall_names_the_same_reports(
+    checkpoint_urls: DatabaseUrls, tmp_path: pathlib.Path
+) -> None:
+    server = support.start_api_server(checkpoint_urls, tmp_path / "killed.log")
+
+    try:
+        with httpx.Client(base_url=server.api_url, timeout=30.0) as client:
+            # The bytes stand still from 440 s of the session on; the stall opens at 560 s.
+            # A busy computer can look too late, then another session begins.
+            for _ in range(8):
+                session_id = support.start_scenario(client, "actual_stall", speed=60)
+                support.wait_for_sim_ms(client, session_id, 460_000)
+                with support.SecondsByHand(checkpoint_urls, session_id):
+                    # It stands still while its time is read and the server is killed.
+                    if client.get(f"/sessions/{session_id}").json()["sim_ms"] < 560_000:
+                        assert server.process is not None
+                        server.process.kill()
+                        server.process.wait(timeout=10.0)
+                        break
+                assert client.post(f"/sessions/{session_id}/cancel").status_code == 200
+        server.stop()
+        server = support.start_api_server(checkpoint_urls, tmp_path / "again.log")
+        with httpx.Client(base_url=server.api_url, timeout=30.0) as client:
+            stopped = client.get(f"/sessions/{session_id}").json()
+            assert stopped["runner_state"] == "RESTART_PAUSED"
+            assert 460_000 <= stopped["sim_ms"] < 560_000
+            support.finish_at_once(client, session_id)
+    finally:
+        server.stop()
+    finding, _ = support.stored_evidence(checkpoint_urls, session_id)
+    whole = HeadlessRunner(core_config("actual_stall"), policy=load_default_policy()).run()
+    (expected,) = whole.diagnostics.findings
+    assert finding["evidence_history"] == expected.model_dump(mode="json")["evidence_history"]
+    assert len(finding["evidence_history"][0]["sample_refs"]) == 16

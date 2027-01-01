@@ -338,11 +338,13 @@ Compared = dict[
         "displayed_progress_pct",
         "expected_heartbeat_ms",
         "failure_code",
+        "first_report_sim_ms",
         "fresh_reports",
         "gap_pp",
         "last_report_sim_ms",
         "last_reported_stage",
         "mean_mbps",
+        "reports_in_window",
         "retained_bytes",
         "retained_progress_pct",
         "retries_in_window",
@@ -369,6 +371,10 @@ def compared_ok(v: dict, now: int):
         for k in ("sim_ms", "last_report_sim_ms", "window_end_report_sim_ms")
     ):
         raise ValueError("compared values from the future")
+    # A selection of reports is described by its number, its begin and its end together.
+    n, a, b = (v.get(k) for k in ("reports_in_window", "first_report_sim_ms", "last_report_sim_ms"))
+    if (n is None) != (a is None) or (n is not None and (b is None or n < 2 or a > b)):
+        raise ValueError("a selection of reports without its whole window")
     if (v.get("failure_code") is not None and v["failure_code"] not in FailureCode.__args__) or any(
         v.get(k) is not None and v[k] not in Stage.__args__
         for k in ("stage", "last_reported_stage", "terminal_stage")

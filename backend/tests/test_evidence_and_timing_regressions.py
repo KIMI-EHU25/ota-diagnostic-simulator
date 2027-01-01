@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import itertools
 from decimal import Decimal
 
 import pytest
 from pydantic import ValidationError
 
+from ota_sim.api.contract_models import compared_ok
 from ota_sim.composition.headless import HeadlessRunner
-from ota_sim.diagnostics.contracts import FindingStatus
-from ota_sim.diagnostics.engine import evaluate
-from ota_sim.diagnostics.policy import load_policy_v1
+from ota_sim.diagnostics.contracts import DiagnosticResult, Finding, FindingStatus
+from ota_sim.diagnostics.engine import DiagnosticEngine, evaluate, normalize_result
+from ota_sim.diagnostics.policy import load_policy_v1, load_policy_v1_1
 from ota_sim.observation.contracts import ObservedSnapshot, OtaStage
 from ota_sim.simulation.config import (
     CheckpointLoss,
@@ -23,6 +25,8 @@ from ota_sim.simulation.config import (
 from ota_sim.simulation.edges import InvalidTransition
 from ota_sim.simulation.engine import SimulationEngine
 from ota_sim.simulation.scenarios import core_config
+from tests.evidence_checker import follows, in_place, present_problems, problems
+from tests.evidence_runs import conclusions, digest, random_config, random_stream
 from tests.helpers import snap
 from tests.test_diagnostics_rules import low_series, mismatch_series, stall_series
 
@@ -505,3 +509,333 @@ def test_terminal_report_flag_must_match_reported_stage():
     ).model_dump()
     with pytest.raises(ValidationError):
         ObservedSnapshot.model_validate(completed | {"terminal_report": False})
+
+
+# --------------------------------------------------------------------------------------
+# The reports that a finding names are enough to work its rule out again
+# --------------------------------------------------------------------------------------
+
+P = load_policy_v1_1()
+PACKAGE = 10_000_000_000
+FAST, SLOW = 25_000_000, 500_000
+# For each rule: how long after the change the condition begins, and how long it must hold.
+RULES = {
+    "DOWNLOAD_STALLED": (0, 120),
+    "NETWORK_THROUGHPUT_LOW": (30, 60),
+    "PROGRESS_REPORTING_MISMATCH": (205, 30),
+    "EXCESSIVE_RETRIES": (25, 0),
+}
+
+
+def _download(
+    code: str, *times: tuple[int, int], end: int, missing: tuple[int, ...] = ()
+) -> list[ObservedSnapshot]:
+    """A report every 5 s; during each time something is wrong, and one rule sees it."""
+
+    reports, received, shown, retries = [], 0, 0, 0
+    for second in range(0, end + 1, 5):
+        wrong = any(begin < second <= until for begin, until in times)
+        fast = not (wrong and code in ("DOWNLOAD_STALLED", "NETWORK_THROUGHPUT_LOW"))
+        slow = SLOW if code == "NETWORK_THROUGHPUT_LOW" else 0
+        received += 0 if second == 0 else FAST if fast else slow
+        if not (wrong and code == "PROGRESS_REPORTING_MISMATCH"):
+            shown = received
+        # Retries begin with the report at the begin of the time itself.
+        retries += code == "EXCESSIVE_RETRIES" and any(b <= second <= u for b, u in times)
+        if second not in missing:
+            reports.append(
+                snap(
+                    second // 5 + 1,
+                    second * 1000,
+                    retained=received,
+                    package=PACKAGE,
+                    displayed=Decimal(shown) * 100 / PACKAGE,
+                    retries=retries,
+                )
+            )
+    return reports
+
+
+def _only(result: DiagnosticResult, code: str) -> list[Finding]:
+    return [finding for finding in result.findings if finding.code == code]
+
+
+def _seconds(reports: list[ObservedSnapshot], refs: tuple[int, ...]) -> list[int]:
+    return [r.source_sim_ms // 1000 for r in reports if r.source_sequence in refs]
+
+
+@pytest.mark.parametrize("code", RULES)
+def test_a_late_begin_is_shown_by_reports_from_its_own_time(code: str) -> None:
+    after, needed = RULES[code]
+    begin = 1500
+    found = begin + after + needed
+    reports = _download(code, (begin, 2000), end=found)
+    # One second before the time is over nothing is found.
+    assert not evaluate(reports[:-1], P, found * 1000 - 1000).findings
+    result = evaluate(reports, P, found * 1000)
+    (finding,) = result.findings
+    assert (finding.code, finding.detected_sim_ms) == (code, found * 1000)
+    assert problems(result, reports, P) == []
+    named = _seconds(reports, finding.sample_refs)
+    assert len(named) <= 16
+    assert named[-1] == found
+    expected_first = {
+        "DOWNLOAD_STALLED": begin - 5,  # the last report with other bytes
+        "NETWORK_THROUGHPUT_LOW": begin,  # one window before the first slow one ends
+        "PROGRESS_REPORTING_MISMATCH": begin + after - 5,
+        "EXCESSIVE_RETRIES": begin - 5,
+    }
+    assert named[0] == expected_first[code]
+
+
+@pytest.mark.parametrize("code", RULES)
+def test_early_reports_among_the_named_ones_are_noticed(code: str) -> None:
+    after, needed = RULES[code]
+    found = 1500 + after + needed
+    reports = _download(code, (1500, 2000), end=found)
+    (finding,) = evaluate(reports, P, found * 1000).findings
+
+    def verdict(refs: list[int]) -> tuple[bool, list[str]]:
+        named = [r for r in reports if r.source_sequence in refs]
+        entry = (code, "FINDING_OPENED", None)
+        ok, _ = follows(*entry, named, found * 1000, P)
+        return ok, in_place(*entry, refs, finding.compared_values, reports, found * 1000, P, None)
+
+    chosen = list(finding.sample_refs)
+    assert verdict(chosen) == (True, [])
+    # The choice of before: the first and the last eight reports of the whole download.
+    before = [r.source_sequence for r in (*reports[:8], *reports[-8:])]
+    if code == "EXCESSIVE_RETRIES":
+        before = [reports[-1].source_sequence]
+    ok, wrong = verdict(before)
+    assert wrong or not ok
+    assert ok == (code == "PROGRESS_REPORTING_MISMATCH"), "its last eight reports were enough"
+    # One early report instead of one that is needed.
+    assert verdict([1, *chosen[1:]])[1]
+
+
+@pytest.mark.parametrize("code", RULES)
+def test_the_same_again_after_a_recovery_names_nothing_of_the_first_time(code: str) -> None:
+    after, needed = RULES[code]
+    first = (100, 100 + after + needed + 20)
+    again = first[1] + {"EXCESSIVE_RETRIES": 700}.get(code, 200)
+    reports = _download(code, first, (again, again + after + needed + 20), end=1900)
+    result = evaluate(reports, P, 1_900_000)
+    assert problems(result, reports, P) == []
+    one, two = _only(result, code)[:2]
+    assert one.resolved_sim_ms is not None and one.resolved_sim_ms < two.first_seen_sim_ms
+    opened = two.evidence_history[0]
+    assert min(_seconds(reports, opened.sample_refs)) * 1000 >= one.resolved_sim_ms
+    # The recovery itself can be worked out as well, which `problems` has done.
+    assert one.evidence_history[-1].phase.value == "FINDING_RECOVERED"
+
+
+def _rows(received: list[int], retries: list[int], *, missing: int = -1) -> list[ObservedSnapshot]:
+    """A report every 5 s with these bytes, in megabytes, and this retry counter."""
+
+    return [
+        snap(n + 1, n * 5000, retained=mb * 1_000_000, package=PACKAGE, retries=count)
+        for n, (mb, count) in enumerate(zip(received, retries, strict=True))
+        if n != missing
+    ]
+
+
+def test_a_stall_that_begins_with_the_recovery_has_no_baseline_from_before() -> None:
+    # Two increases end the first stall at 135 s, and with that report the next one begins.
+    received = [1] * 26 + [2, 3] + [3] * 30
+    reports = _rows(received, [0] * len(received))
+    result = evaluate(reports, P, 285_000)
+    one, two = result.findings
+    assert (one.resolved_sim_ms, two.first_seen_sim_ms) == (135_000, 135_000)
+    assert _seconds(reports, two.evidence_history[0].sample_refs)[0] == 135
+    assert problems(result, reports, P) == []
+
+
+def test_retries_before_and_after_a_falling_counter_are_all_shown() -> None:
+    retries = [0, 1, 2, 3, 0, 1, 2, 3]
+    reports = _rows([10 * n for n in range(8)], retries)
+    result = evaluate(reports, P, 35_000)
+    (finding,) = result.findings
+    assert finding.compared_values["retries_in_window"] == 6
+    # Without the report at zero between them only five of the six would be seen.
+    assert 20 in _seconds(reports, finding.sample_refs)
+    assert problems(result, reports, P) == []
+
+
+@pytest.mark.parametrize("moved_at", [3, 70])
+def test_the_end_of_many_retries_shows_the_quiet_time_and_the_new_bytes(moved_at: int) -> None:
+    """Bytes come once: between the last retry and a lost report, or late in the quiet."""
+
+    count = 180
+    received = [10 if n < 7 + moved_at else 11 for n in range(count)]
+    retries = [min(n, 6) for n in range(count)]
+    reports = _rows(received, retries, missing=12)
+    result = evaluate(reports, P, (count - 1) * 5000)
+    (finding,) = _only(result, "EXCESSIVE_RETRIES")
+    ended = finding.evidence_history[-1]
+    assert ended.reason == "RETRY_ACTIVITY_QUIET_AND_PROGRESS_RESUMED"
+    # The quiet time begins anew with the report behind the lost one, at 65 s.
+    assert ended.sim_ms == 665_000
+    named = _seconds(reports, ended.sample_refs)
+    assert 65 in named
+    assert {(6 + moved_at) * 5, (7 + moved_at) * 5} <= set(named)
+    assert problems(result, reports, P) == []
+
+
+@pytest.mark.parametrize("code", ["DOWNLOAD_STALLED", "NETWORK_THROUGHPUT_LOW"])
+def test_after_a_lost_report_only_the_time_behind_it_counts(code: str) -> None:
+    after, needed = RULES[code]
+    lost = 1500 + after + needed - 20
+    reports = _download(code, (1500, 1990), end=1950, missing=(lost,))
+    result = evaluate(reports, P, 1_950_000)
+    (finding,) = result.findings
+    assert finding.detected_sim_ms == (lost + 5 + after + needed) * 1000
+    assert problems(result, reports, P) == []
+    assert min(_seconds(reports, finding.evidence_history[0].sample_refs)) == lost + 5
+
+
+def test_a_retry_count_goes_on_across_a_lost_report() -> None:
+    reports = _download("EXCESSIVE_RETRIES", (1500, 1600), end=1525, missing=(1510,))
+    (finding,) = evaluate(reports, P, 1_525_000).findings
+    # The counter rose by two between 1505 and 1515; both reports are named.
+    assert _seconds(reports, finding.sample_refs) == [1495, 1500, 1505, 1515, 1520, 1525]
+
+
+def test_a_missing_baseline_is_not_replaced() -> None:
+    whole = _download("DOWNLOAD_STALLED", (1500, 1900), end=1620)
+    (finding,) = evaluate(whole, P, 1_620_000).findings
+    assert _seconds(whole, finding.sample_refs)[:2] == [1495, 1500]
+    # Without the report before, the window begins with the first of the same bytes.
+    reports = [r for r in whole if r.source_sim_ms != 1_495_000]
+    result = evaluate(reports, P, 1_620_000)
+    (finding,) = result.findings
+    assert (finding.first_seen_sim_ms, finding.detected_sim_ms) == (1_500_000, 1_620_000)
+    assert _seconds(reports, finding.sample_refs)[0] == 1500
+    assert problems(result, reports, P) == []
+
+
+def test_a_selection_says_how_many_reports_there_were_and_from_when_to_when() -> None:
+    reports = _download("DOWNLOAD_STALLED", (1500, 1990), end=1900)
+    result = evaluate(reports, P, 1_620_000)
+    (finding,) = result.findings
+    added = {
+        "reports_in_window": 26,
+        "first_report_sim_ms": 1_495_000,
+        "last_report_sim_ms": 1_620_000,
+    }
+    assert added.items() <= finding.compared_values.items()
+    assert len(finding.sample_refs) == 16
+    # Sixteen of them are spread over the time and not crowded at its ends.
+    named = _seconds(reports, finding.sample_refs)
+    assert max(b - a for a, b in itertools.pairwise(named)) <= 15
+    # Where every report is named there is nothing to say.
+    few = _download("EXCESSIVE_RETRIES", (1500, 1600), end=1525)
+    (finding,) = evaluate(few, P, 1_525_000).findings
+    assert not added.keys() & finding.compared_values.keys()
+
+
+def test_the_answer_names_a_selection_only_with_its_whole_window() -> None:
+    whole = {
+        "reports_in_window": 26,
+        "first_report_sim_ms": 1_495_000,
+        "last_report_sim_ms": 1_620_000,
+    }
+    compared_ok(whole, 1_620_000)
+    # A slow download of an older release names the end of its window and nothing else.
+    compared_ok({"window_end_report_sim_ms": 1_620_000}, 1_620_000)
+    for name in whole:
+        part = {key: value for key, value in whole.items() if key != name}
+        with pytest.raises(ValueError, match="whole window"):
+            compared_ok(part, 1_620_000)
+    with pytest.raises(ValueError, match="whole window"):
+        compared_ok(whole | {"first_report_sim_ms": 1_620_001}, 1_620_001)
+    with pytest.raises(ValueError, match="future"):
+        compared_ok(whole, 1_619_999)
+
+
+@pytest.mark.parametrize("code", RULES)
+def test_a_smaller_limit_keeps_the_reports_that_the_rule_needs(code: str) -> None:
+    after, needed = RULES[code]
+    found = (1500 + after + needed) * 1000
+    reports = _download(code, (1500, 2000), end=found // 1000)
+    small = P.model_copy(update={"evidence_sample_limit": 4})
+    (finding,) = evaluate(reports, small, found).findings
+    named = [r for r in reports if r.source_sequence in finding.sample_refs]
+    assert len(named) <= 4
+    assert follows(code, "FINDING_OPENED", None, named, found, small)[0]
+
+
+@pytest.mark.parametrize("code", RULES)
+def test_a_checkpoint_at_any_second_of_the_window_changes_nothing(code: str) -> None:
+    after, needed = RULES[code]
+    found = 300 + after + needed
+    reports = _download(code, (300, 300 + after + needed + 60), end=found + 100)
+    whole = normalize_result(evaluate(reports, P, (found + 100) * 1000))
+    engine = DiagnosticEngine(P)
+    for second in range(0, found + 101):
+        delivered = [r for r in reports if r.delivered_sim_ms <= second * 1000]
+        result = engine.evaluate(delivered, second * 1000)
+        if second >= 300:
+            # As after a killed server: only what is stored goes on.
+            engine = DiagnosticEngine.restore(
+                P,
+                engine.export_memory().model_dump(mode="json"),
+                delivered,
+                [f.model_dump(mode="json") for f in result.findings],
+                [e.model_dump(mode="json") for e in result.events],
+            )
+    assert normalize_result(result) == whole
+
+
+def _random_runs() -> list[list[ObservedSnapshot]]:
+    simulated = [HeadlessRunner(random_config(i), policy=P).run().observations for i in range(40)]
+    # Rare, so they are named: a stall that goes on after a silence (two runs), and a display
+    # that falls behind with two reports that arrive in the same second.
+    rare = [random_stream(296), random_stream(430), random_stream(1071)]
+    return [*map(list, simulated), *(random_stream(i) for i in range(60)), *rare]
+
+
+def test_random_runs_every_entry_of_every_rule_follows_and_no_conclusion_moved() -> None:
+    results, seen = [], set()
+    for reports in _random_runs():
+        end = max((r.delivered_sim_ms for r in reports), default=0) + 700_000
+        result = evaluate(reports, P, end)
+        assert problems(result, reports, P) == []
+        seen |= {(e.code, e.event_type.value) for e in result.events}
+        results.append(conclusions(result))
+    # The runs are not empty: each rule opened, was suspended, went on and recovered.
+    for code in RULES:
+        for phase in ("OPENED", "SUSPENDED", "RESUMED", "RECOVERED"):
+            assert (code, f"FINDING_{phase}") in seen, (code, phase)
+    # Made with the engine before the choice of the reports changed.
+    assert digest(results[:40])[:16] == "f61cc9807012728a"
+    assert digest(results[40:100])[:16] == "55f0253df113a457"
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("healthy", "74d2d8c0d98e80ea"),
+        ("actual_stall", "d0229ff8c1a2e739"),
+        ("stale_display", "8f75cd1c6a05da82"),
+        ("missing_telemetry", "6edb9001af1d549d"),
+    ],
+)
+def test_the_conclusions_of_the_core_cases_are_those_of_before(case: str, expected: str) -> None:
+    run = HeadlessRunner(core_config(case), policy=P).run()
+    assert digest(conclusions(run.diagnostics))[:16] == expected
+    assert problems(run.diagnostics, run.observations, P) == []
+
+
+def test_an_open_finding_names_what_supports_it_now() -> None:
+    checked = dict.fromkeys(RULES, 0)
+    for reports in _random_runs()[::4]:
+        engine = DiagnosticEngine(P)
+        for now in range(0, max((r.delivered_sim_ms for r in reports), default=0), 7000):
+            result = engine.evaluate([r for r in reports if r.delivered_sim_ms <= now], now)
+            for finding in result.findings:
+                supported = finding.last_seen_sim_ms == now and finding.code in RULES
+                if finding.status is FindingStatus.OPEN and supported:
+                    assert present_problems(finding, reports, now, P) == [], (finding.code, now)
+                    checked[finding.code] += 1
+    assert min(checked.values()) > 20, checked

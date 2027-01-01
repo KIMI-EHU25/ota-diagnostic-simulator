@@ -284,13 +284,13 @@ ROWS = [
     _row(
         "P06",
         "heartbeats 60 (no retry) and 65 (6th retry) delivered at 65: opening evidence "
-        "names the carrier (seq 14)",
+        "names the carrier (seq 14), the five before it and the baseline (seq 1)",
         [
             _rep(t, d=65 if t == 60 else t, re=_r6(t, (5, 15, 25, 35, 45, 65)))
             for t in range(0, 66, 5)
         ],
         65,
-        [(65, (14,))],
+        [(65, (1, 2, 4, 6, 8, 10, 14))],
         _retry_evidence,
     ),
     _row(

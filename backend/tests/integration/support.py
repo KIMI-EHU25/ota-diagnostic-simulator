@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import json
 import os
 import pathlib
 import signal
@@ -27,6 +28,8 @@ from typing import Any
 import asyncpg
 import httpx
 from sqlalchemy.engine import URL, make_url
+
+from ota_sim.observation.contracts import ObservedSnapshot
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 BACKEND_ROOT = REPO_ROOT / "backend"
@@ -588,6 +591,74 @@ def seeded_vehicle(client: httpx.Client) -> dict[str, Any]:
         if item["synthetic_code"] == "SYN-VEH-001":
             return item
     raise AssertionError("the seeded vehicle SYN-VEH-001 was not listed")
+
+
+def start_scenario(client: httpx.Client, scenario: str, *, speed: int) -> str:
+    """Create and start a session; an older release may answer with fewer fields."""
+
+    created = client.post(
+        "/sessions",
+        json={
+            "vehicle_id": seeded_vehicle(client)["id"],
+            "scenario_id": scenario_id_by_slug(client, scenario),
+            "target_version": "SYN-1.5.0",
+            "speed": speed,
+        },
+    )
+    assert created.status_code == 201, created.text
+    session_id = str(created.json()["id"])
+    assert client.post(f"/sessions/{session_id}/start").status_code == 200
+    return session_id
+
+
+def wait_for_sim_ms(client: httpx.Client, session_id: str, sim_ms: int) -> int:
+    """Wait until a running session has reached a time; the answer is where it is then."""
+
+    while (now := client.get(f"/sessions/{session_id}").json())["sim_ms"] < sim_ms:
+        assert now["runner_state"] == "RUNNING", now
+        time.sleep(0.02)
+    return int(now["sim_ms"])
+
+
+def finish_at_once(client: httpx.Client, session_id: str) -> None:
+    """Resume a paused session and let it run to its end as fast as it can."""
+
+    faster = client.patch(f"/sessions/{session_id}/speed", json={"speed": "instant"})
+    assert faster.status_code == 200, faster.text
+    assert client.post(f"/sessions/{session_id}/resume").status_code == 200
+    deadline = time.monotonic() + 120
+    while client.get(f"/sessions/{session_id}").json()["runner_state"] != "FINISHED":
+        assert time.monotonic() < deadline, "the session did not finish"
+        time.sleep(0.1)
+
+
+def stored_evidence(urls: DatabaseUrls, session_id: str) -> tuple[dict[str, Any], list[Any]]:
+    """The only finding of a session as it is stored, and the delivered reports."""
+
+    async def scenario() -> tuple[dict[str, Any], list[Any]]:
+        async with connected(urls.owner_dsn) as connection:
+            finding = await connection.fetchrow(
+                "SELECT * FROM observed.findings WHERE session_id = $1", uuid.UUID(session_id)
+            )
+            rows = await connection.fetch(
+                "SELECT * FROM observed.telemetry_samples WHERE session_id = $1 "
+                "ORDER BY delivered_sim_ms, source_sequence",
+                uuid.UUID(session_id),
+            )
+            return dict(finding), [dict(row) for row in rows]
+
+    finding, rows = asyncio.run(scenario())
+    for name in ("sample_refs", "compared_values", "evidence_history"):
+        if isinstance(finding[name], str):
+            finding[name] = json.loads(finding[name])
+    # The vehicle stands in another table, and no rule reads it.
+    vehicle = {"vehicle_id": "SYN-VEH-001", "vehicle_profile": "synthetic-sedan-lr-v1"}
+    fields = ObservedSnapshot.model_fields
+    reports = [
+        ObservedSnapshot.model_validate(vehicle | {k: v for k, v in row.items() if k in fields})
+        for row in rows
+    ]
+    return finding, reports
 
 
 def create_session(

@@ -327,6 +327,10 @@ def test_600_second_checkpoint_shows_the_three_required_conditions(
         "throughput_mbps": "0.000",
         "connected": True,
         "stage": "DOWNLOADING",
+        # The sixteen named reports are a selection of these: baseline at 395 s until now.
+        "reports_in_window": 42,
+        "first_report_sim_ms": T0 + 395_000,
+        "last_report_sim_ms": sim_ms,
     }
     stall_report = _last_report(recording, stall_index, 600)
     assert stall_report["source_sim_ms"] == sim_ms
@@ -350,6 +354,9 @@ def test_600_second_checkpoint_shows_the_three_required_conditions(
         "throughput_mbps": "10.000",
         "continuing_progress": True,
         "sim_ms": sim_ms,
+        "reports_in_window": 25,
+        "first_report_sim_ms": T0 + 480_000,
+        "last_report_sim_ms": sim_ms,
     }
     stale_report = _last_report(recording, stale_index, 600)
     assert stale_report["source_sim_ms"] == sim_ms

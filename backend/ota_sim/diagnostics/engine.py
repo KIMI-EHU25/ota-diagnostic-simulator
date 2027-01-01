@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import itertools
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Mapping, Sequence
 from decimal import Decimal
 from typing import Any
@@ -25,6 +25,17 @@ from ota_sim.diagnostics.contracts import (
     Resolution,
     SummaryCode,
     aggregate,
+)
+from ota_sim.diagnostics.evidence import (
+    SELECTION_KEYS,
+    Choice,
+    choose,
+    held_since,
+    in_force,
+    quiet_since,
+    rate_begin,
+    rate_held_since,
+    retries_counted,
 )
 from ota_sim.diagnostics.memory import DiagnosticMemory
 from ota_sim.diagnostics.policy import DiagnosticPolicy
@@ -500,6 +511,7 @@ class DiagnosticEngine:
         if self._stale_recovery_count >= needed and age < self.policy.telemetry_stale_after_ms:
             stale = self._active("TELEMETRY_STALE")
             assert stale is not None
+            choice = self._fresh_heartbeats(self._stale_recovery_count)
             self._recover(
                 stale,
                 now_sim_ms,
@@ -508,8 +520,9 @@ class DiagnosticEngine:
                     "fresh_reports": self._stale_recovery_count,
                     "spacing_ms": spacing,
                     "last_report_sim_ms": obs.source_sim_ms,
+                    **choice.selection,
                 },
-                sample_refs=(obs.source_sequence,),
+                sample_refs=choice.refs,
                 apply_cooldown=False,
             )
             self._fresh_epoch_start_sim_ms = self._stale_recovery_first_source_ms
@@ -699,7 +712,11 @@ class DiagnosticEngine:
             if code == "EXCESSIVE_RETRIES":
                 # The suspension describes the window that ends at the suspension time,
                 # not the last window that was still above threshold.
-                compared_values = self._retry_values(self._retry_window_events(now))
+                compared_values = self._retry_values(self._retry_window_events(now)) | {
+                    key: other.compared_values[key]
+                    for key in SELECTION_KEYS
+                    if key in other.compared_values
+                }
             self._suspend(
                 other,
                 now,
@@ -861,7 +878,7 @@ class DiagnosticEngine:
                     "retained_bytes": latest.retained_bytes,
                     "stage": latest.reported_stage.value,
                 },
-                sample_refs=self._refs(run[-3:]),
+                sample_refs=tuple(obs.source_sequence for obs in run[-3:]),
             )
             self._clear_pending(code)
             return
@@ -888,12 +905,14 @@ class DiagnosticEngine:
                 return
             if run:
                 unchanged = self._unchanged_since(run)
+                choice = self._held_since(code, run, unchanged)
                 self._store(
                     self._touch(
                         active,
                         now,
-                        compared_values=self._stall_values(latest, now, unchanged),
-                        sample_refs=self._refs(run),
+                        compared_values=self._stall_values(latest, now, unchanged)
+                        | choice.selection,
+                        sample_refs=choice.refs,
                     )
                 )
                 return
@@ -935,12 +954,13 @@ class DiagnosticEngine:
                 and now >= cooldown_until
                 and now - pending >= self.policy.download_stalled_after_ms
             ):
+                choice = self._held_since(code, run, pending)
                 self._resume(
                     active,
                     now,
                     reason="FRESH_EVIDENCE_FULL_THRESHOLD",
-                    compared_values=self._stall_values(latest, now, pending),
-                    sample_refs=self._refs(run),
+                    compared_values=self._stall_values(latest, now, pending) | choice.selection,
+                    sample_refs=choice.refs,
                 )
                 self._clear_pending(code)
             return
@@ -954,13 +974,14 @@ class DiagnosticEngine:
             and now >= cooldown_until
             and now - pending >= self.policy.download_stalled_after_ms
         ):
+            choice = self._held_since(code, run, pending)
             finding = self._open_finding(
                 code,
                 first_seen_sim_ms=pending,
                 detected_sim_ms=now,
                 now_sim_ms=now,
-                compared_values=self._stall_values(latest, now, pending),
-                sample_refs=self._refs(run),
+                compared_values=self._stall_values(latest, now, pending) | choice.selection,
+                sample_refs=choice.refs,
             )
             self._store(finding)
             self._clear_pending(code)
@@ -1076,23 +1097,27 @@ class DiagnosticEngine:
                     and now - self._low_recovery_start
                     >= self.policy.throughput_recovery_sustained_ms
                 ):
+                    choice = self._rate_held_since(run, self._low_recovery_start)
                     self._recover(
                         active,
                         now,
                         reason="THROUGHPUT_RECOVERED",
-                        compared_values=self._low_values(mean, refs, latest_source),
-                        sample_refs=self._refs_for_refs(refs),
+                        compared_values=self._low_values(mean, refs, latest_source)
+                        | choice.selection,
+                        sample_refs=choice.refs,
                     )
                     self._low_recovery_start = None
             else:
                 self._low_recovery_start = None
                 if low_condition:
+                    choice = self._low_support(run, now)
                     self._store(
                         self._touch(
                             active,
                             now,
-                            compared_values=self._low_values(mean, refs, latest_source),
-                            sample_refs=self._refs_for_refs(refs),
+                            compared_values=self._low_values(mean, refs, latest_source)
+                            | choice.selection,
+                            sample_refs=choice.refs,
                         )
                     )
             return
@@ -1108,12 +1133,14 @@ class DiagnosticEngine:
                 self._pending_start[code] = pending
             if active is not None and active.status is FindingStatus.SUSPENDED:
                 if allow_duration and now - pending >= self.policy.throughput_low_sustained_ms:
+                    choice = self._rate_held_since(run, pending)
                     self._resume(
                         active,
                         now,
                         reason="FRESH_EVIDENCE_FULL_THRESHOLD",
-                        compared_values=self._low_values(mean, refs, latest_source),
-                        sample_refs=self._refs_for_refs(refs),
+                        compared_values=self._low_values(mean, refs, latest_source)
+                        | choice.selection,
+                        sample_refs=choice.refs,
                     )
                     self._clear_pending(code)
                 return
@@ -1122,13 +1149,14 @@ class DiagnosticEngine:
                 and now >= self._cooldown_until.get(code, 0)
                 and now - pending >= self.policy.throughput_low_sustained_ms
             ):
+                choice = self._rate_held_since(run, pending)
                 finding = self._open_finding(
                     code,
                     first_seen_sim_ms=pending,
                     detected_sim_ms=now,
                     now_sim_ms=now,
-                    compared_values=self._low_values(mean, refs, latest_source),
-                    sample_refs=self._refs_for_refs(refs),
+                    compared_values=self._low_values(mean, refs, latest_source) | choice.selection,
+                    sample_refs=choice.refs,
                 )
                 self._store(finding)
                 self._clear_pending(code)
@@ -1146,12 +1174,14 @@ class DiagnosticEngine:
                 ):
                     # Latest window includes both old and fresh evidence; require the
                     # recovery timer, which starts only after fresh data is available.
+                    choice = self._rate_held_since(run, self._low_recovery_start)
                     self._recover(
                         active,
                         now,
                         reason="THROUGHPUT_RECOVERED",
-                        compared_values=self._low_values(mean, refs, latest_source),
-                        sample_refs=self._refs_for_refs(refs),
+                        compared_values=self._low_values(mean, refs, latest_source)
+                        | choice.selection,
+                        sample_refs=choice.refs,
                     )
                     self._low_recovery_start = None
             else:
@@ -1218,7 +1248,6 @@ class DiagnosticEngine:
         qualifies = bool(run) and gap > self.policy.progress_mismatch_gt_pp and progressing
         clearable = abs(gap) <= self.policy.progress_mismatch_clear_lte_pp
         compared = self._mismatch_values(gap, latest, now, progressing=progressing)
-        refs = self._refs(run) if run else (latest.source_sequence,)
 
         if active is not None and active.status is FindingStatus.OPEN:
             self._clear_pending(code)
@@ -1230,18 +1259,27 @@ class DiagnosticEngine:
                     and now - self._mismatch_clear_start
                     >= self.policy.progress_mismatch_clear_sustained_ms
                 ):
+                    choice = self._together_since(self._mismatch_clear_start)
                     self._recover(
                         active,
                         now,
                         reason="PROGRESS_REPORTING_RECOVERED",
-                        compared_values=compared,
-                        sample_refs=refs,
+                        compared_values=compared | choice.selection,
+                        sample_refs=choice.refs,
                     )
                     self._mismatch_clear_start = None
                 return
             self._mismatch_clear_start = None
             if qualifies:
-                self._store(self._touch(active, now, compared_values=compared, sample_refs=refs))
+                choice = self._behind_since(run)
+                self._store(
+                    self._touch(
+                        active,
+                        now,
+                        compared_values=compared | choice.selection,
+                        sample_refs=choice.refs,
+                    )
+                )
             return
 
         if active is not None and active.status is FindingStatus.SUSPENDED:
@@ -1254,12 +1292,13 @@ class DiagnosticEngine:
                     and now - self._mismatch_clear_start
                     >= self.policy.progress_mismatch_clear_sustained_ms
                 ):
+                    choice = self._together_since(self._mismatch_clear_start)
                     self._recover(
                         active,
                         now,
                         reason="PROGRESS_REPORTING_RECOVERED",
-                        compared_values=compared,
-                        sample_refs=refs,
+                        compared_values=compared | choice.selection,
+                        sample_refs=choice.refs,
                     )
                     self._mismatch_clear_start = None
                 return
@@ -1270,12 +1309,13 @@ class DiagnosticEngine:
                     pending = now
                     self._pending_start[code] = pending
                 if allow_duration and now - pending >= self.policy.progress_mismatch_sustained_ms:
+                    choice = self._behind_since(run, pending)
                     self._resume(
                         active,
                         now,
                         reason="FRESH_EVIDENCE_FULL_THRESHOLD",
-                        compared_values=compared,
-                        sample_refs=refs,
+                        compared_values=compared | choice.selection,
+                        sample_refs=choice.refs,
                     )
                     self._clear_pending(code)
             else:
@@ -1296,13 +1336,14 @@ class DiagnosticEngine:
             and now >= cooldown_until
             and now - pending >= self.policy.progress_mismatch_sustained_ms
         ):
+            choice = self._behind_since(run, pending)
             finding = self._open_finding(
                 code,
                 first_seen_sim_ms=pending,
                 detected_sim_ms=now,
                 now_sim_ms=now,
-                compared_values=compared,
-                sample_refs=refs,
+                compared_values=compared | choice.selection,
+                sample_refs=choice.refs,
             )
             self._store(finding)
             self._clear_pending(code)
@@ -1359,40 +1400,44 @@ class DiagnosticEngine:
 
         if active is not None and active.status is FindingStatus.OPEN:
             if allow_duration and progress_resumed:
+                choice = self._quiet_since(quiet_anchor, last_retry_sequence)
                 self._recover(
                     active,
                     now,
                     reason="RETRY_ACTIVITY_QUIET_AND_PROGRESS_RESUMED",
-                    compared_values=self._retry_values(events),
-                    sample_refs=(latest.source_sequence,),
+                    compared_values=self._retry_values(events) | choice.selection,
+                    sample_refs=choice.refs,
                 )
             elif over:
+                choice = self._retries_counted(now)
                 self._store(
                     self._touch(
                         active,
                         now,
-                        compared_values=self._retry_values(events),
-                        sample_refs=(latest.source_sequence,),
+                        compared_values=self._retry_values(events) | choice.selection,
+                        sample_refs=choice.refs,
                     )
                 )
             return
 
         if active is not None and active.status is FindingStatus.SUSPENDED:
             if over:
+                choice = self._retries_counted(now)
                 self._resume(
                     active,
                     now,
                     reason="FRESH_RETRY_WINDOW",
-                    compared_values=self._retry_values(events),
-                    sample_refs=(latest.source_sequence,),
+                    compared_values=self._retry_values(events) | choice.selection,
+                    sample_refs=choice.refs,
                 )
             elif allow_duration and progress_resumed:
+                choice = self._quiet_since(quiet_anchor, last_retry_sequence)
                 self._recover(
                     active,
                     now,
                     reason="RETRY_ACTIVITY_QUIET_AND_PROGRESS_RESUMED",
-                    compared_values=self._retry_values(events),
-                    sample_refs=(latest.source_sequence,),
+                    compared_values=self._retry_values(events) | choice.selection,
+                    sample_refs=choice.refs,
                 )
             return
 
@@ -1402,19 +1447,25 @@ class DiagnosticEngine:
             return
         # The sixth retry after the recovery is the start of the supporting evidence.
         first_seen_sim_ms = events[self.policy.excessive_retries_gt]
+        choice = self._retries_counted(now)
         finding = self._open_finding(
             code,
             first_seen_sim_ms=first_seen_sim_ms,
             detected_sim_ms=now,
             now_sim_ms=now,
-            compared_values=self._retry_values(events),
-            sample_refs=(latest.source_sequence,),
+            compared_values=self._retry_values(events) | choice.selection,
+            sample_refs=choice.refs,
         )
         self._store(finding)
         self._clear_pending(code)
 
     def _retry_window_events(self, now: int) -> list[int]:
-        """Counted retry delivery times inside the trailing window at ``now``.
+        """Counted retry delivery times inside the trailing window at ``now``."""
+
+        return [event_ms for event_ms, _ in self._retry_window(now)]
+
+    def _retry_window(self, now: int) -> list[tuple[int, int]]:
+        """Delivery time and report number of each retry inside the trailing window.
 
         Freshness after a stale recovery compares the retry carrier's SOURCE time with
         the source time of the first recovery heartbeat. Event/window times and the
@@ -1426,9 +1477,12 @@ class DiagnosticEngine:
         floor = self._evidence_reset_sim_ms.get("EXCESSIVE_RETRIES", 0)
         window_start = now - self.policy.excessive_retries_window_ms
         return [
-            event_ms
-            for event_ms, source_ms in zip(
-                self._retry_events, self._retry_event_source_sims, strict=True
+            (event_ms, sequence)
+            for event_ms, sequence, source_ms in zip(
+                self._retry_events,
+                self._retry_event_sequences,
+                self._retry_event_source_sims,
+                strict=True,
             )
             if source_ms >= epoch and event_ms >= floor and window_start < event_ms <= now
         ]
@@ -1489,17 +1543,118 @@ class DiagnosticEngine:
         run_reversed.reverse()
         return run_reversed
 
-    def _refs(self, observations: Sequence[ObservedSnapshot]) -> tuple[int, ...]:
-        seqs = [obs.source_sequence for obs in observations]
-        return self._refs_for_refs(seqs)
+    # --------------------------------------------- the reports that carry a finding
 
-    def _refs_for_refs(self, refs: Sequence[int]) -> tuple[int, ...]:
-        limit = self.policy.evidence_sample_limit
-        values = list(refs)
-        if len(values) <= limit:
-            return tuple(values)
-        head = limit // 2
-        return tuple(values[:head] + values[-(limit - head) :])
+    def _since_recovery(
+        self, code: str, reports: Sequence[ObservedSnapshot]
+    ) -> Sequence[ObservedSnapshot]:
+        """Leave out what was before the last recovery of this rule.
+
+        The report that was in force at the recovery stays: the new window begins with it.
+        """
+
+        recovered = self._evidence_reset_sim_ms.get(code)
+        return reports if recovered is None else reports[in_force(reports, recovered) :]
+
+    def _held_since(self, code: str, run: Sequence[ObservedSnapshot], begin_ms: int) -> Choice:
+        """The reports since a condition of the download began, and the one before."""
+
+        reports = self._since_recovery(code, run)
+        return held_since(reports, in_force(reports, begin_ms), self.policy.evidence_sample_limit)
+
+    def _behind_since(self, run: Sequence[ObservedSnapshot], begin_ms: int | None = None) -> Choice:
+        """The reports since the display is behind growing bytes, and the one before.
+
+        Without ``begin_ms`` the unbroken time until now counts. With it, the time that
+        began in the second that ends there; more than one report can arrive in a second.
+        """
+
+        reports = self._since_recovery("PROGRESS_REPORTING_MISMATCH", run)
+        place = len(reports) - 1 if begin_ms is None else in_force(reports, begin_ms)
+        earliest = 0 if begin_ms is None else begin_ms - _EVALUATION_STEP_MS + 1
+        limit_pp = self.policy.progress_mismatch_gt_pp
+        while place > 1:
+            earlier, before = reports[place - 1], reports[place - 2]
+            if (
+                earlier.delivered_sim_ms < earliest
+                or earlier.retained_bytes <= before.retained_bytes
+                or earlier.retained_progress_pct - earlier.displayed_progress_pct <= limit_pp
+            ):
+                break
+            place -= 1
+        return held_since(reports, place, self.policy.evidence_sample_limit)
+
+    def _together_since(self, begin_ms: int) -> Choice:
+        """The reports since the display and the received bytes agree again."""
+
+        window = self._accepted[in_force(self._accepted, begin_ms) :]
+        return choose(window, (len(window) - 1, 0), self.policy.evidence_sample_limit)
+
+    def _rate_held_since(self, run: Sequence[ObservedSnapshot], begin_ms: int) -> Choice:
+        return rate_held_since(
+            run,
+            in_force(run, begin_ms),
+            self.policy.throughput_low_window_ms,
+            self.policy.evidence_sample_limit,
+        )
+
+    def _low_support(self, run: Sequence[ObservedSnapshot], now: int) -> Choice:
+        """The newest reports that show a low rate for the full time, or as long as it lasts."""
+
+        def low(start: int, end: int) -> bool:
+            bits = (run[end].retained_bytes - run[start].retained_bytes) * 8
+            span_ms = run[end].source_sim_ms - run[start].source_sim_ms
+            steps = itertools.pairwise(run[start : end + 1])
+            return Decimal(bits) < self.policy.throughput_low_lt_mbps * span_ms * 1000 and all(
+                b.retained_bytes > a.retained_bytes for a, b in steps
+            )
+
+        width = self.policy.throughput_low_window_ms
+        begin = rate_begin(run, width, self.policy.throughput_low_sustained_ms, now, low)
+        return rate_held_since(run, begin, width, self.policy.evidence_sample_limit)
+
+    def _place_of(self, sequence: int) -> int:
+        return bisect_left(self._accepted, sequence, key=lambda obs: obs.source_sequence)
+
+    def _retries_counted(self, now: int) -> Choice:
+        risen = sorted({sequence for _, sequence in self._retry_window(now)})
+        return retries_counted(
+            self._accepted,
+            [self._place_of(sequence) for sequence in risen],
+            self.policy.excessive_retries_gt,
+            self.policy.evidence_sample_limit,
+        )
+
+    def _quiet_since(self, anchor_ms: int, retry_sequence: int | None) -> Choice:
+        """Reports since the last retry or break, and two that show that bytes came again."""
+
+        reports = self._accepted
+        begin = in_force(reports, anchor_ms)
+
+        def moved_after(place: int) -> int | None:
+            pairs = range(place + 1, len(reports))
+            return next(
+                (i for i in pairs if reports[i].retained_bytes > reports[i - 1].retained_bytes),
+                None,
+            )
+
+        moved = moved_after(begin)
+        if moved is None:
+            # The bytes came between the last retry and a later break; the rule counts them.
+            epoch = self._fresh_epoch_start_sim_ms or 0
+            start = bisect_left(reports, epoch, key=lambda obs: obs.source_sim_ms)
+            if retry_sequence is not None:
+                start = max(start, self._place_of(retry_sequence))
+            moved = moved_after(start)
+        return quiet_since(reports, begin, moved, self.policy.evidence_sample_limit)
+
+    def _fresh_heartbeats(self, count: int) -> Choice:
+        """The consecutive heartbeats that ended a silence."""
+
+        places = [i for i, obs in enumerate(self._accepted) if obs.heartbeat][-count:]
+        window = self._accepted[places[0] :]
+        needed = [place - places[0] for place in reversed(places)]
+        return choose(window, needed, self.policy.evidence_sample_limit)
 
     @staticmethod
     def _dec(value: Decimal, places: int = 3) -> str:

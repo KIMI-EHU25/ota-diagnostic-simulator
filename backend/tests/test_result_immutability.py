@@ -34,8 +34,8 @@ REPORT_MS = 600_000
 LATER_MS = 640_000
 CORE_HASHES = {
     "healthy": "1723b2baab67ae62",
-    "actual_stall": "306cb68c5c52e78e",
-    "stale_display": "7bdc3701f86cd4b2",
+    "actual_stall": "e48524d45b731db4",
+    "stale_display": "97f82f296e861bde",
     "missing_telemetry": "9d6d6a74974211eb",
 }
 

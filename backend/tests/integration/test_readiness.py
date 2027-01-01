@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
 import functools
 import io
 import pathlib
@@ -14,10 +15,14 @@ import tarfile
 import time
 import uuid
 from collections.abc import Iterator
+from typing import Any
 
 import asyncpg
 import httpx
 import pytest
+
+from ota_sim.diagnostics.policy import DiagnosticPolicy, load_policy_v1, load_policy_v1_1
+from tests.evidence_checker import follows, in_place
 
 from . import support
 from .support import DatabaseUrls, assert_error, connected, wait_for_ready
@@ -425,18 +430,17 @@ OLD_RELEASE = "v0.2.0-beta.1"
 SEED_STEP = "python -m ota_sim.manage seed"
 
 
-def _old_release(target: pathlib.Path) -> pathlib.Path:
+def _old_release(target: pathlib.Path, release: str = OLD_RELEASE) -> pathlib.Path:
     """The released code itself, so that its own commands make the old database."""
 
     archive = subprocess.run(
-        ["git", "archive", "--format=tar", OLD_RELEASE, "backend", "alembic.ini"],
+        ["git", "archive", "--format=tar", release, "backend", "alembic.ini"],
         cwd=support.REPO_ROOT,
         capture_output=True,
         timeout=60,
     )
     assert archive.returncode == 0, (
-        f"this test needs the tag {OLD_RELEASE}; in a shallow clone run "
-        f"`git fetch --depth 1 origin tag {OLD_RELEASE}`"
+        f"this test needs {release}; in a shallow clone run `git fetch --depth 1 origin {release}`"
     )
     with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tar:
         tar.extractall(target, filter="data")
@@ -461,8 +465,18 @@ def _run_old(root: pathlib.Path, urls: DatabaseUrls, *arguments: str) -> subproc
     )
 
 
-def _old_sessions(root: pathlib.Path, urls: DatabaseUrls) -> dict[str, str]:
-    """One finished session and one that was never started, made by the old backend."""
+def _stored_times(urls: DatabaseUrls) -> dict[str, int]:
+    async def scenario() -> dict[str, int]:
+        async with connected(urls.owner_dsn) as connection:
+            rows = await connection.fetch("SELECT session_id, sim_ms FROM runner.runner_states")
+            return {str(row["session_id"]): row["sim_ms"] for row in rows}
+
+    return asyncio.run(scenario())
+
+
+@contextlib.contextmanager
+def _old_backend(root: pathlib.Path, urls: DatabaseUrls) -> Iterator[httpx.Client]:
+    """The server of the old release, for as long as it is needed."""
 
     port = support.free_port()
     server = _run_old(
@@ -480,23 +494,30 @@ def _old_sessions(root: pathlib.Path, urls: DatabaseUrls) -> dict[str, str]:
         base = f"http://127.0.0.1:{port}"
         wait_for_ready(base, expected_status=200, timeout=50)
         with httpx.Client(base_url=base + support.API_PREFIX, timeout=30) as client:
-            vehicle = support.seeded_vehicle(client)["id"]
-            scenario = support.scenario_id_by_slug(client, "actual_stall")
-            body = {"vehicle_id": vehicle, "scenario_id": scenario, "target_version": "SYN-1.5.0"}
-            ids = {}
-            for name, speed in (("finished", "instant"), ("created", 60)):
-                created = client.post("/sessions", json=body | {"speed": speed})
-                assert created.status_code == 201, created.text
-                ids[name] = created.json()["id"]
-            assert client.post(f"/sessions/{ids['finished']}/start").status_code == 200
-            deadline = time.monotonic() + 30
-            while client.get(f"/sessions/{ids['finished']}").json()["runner_state"] != "FINISHED":
-                assert time.monotonic() < deadline, "the old session did not finish"
-                time.sleep(0.1)
-        return ids
+            yield client
     finally:
         server.terminate()
         server.wait(timeout=20)
+
+
+def _old_sessions(root: pathlib.Path, urls: DatabaseUrls) -> dict[str, str]:
+    """One finished session and one that was never started, made by the old backend."""
+
+    with _old_backend(root, urls) as client:
+        vehicle = support.seeded_vehicle(client)["id"]
+        scenario = support.scenario_id_by_slug(client, "actual_stall")
+        body = {"vehicle_id": vehicle, "scenario_id": scenario, "target_version": "SYN-1.5.0"}
+        ids = {}
+        for name, speed in (("finished", "instant"), ("created", 60)):
+            created = client.post("/sessions", json=body | {"speed": speed})
+            assert created.status_code == 201, created.text
+            ids[name] = created.json()["id"]
+        assert client.post(f"/sessions/{ids['finished']}/start").status_code == 200
+        deadline = time.monotonic() + 30
+        while client.get(f"/sessions/{ids['finished']}").json()["runner_state"] != "FINISHED":
+            assert time.monotonic() < deadline, "the old session did not finish"
+            time.sleep(0.1)
+    return ids
 
 
 def _what_is_stored(client: httpx.Client, session_id: str) -> dict[str, object]:
@@ -567,6 +588,94 @@ def test_an_update_without_seed_is_noticed_and_seed_repairs_it_without_a_restart
             assert seeded.returncode == 0, seeded.stderr
             assert [answer.status_code for answer in ask()] == [200, 201, 201]
             assert _what_is_stored(client, ids["finished"]) == before["finished"]
+    finally:
+        if server is not None:
+            server.stop()
+        support.drop_database(db_urls, urls.database)
+
+
+@pytest.mark.parametrize(
+    ("release", "policy"),
+    [
+        (OLD_RELEASE, load_policy_v1()),
+        # v0.2.0-beta.2
+        ("674c800476ae6657832104be4b2734e3330b146a", load_policy_v1_1()),
+    ],
+    ids=["beta.1", "beta.2"],
+)
+def test_sessions_of_an_older_release_go_on_and_keep_what_they_have(
+    db_urls: DatabaseUrls, tmp_path: pathlib.Path, release: str, policy: DiagnosticPolicy
+) -> None:
+    urls = db_urls.with_database(support.derived_database_name(db_urls, "older_evidence"))
+    support.drop_database(db_urls, urls.database)
+    server = None
+    stall = ("DOWNLOAD_STALLED", "FINDING_OPENED", None)
+
+    def opening(session_id: str) -> tuple[dict[str, Any], list[Any], list[Any]]:
+        finding, reports = support.stored_evidence(urls, session_id)
+        entry = finding["evidence_history"][0]
+        named = [r for r in reports if r.source_sequence in entry["sample_refs"]]
+        return finding, reports, named
+
+    try:
+        old = _old_release(tmp_path / "old", release)
+        for command in ("bootstrap", "migrate", "seed"):
+            assert _run_old(old, urls, "-m", "ota_sim.manage", command).wait(120) == 0, command
+        # The bytes stand still at 440 s, the stall opens at 560 s and fails at 740 s.  When
+        # the old server ends, one session is between the first two and one between the last.
+        # A busy computer can miss that; then two other sessions begin.
+        for _ in range(8):
+            with _old_backend(old, urls) as client:
+                opened = support.start_scenario(client, "actual_stall", speed=60)
+                support.wait_for_sim_ms(client, opened, 140_000)
+                inside = support.start_scenario(client, "actual_stall", speed=60)
+                support.wait_for_sim_ms(client, inside, 470_000)
+            times = _stored_times(urls)
+            if 600_000 <= times[opened] < 700_000 and 460_000 <= times[inside] < 560_000:
+                break
+        else:
+            raise AssertionError("the old server never ended at the right time")
+        before, _, named = opening(opened)
+        # The reports that the old release chose do not carry the stall.
+        assert before["status"] == "OPEN"
+        assert not follows(*stall, named, 560_000, policy)[0]
+
+        for command in ("migrate", "seed"):
+            assert support.run_manage(command, urls).returncode == 0
+        server = support.start_api_server(urls, tmp_path / "server.log")
+        with httpx.Client(base_url=server.api_url, timeout=30) as client:
+            assert support.stored_evidence(urls, opened)[0] == before, "an update rewrote it"
+            for session_id in (opened, inside):
+                stands = client.get(f"/sessions/{session_id}").json()
+                assert stands["runner_state"] == "RESTART_PAUSED"
+            # At 1x it has 40 s and more until its end.
+            slow = client.patch(f"/sessions/{opened}/speed", json={"speed": 1})
+            assert slow.status_code == 200, slow.text
+            assert client.post(f"/sessions/{opened}/resume").status_code == 200
+            deadline = time.monotonic() + 30
+            while (now := opening(opened)[0])["last_seen_sim_ms"] == before["last_seen_sim_ms"]:
+                assert time.monotonic() < deadline, "the old finding was not evaluated again"
+                time.sleep(0.1)
+            assert client.post(f"/sessions/{opened}/pause").status_code == 200
+            support.finish_at_once(client, inside)
+            # The answers of both can be read, old and new entries side by side.
+            for session_id in (opened, inside):
+                assert client.get(f"/sessions/{session_id}/diagnostics").status_code == 200
+                assert client.get(f"/sessions/{session_id}/report").status_code == 200
+        # The open finding goes on with reports that carry it; its history is as it was.
+        assert now["evidence_history"] == before["evidence_history"]
+        assert now["status"] == "OPEN"
+        reports = support.stored_evidence(urls, opened)[1]
+        present = [r for r in reports if r.source_sequence in now["sample_refs"]]
+        assert follows(*stall, present, now["last_seen_sim_ms"], policy)[0]
+        assert now["compared_values"]["reports_in_window"] > len(present) == 16
+        # Paused before the finding, resumed after the update: the whole entry is new.
+        finding, reports, named = opening(inside)
+        entry = finding["evidence_history"][0]
+        assert entry["sim_ms"] == 560_000
+        assert follows(*stall, named, 560_000, policy)[0]
+        refs, values = entry["sample_refs"], entry["compared_values"]
+        assert in_place(*stall, refs, values, reports, 560_000, policy, None) == []
     finally:
         if server is not None:
             server.stop()
