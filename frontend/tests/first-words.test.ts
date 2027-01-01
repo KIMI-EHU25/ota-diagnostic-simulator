@@ -3,8 +3,10 @@ import { build } from 'vite';
 
 describe('the first words of a page', () => {
   for (const [name, config, words] of [
-    ['published', '../vite.config.ts', 'Loading the recorded comparison.'],
-    ['live', '../vite.live.config.ts', 'Loading the live comparison.'],
+    ['index.html', '../vite.config.ts', 'Loading the recorded comparison.'],
+    ['live.html', '../vite.live.config.ts', 'Loading the live comparison.'],
+    ['lab.html', '../vite.live.config.ts', 'Loading the lab.'],
+    ['evaluation.html', '../vite.live.config.ts', 'Loading the evaluation.'],
   ]) {
     it(`${name}: they stand in the HTML file, and the style sheet that would hold them back comes after them`, async () => {
       const result = await build({
@@ -15,7 +17,7 @@ describe('the first words of a page', () => {
       const files = (Array.isArray(result) ? result : [result]).flatMap((item) =>
         'output' in item ? item.output : [],
       );
-      const page = files.find((file) => file.fileName.endsWith('.html'));
+      const page = files.find((file) => file.fileName === name);
       const html = page?.type === 'asset' ? String(page.source) : '';
       expect(html).toContain(words);
       expect(html.match(/rel="stylesheet"/g)).toHaveLength(1);

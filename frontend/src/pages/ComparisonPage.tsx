@@ -7,6 +7,7 @@ import { CommandResults } from '@/components/CommandResults';
 import { formatAt, formatClock } from '@/format';
 import { buildHeadline } from './headline';
 import { commandResultOf, repeatCommand } from './commands';
+import { TechnicianHead } from './TechnicianHead';
 
 function permutationsOf(count: number): number[][] {
   if (count <= 0) return [[]];
@@ -177,17 +178,21 @@ export function ComparisonPage({
       <a className="skip-link" href="#comparison">
         Skip to the comparison
       </a>
-      <div className="site-header">
-        <header className="topbar">
-          <div className="topbar-inner">
-            <div className="brand">
-              <span>OTA Diagnostic Simulator</span>
-              <span className="recorded-mark">{words.mark}</span>
+      {import.meta.env.LIVE_DOCUMENT ? (
+        <TechnicianHead mark={words.mark} notice={words.notice} />
+      ) : (
+        <div className="site-header">
+          <header className="topbar">
+            <div className="topbar-inner">
+              <div className="brand">
+                <span>OTA Diagnostic Simulator</span>
+                <span className="recorded-mark">{words.mark}</span>
+              </div>
             </div>
-          </div>
-        </header>
-        <p className="data-notice">{words.notice}</p>
-      </div>
+          </header>
+          <p className="data-notice">{words.notice}</p>
+        </div>
+      )}
 
       <main
         id="comparison"

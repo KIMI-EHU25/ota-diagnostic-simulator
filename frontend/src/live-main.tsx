@@ -1,12 +1,11 @@
-import { StrictMode, useEffect, useRef, useState } from 'react';
-import type { ReactNode } from 'react';
+import { StrictMode, useEffect, useRef, useState, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
-import './styles.css';
-import './vehicle.css';
+import './technician.css';
 import { createLiveSource } from '@/source/live';
 import type { LiveComparisonSource } from '@/source/live';
-import { LIVE_WORDS } from '@/source/words';
+import { Empty, Loading, Page, PageLink } from '@/frame';
 import { ComparisonPage } from '@/pages/ComparisonPage';
+import { TechnicianHead, TechnicianPlaceContext } from '@/pages/TechnicianHead';
 import { VehiclePage } from '@/pages/VehiclePage';
 import {
   AddressKeeper,
@@ -23,54 +22,8 @@ function currentAddress(): AddressRun {
 
 function addressKey(address: AddressRun): string {
   if (address.kind === 'vehicle') return vehicleAddress(address.id, address.run);
+  if (address.kind === 'history') return `history ${address.cursor ?? ''}`;
   return address.kind === 'run' ? address.ids.join(',') : address.kind;
-}
-
-/** A link that changes the view in this window; every other use of it is left to the browser. */
-function ViewLink({
-  to,
-  open,
-  className,
-  children,
-}: {
-  to: string;
-  open: (search: string) => void;
-  className?: string;
-  children: ReactNode;
-}) {
-  return (
-    <a
-      href={to}
-      className={className}
-      onClick={(event) => {
-        if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)
-          return;
-        event.preventDefault();
-        open(to);
-      }}
-    >
-      {children}
-    </a>
-  );
-}
-
-function LiveShell({ children }: { children: ReactNode }) {
-  return (
-    <div className="app-shell">
-      <div className="site-header">
-        <header className="topbar">
-          <div className="topbar-inner">
-            <div className="brand">
-              <span>OTA Diagnostic Simulator</span>
-              <span className="recorded-mark">{LIVE_WORDS.mark}</span>
-            </div>
-          </div>
-        </header>
-        <p className="data-notice">{LIVE_WORDS.notice}</p>
-      </div>
-      <main className="live-main">{children}</main>
-    </div>
-  );
 }
 
 export function LiveApp({ initialSearch }: { initialSearch?: string } = {}) {
@@ -144,9 +97,10 @@ export function LiveApp({ initialSearch }: { initialSearch?: string } = {}) {
     // Only a new source gets a new owner; ids and address follow through the keeper.
   }, [source]);
 
-  /** From the comparison to one vehicle and back: another view, and the old source is closed. */
+  /** Another view of this document: the old source is closed. */
   function openView(search: string): void {
-    window.history.pushState({}, '', `${window.location.pathname}${search}`);
+    if (search !== window.location.search)
+      window.history.pushState({}, '', `${window.location.pathname}${search}`);
     replaceByAddress(readRunAddress(search));
     window.scrollTo(0, 0);
   }
@@ -168,45 +122,85 @@ export function LiveApp({ initialSearch }: { initialSearch?: string } = {}) {
     }
   }
 
-  if (source !== null && address.kind === 'vehicle') {
-    return (
-      <VehiclePage
-        source={source}
-        back={
-          <ViewLink to={address.run === null ? '?' : runAddress(address.run)} open={openView}>
-            {address.run === null ? 'To the live comparison' : 'Back to the comparison'}
-          </ViewLink>
-        }
-      />
-    );
-  }
+  function view(): ReactNode {
+    if (source !== null && address.kind === 'vehicle') {
+      return (
+        <VehiclePage
+          source={source}
+          back={
+            <PageLink
+              to={address.run === null ? '?' : runAddress(address.run)}
+              open={() => openView(address.run === null ? '' : runAddress(address.run))}
+            >
+              {address.run === null ? 'To the live comparison' : 'Back to the comparison'}
+            </PageLink>
+          }
+        />
+      );
+    }
 
-  if (source !== null) {
-    return (
-      <ComparisonPage
-        source={source}
-        onNewRun={() => void newRun()}
-        vehicleLink={(id, code) => (
-          <ViewLink
-            to={vehicleAddress(id, source.getState().runIds)}
-            open={openView}
-            className="vehicle-link"
-          >
-            In detail<span className="vh">: {code}</span>
-          </ViewLink>
-        )}
-      />
-    );
-  }
+    if (source !== null) {
+      return (
+        <ComparisonPage
+          source={source}
+          onNewRun={() => void newRun()}
+          vehicleLink={(id, code) => (
+            <PageLink
+              to={vehicleAddress(id, source.getState().runIds)}
+              open={() => openView(vehicleAddress(id, source.getState().runIds))}
+              className="vehicle-link"
+            >
+              In detail<span className="vh">: {code}</span>
+            </PageLink>
+          )}
+        />
+      );
+    }
 
-  if (address.kind === 'invalid') {
+    if (address.kind === 'invalid') {
+      return (
+        <Page head={<TechnicianHead />}>
+          <section className="state-panel" role="alert">
+            <h1>The address is not a run</h1>
+            <p>
+              Use three different run ids or one session id in the address, or compare 50%
+              conditions in a new run.
+            </p>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={creating}
+              onClick={() => void newRun()}
+            >
+              Compare 50% Conditions
+            </button>
+          </section>
+        </Page>
+      );
+    }
+
+    if (address.kind === 'run' || address.kind === 'vehicle') {
+      return (
+        <Page head={<TechnicianHead />}>
+          <Loading title="Loading the live comparison…" />
+        </Page>
+      );
+    }
+
+    if (address.kind === 'history') {
+      return (
+        <Page head={<TechnicianHead />}>
+          <Empty title="History">Not built yet.</Empty>
+        </Page>
+      );
+    }
+
     return (
-      <LiveShell>
-        <section className="state-panel" role="alert">
-          <h1>The address is not a run</h1>
+      <Page head={<TechnicianHead />}>
+        <section className="state-panel">
+          <h1>Live comparison of three synthetic vehicles</h1>
           <p>
-            Use three different run ids or one session id in the address, or compare 50% conditions
-            in a new run.
+            A local live simulation with synthetic data, run against the backend on this computer.
           </p>
           <button
             type="button"
@@ -217,37 +211,18 @@ export function LiveApp({ initialSearch }: { initialSearch?: string } = {}) {
             Compare 50% Conditions
           </button>
         </section>
-      </LiveShell>
+      </Page>
     );
   }
 
-  if (address.kind === 'run' || address.kind === 'vehicle') {
-    return (
-      <LiveShell>
-        <section className="state-panel" role="status">
-          <h1>Loading the live comparison…</h1>
-        </section>
-      </LiveShell>
-    );
-  }
-
+  const here =
+    source === null && address.kind === 'none'
+      ? 'overview'
+      : address.kind === 'history'
+        ? 'history'
+        : null;
   return (
-    <LiveShell>
-      <section className="state-panel">
-        <h1>Live comparison of three synthetic vehicles</h1>
-        <p>
-          A local live simulation with synthetic data, run against the backend on this computer.
-        </p>
-        <button
-          type="button"
-          className="btn btn-primary"
-          disabled={creating}
-          onClick={() => void newRun()}
-        >
-          Compare 50% Conditions
-        </button>
-      </section>
-    </LiveShell>
+    <TechnicianPlaceContext value={{ view: here, open: openView }}>{view()}</TechnicianPlaceContext>
   );
 }
 

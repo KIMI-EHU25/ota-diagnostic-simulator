@@ -1,0 +1,4 @@
+/* The style sheet of the technician's document.  Each document has one of its own. */
+@import './styles.css';
+@import './frame/frame.css';
+@import './vehicle.css';

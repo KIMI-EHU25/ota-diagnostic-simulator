@@ -10,6 +10,8 @@ import { HistoryCharts } from '@/components/HistoryCharts';
 import { PolicyPanel } from '@/components/PolicyPanel';
 import { StageList, VehicleFacts } from '@/components/VehicleFacts';
 import { formatAt, formatClock } from '@/format';
+import { Failed, Loading } from '@/frame';
+import { TechnicianHead } from './TechnicianHead';
 
 const NAMES: Record<string, string> = {
   stage: 'stage',
@@ -70,17 +72,7 @@ export function VehiclePage({ source, back }: { source: ComparisonSource; back: 
       <a className="skip-link" href="#vehicle">
         Skip to the vehicle
       </a>
-      <div className="site-header">
-        <header className="topbar">
-          <div className="topbar-inner">
-            <div className="brand">
-              <span>OTA Diagnostic Simulator</span>
-              <span className="recorded-mark">{words.mark}</span>
-            </div>
-          </div>
-        </header>
-        <p className="data-notice">{words.notice}</p>
-      </div>
+      <TechnicianHead mark={words.mark} notice={words.notice} />
       <main id="vehicle" className="vehicle-page" tabIndex={-1} data-source-status={state.status}>
         <nav aria-label="Pages">{back}</nav>
         {linkWord !== null && (
@@ -101,18 +93,11 @@ export function VehiclePage({ source, back }: { source: ComparisonSource; back: 
         )}
         {(detail === null || vehicle === undefined || assessment === null) &&
           (state.status === 'error' ? (
-            <section className="state-panel" role="alert">
-              <h1>The vehicle could not be loaded</h1>
-              <p>{state.error ?? words.errorFallback}</p>
-              <button type="button" className="btn btn-primary" onClick={() => void source.retry()}>
-                Try again
-              </button>
-            </section>
+            <Failed title="The vehicle could not be loaded" onRetry={() => void source.retry()}>
+              {state.error ?? words.errorFallback}
+            </Failed>
           ) : (
-            <section className="state-panel" role="status">
-              <h1>Loading the vehicle…</h1>
-              <p>{words.loadingBody}</p>
-            </section>
+            <Loading title="Loading the vehicle…">{words.loadingBody}</Loading>
           ))}
         {detail !== null && vehicle !== undefined && assessment !== null && (
           <>

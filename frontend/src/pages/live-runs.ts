@@ -6,14 +6,23 @@ export type AddressRun =
   | { kind: 'none' }
   | { kind: 'invalid' }
   | { kind: 'run'; ids: readonly string[] }
-  | { kind: 'vehicle'; id: string; run: readonly string[] | null };
+  | { kind: 'vehicle'; id: string; run: readonly string[] | null }
+  | { kind: 'history'; cursor: string | null };
 
 /**
  * Read `?run=ID,ID,ID`; nothing is a valid run unless it is exactly three different ids.
- * `?session=ID` is one vehicle; a run beside it is the way back.
+ * `?session=ID` is one vehicle; a run beside it is the way back.  `?view=history` is the list of
+ * all sessions, and a cursor beside it is one of its pages.  Nothing else is an address.
  */
 export function readRunAddress(search: string): AddressRun {
   const query = new URLSearchParams(search);
+  const names = [...query.keys()].sort().join(' ');
+  if (!/^(|run|session|run session|view|cursor view)$/.test(names)) return { kind: 'invalid' };
+  const view = query.get('view');
+  if (view !== null)
+    return view === 'history'
+      ? { kind: 'history', cursor: query.get('cursor') }
+      : { kind: 'invalid' };
   const id = query.get('session')?.trim();
   if (id !== undefined) {
     if (!UUID.test(id)) return { kind: 'invalid' };
@@ -23,7 +32,7 @@ export function readRunAddress(search: string): AddressRun {
   return readRun(query.get('run'));
 }
 
-function readRun(raw: string | null): Exclude<AddressRun, { kind: 'vehicle' }> {
+function readRun(raw: string | null): Exclude<AddressRun, { kind: 'vehicle' | 'history' }> {
   if (raw === null) return { kind: 'none' };
   const ids = raw.split(',').map((id) => id.trim());
   if (ids.length !== 3 || ids.some((id) => !UUID.test(id)) || new Set(ids).size !== 3) {

@@ -1,3 +1,5 @@
+import { MARK, NOTICE } from '@/frame/words';
+
 /** All prose that differs between the recorded page and the live page comes from here. */
 export interface SourceWords {
   mark: string;
@@ -54,8 +56,8 @@ export const RECORDED_WORDS: SourceWords = {
 };
 
 export const LIVE_WORDS: SourceWords = {
-  mark: 'Local live simulation, synthetic data',
-  notice: 'Local live simulation with synthetic vehicle data. It does not monitor a vehicle.',
+  mark: MARK,
+  notice: NOTICE,
   loadingTitle: 'Loading the live comparison…',
   loadingBody: 'The live state is being read from the local backend.',
   errorFallback: 'The live comparison is unavailable.',

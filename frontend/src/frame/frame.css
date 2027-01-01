@@ -1,0 +1,12 @@
+/* The links in the head; only the live build has this file. */
+.head-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  font-size: 13px;
+}
+
+.head-links a[aria-current='page'] {
+  text-decoration: none;
+  font-weight: 600;
+}
