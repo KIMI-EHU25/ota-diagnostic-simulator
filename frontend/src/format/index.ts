@@ -135,6 +135,8 @@ const VALUE_LABELS: Record<string, string> = {
   stage: 'Stage',
   sim_ms: 'Evaluation time',
   sample_count: 'Samples',
+  reports_in_window: 'Reports in window',
+  first_report_sim_ms: 'First report',
   window_ms: 'Window',
   retries: 'Retries',
   mean_mbps: 'Mean rate',

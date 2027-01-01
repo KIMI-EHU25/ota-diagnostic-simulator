@@ -60,4 +60,16 @@ describe('format helpers', () => {
       last_report_sim_ms: 't = 400 s',
     });
   });
+
+  it('says in words how many reports a finding chose from, and from when to when', () => {
+    const entries = comparedEntries(
+      { reports_in_window: 42, first_report_sim_ms: 435000, last_report_sim_ms: 640000 },
+      40000,
+    );
+    expect(entries.map(({ label, value }) => [label, value])).toEqual([
+      ['Reports in window', '42'],
+      ['First report', 't = 395 s'],
+      ['Last report', 't = 600 s'],
+    ]);
+  });
 });
