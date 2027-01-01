@@ -307,9 +307,23 @@ What room is left goes to other reports, spread over the time between. Four rule
 For a slow download the bytes also have to rise in every interval of a window. Sixteen reports
 cannot show that for more intervals than they have; all delivered reports of the session can.
 
-The choice changes no time, value or conclusion. Up to v0.2.0-beta.2 the first and the last eight
-reports of the whole unbroken download were named, and for retries only the newest one. Those
-were often not enough, and entries of that time stay as they are.
+The choice changes no time, value or conclusion, so the engine keeps its version number. Up to
+v0.2.0-beta.2 the first and the last eight reports of the whole unbroken download were named, for a
+slow download those of the last window, and for retries and the end of a silence only the newest
+one. Those were often not enough, and entries of that time stay as they are. One session can
+have both kinds. The entry itself tells which it is; the first line that fits decides, for an
+opening, a resumption and a recovery by the rule itself:
+
+1. It has `reports_in_window`: the present choice.
+2. Reports were delivered between the first and the last named one that it does not name: the older
+   choice. The present one would say so.
+3. Retries, or the end of a silence: one report is the older choice, several are the present one.
+4. A slow download: as many reports as `sample_count` says is the older choice, more is the present.
+5. Otherwise every report from the first to the last is named. Nothing was left out, and the entry
+   carries its rule with either choice.
+
+Suspensions and ends by a final report are named as before, and so are the three reports of two
+successive increases.
 
 Returned results are read-only snapshots. `compared_values` on findings, evidence history and
 events is a read-only dict (`FrozenValues`): assignment, deletion, `update`, `pop`, `clear`,
