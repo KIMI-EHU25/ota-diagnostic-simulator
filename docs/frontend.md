@@ -142,6 +142,34 @@ invented-source test (`frontend/tests/fixtures/inventedSource.ts` +
 with other vehicle codes, one report at a time, no seek, no speed choices and an
 interruption with recovery.
 
+## Three documents: technician, lab and evaluation
+
+The live build has three HTML files with a start file each: `live.html` (the technician, everything
+described above), `lab.html` (`src/lab/`) and `evaluation.html` (`src/evaluation/`). The lab chooses
+what is simulated and the evaluation knows the truth, so neither may reach the technician. Lab and
+evaluation are not built yet: they show the common head and say so. `/` leads to `live.html`.
+
+What all three share is neutral: `src/format/`, `src/styles.css`, `src/source/live/ask.ts` and
+`src/frame/` (head, notice and links; one pattern each for loading, empty, no connection and error).
+Each document has one style sheet of its own that imports the shared ones. The comparison page also
+belongs to the published recorded page, which has no links. `import.meta.env.LIVE_DOCUMENT` is set
+only in the live build and chooses the head there.
+
+Links between documents are ordinary links; inside the technician's document the view changes
+without a new page. The head has: for the technician Overview, History (`?view=history`, not built
+yet) and Lab, for the lab and the evaluation Overview. The technician has no link to the evaluation.
+
+| What is kept apart | Checked by |
+|---|---|
+| Imports: no document imports from another one, in any form, also not in a style sheet | the rule `architecture/boundaries` in `eslint.config.mjs`, `tests/contexts-imports.test.ts` |
+| Built files: every file a document can load, shared pieces included, has no route and no code of another one, and no service worker, shared worker or IndexedDB | `tests/contexts-build.test.ts` with `tests/support/contexts.ts` |
+| Requests: everything that leaves the browser is in the list of its document | `e2e-live/contexts.spec.ts` with `e2e-live/support/requests.ts`, the only place of the list |
+| From the lab to the technician goes the session ID in the address and nothing else | `e2e-live/contexts.spec.ts` with `e2e-live/support/handover.ts` |
+
+Each of these tests also plants the breach it looks for and must find it. `watched()` in
+`requests.ts` opens a browser window whose traffic goes through a proxy of the test, so that it sees
+streams, downloads, beacons and workers as well.
+
 ## The page of one vehicle
 
 `live.html?session=ID` shows one session in detail; `&run=ID,ID,ID` beside it is the way back to

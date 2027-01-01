@@ -36,7 +36,7 @@ appear, open:
 
 | Address | What it is |
 |---|---|
-| <http://localhost:5173> | the live comparison |
+| <http://localhost:5173> | the technician's page with the live comparison; its head links to the other pages |
 | <http://localhost:8000/docs> | the API documents |
 | <http://localhost:8000/api/v1/health/ready> | 200 when backend and database are ready |
 

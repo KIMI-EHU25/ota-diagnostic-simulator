@@ -256,6 +256,28 @@ def check_hardening(stack: Stack, details: dict[str, dict[str, Any]]) -> None:
         check(ok, f"{service}: the same seen from inside")
 
 
+def check_documents() -> None:
+    """Technician, lab and evaluation: three documents, each with a program of its own."""
+
+    programs = set()
+    for name, title in (
+        ("live", "live comparison"),
+        ("lab", "lab"),
+        ("evaluation", "evaluation"),
+    ):
+        status, body = call("GET", f"{PAGE}/{name}.html")
+        html = body.decode(errors="replace")
+        right = status == 200 and f"<title>OTA Diagnostic Simulator — {title}</title>" in html
+        check(right, f"{name}.html is the document of its own: {status}")
+        files = re.findall(r'(?:src|href)="\./(assets/[^"]+)"', html)
+        missing = [file for file in files if not answers(f"{PAGE}/{file}")]
+        check(len(files) >= 2 and not missing, f"{name}.html: its files are there {missing}")
+        programs.add(next(iter(re.findall(r'<script[^>]+src="([^"]+)"', html)), name))
+    check(len(programs) == 3, "three start files")
+    check(call("GET", PAGE)[1] == call("GET", f"{PAGE}/live.html")[1], f"{PAGE} opens live.html")
+    check(call("GET", f"{PAGE}/nothing.html")[0] == 404, "an unknown address is 404")
+
+
 def check_contents(stack: Stack) -> None:
     names = " -o ".join(f"-name '{name}'" for name in ("test", "tests*", "e2e*", "recording"))
     look = f"find . \\( -name node_modules -o -name .venv \\) -prune -o \\( {names} \\) -print"
@@ -365,7 +387,7 @@ def scenario(stack: Stack) -> None:
     for image, answer in zip(images, asked, strict=True):
         check_platforms(image, answer.result())
     wait_for("the page answers", lambda: answers(PAGE), 30)
-    check(b"live comparison" in call("GET", PAGE)[1], f"{PAGE} opens the live comparison")
+    check_documents()
     check(answers(f"{API}/docs"), f"{API}/docs")
     check(answers(f"{API}/api/v1/health/ready"), f"{API}/api/v1/health/ready")
     versions = stack.run("scripts/check-versions.sh", "--containers", must=False)
