@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import type { Page } from '@playwright/test';
 import { API, LIVE } from './live';
 
@@ -20,18 +21,23 @@ function configure(id: string, change: Record<string, unknown>): void {
   execFileSync('psql', [url, '-XAtq', '-v', 'ON_ERROR_STOP=1', '-c', sql]);
 }
 
+/** A vehicle code that says nothing: ten random characters, the same kind for every scenario. */
+export const neutralCode = (): string =>
+  `SYN-${[...randomBytes(10)].map((one) => '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ'[one % 36]).join('')}`;
+
 /** A session of its own, made and started through the API and not by a page. */
 export async function newSession(
   scenario: string,
   speed: number | 'instant',
   change?: Record<string, unknown>,
+  code?: string,
 ): Promise<string> {
   const listed = (await (await fetch(`${API}/scenarios?limit=50`)).json()) as {
     items: { id: string; slug: string }[];
   };
   made += 1;
   const vehicle = await post('/vehicles', {
-    synthetic_code: `SYN-ONE-${Date.now().toString(36)}-${made}`,
+    synthetic_code: code ?? `SYN-ONE-${Date.now().toString(36)}-${made}`,
     profile: 'synthetic-sedan-lr-v1',
     last_confirmed_version: 'SYN-1.4.0',
   });
