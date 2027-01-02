@@ -1,0 +1,155 @@
+/* The overview, the history and their tables; only the technician's document has this file. */
+.begin {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  align-items: center;
+}
+
+.begin .btn {
+  font-size: 15px;
+  padding: 9px 16px;
+  text-decoration: none;
+}
+
+.begin .sub {
+  flex-basis: 100%;
+}
+
+.reading-note {
+  color: var(--ink2);
+  font-size: 13px;
+}
+
+.reading-note[data-old] {
+  border-left: 3px solid var(--med);
+  color: var(--ink);
+  padding-left: 10px;
+}
+
+.figures {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  margin: 0;
+}
+
+.figure {
+  border: 1px solid var(--line);
+  padding: 9px 11px;
+}
+
+.figure dt,
+.figure small {
+  color: var(--ink2);
+  font-size: 12.5px;
+}
+
+.figure dd {
+  margin: 0;
+}
+
+.figure small {
+  display: block;
+  margin-top: 2px;
+}
+
+.figure .number {
+  font-size: 20px;
+  font-weight: 600;
+}
+
+/* Inside a page that has its heading already. */
+.vehicle-page .state-panel {
+  margin: 0;
+  max-width: none;
+}
+
+.state-panel h2 {
+  font-size: 18px;
+}
+
+/* Not a number, and it does not look like one: another shape, weight and frame. */
+.no-data {
+  border: 1px dashed var(--edge);
+  display: inline-block;
+  font-style: italic;
+  padding: 3px 8px;
+}
+
+.figures + .sub,
+.figures + .session-scroll,
+.session-scroll + .sub {
+  margin-top: 10px;
+}
+
+.session-scroll {
+  overflow-x: auto;
+}
+
+.sessions {
+  border-collapse: collapse;
+  width: 100%;
+}
+
+.vehicle-page .panel .sessions th,
+.vehicle-page .panel .sessions td {
+  border-bottom: 1px solid var(--line);
+  font-weight: 400;
+  overflow-wrap: normal;
+  padding: 7px 14px 7px 0;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.vehicle-page .panel .sessions thead th {
+  color: var(--ink2);
+  font-weight: 600;
+}
+
+/* The link of a row covers the whole row; the buttons lie above it. */
+.sessions tbody tr {
+  position: relative;
+}
+
+.sessions tbody th a::after {
+  content: '';
+  inset: 0;
+  position: absolute;
+}
+
+.sessions tbody tr:hover {
+  background: var(--sunk);
+}
+
+.sessions .btn {
+  position: relative;
+  z-index: 1;
+}
+
+/* On a phone the long ID takes two or three lines, so that the vehicle stands beside it. */
+@media (max-width: 600px) {
+  .vehicle-page .panel .sessions tbody th {
+    min-width: 128px;
+    white-space: normal;
+  }
+}
+
+.save-report {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  margin-top: 8px;
+}
+
+.save-result {
+  color: var(--ink2);
+  font-size: 13px;
+  min-height: 1.4em;
+}
+
+.pages {
+  display: flex;
+  gap: 16px;
+}

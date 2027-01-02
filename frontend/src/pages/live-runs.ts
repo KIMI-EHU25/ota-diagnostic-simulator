@@ -50,6 +50,11 @@ export function vehicleAddress(id: string, run: readonly string[] | null | undef
   return `?session=${encodeURIComponent(id)}${back}`;
 }
 
+/** The newest page of the history, or the one behind a cursor of the server. */
+export function historyAddress(cursor: string | null): string {
+  return `?view=history${cursor === null ? '' : `&cursor=${encodeURIComponent(cursor)}`}`;
+}
+
 /** A second click while one creation is in flight does nothing. */
 export class NewRunGate {
   private busy = false;

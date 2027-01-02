@@ -156,8 +156,7 @@ belongs to the published recorded page, which has no links. `import.meta.env.LIV
 only in the live build and chooses the head there.
 
 Links between documents are ordinary links; inside the technician's document the view changes
-without a new page. The head has: for the technician Overview, History (`?view=history`, not built
-yet) and Lab, for the lab and the evaluation Overview. The technician has no link to the evaluation.
+without a new page. The head has: for the technician Overview, History (`?view=history`) and Lab, for the lab and the evaluation Overview. The technician has no link to the evaluation.
 
 | What is kept apart | Checked by |
 |---|---|
@@ -169,6 +168,23 @@ yet) and Lab, for the lab and the evaluation Overview. The technician has no lin
 Each of these tests also plants the breach it looks for and must find it. `watched()` in
 `requests.ts` opens a browser window whose traffic goes through a proxy of the test, so that it sees
 streams, downloads, beacons and workers as well.
+
+## Overview and history
+
+`live.html` without a parameter is the overview (`pages/OverviewPage.tsx`), `?view=history` the
+list of all sessions (`pages/HistoryPage.tsx`), 25 on a page, and `&cursor=C` one of its pages.
+
+- `source/live/reading.ts` reads for both. It keeps the last answer with the time it is from, and
+  the reason when the newest try brought nothing. It asks again when the window is shown, every
+  5 s while a session runs or nobody answers, and never in a hidden window.
+- An old answer stays on the page and says how old it is. It is never shown as if it were from now.
+- "No data" stands where there is nothing to divide by or to measure; a real zero is a number.
+- "Launch Demo Scenario" is an ordinary link to the lab with a neutral vehicle code. Two clicks
+  within a second are one press and have the same code; afterwards the link has a new one.
+- The server pages forward only. "Newer" is there when this window has come through the page
+  before; "Newest" always is.
+- A duration in a list counts from the start of the simulation, as the session has it. The
+  durations of the overview count from the first report of the download.
 
 ## The page of one vehicle
 

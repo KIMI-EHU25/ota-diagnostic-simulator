@@ -69,7 +69,11 @@ test('three documents with one head; / leads to the technician; lab and evaluati
     await expect(button(page, 'Compare 50% Conditions')).toBeVisible();
     expect((await fetch(at('/nothing.html'))).status).toBe(404);
     expect(window.refused()).toEqual([]);
-    expect(window.asked().filter(({ url }) => url.includes('/api/'))).toEqual([]);
+    // The overview and the history read; the lab and the evaluation ask for nothing yet.
+    const read = window.asked().filter(({ url }) => url.includes('/api/'));
+    expect(
+      new Set(read.map(({ by, method, url }) => `${by} ${method} ${new URL(url).pathname}`)),
+    ).toEqual(new Set(['technician GET /api/v1/overview', 'technician GET /api/v1/sessions']));
     expect(errors).toEqual([]);
     await window.close();
   }
@@ -204,11 +208,20 @@ test('a blind session, walked through completely: nothing is asked that is not i
   await page.getByText('The same as a table').click();
   expect(await handover.look(page, id)).toEqual([]);
   await expect(page.locator('.link-state')).toHaveText('Ended');
-  await page.getByRole('link', { name: 'To the live comparison' }).click();
+  await page.getByRole('link', { name: 'To the overview' }).click();
 
-  // The history has no list yet; when it has one, every vehicle in it opens as here.
+  // From the overview and from the history to the same session, and its report from the list.
+  await page.getByRole('link', { name: id, exact: true }).click();
+  await expect(page.locator('.link-state')).toHaveText('Ended');
   await head(page, 'History').click();
-  await expect(page.getByRole('heading', { level: 1, name: 'History' })).toBeVisible();
+  const row = page.locator(`tr[data-session="${id}"]`);
+  for (const format of ['HTML', 'JSON']) {
+    const saved = page.waitForEvent('download');
+    await row.getByRole('button', { name: format }).click();
+    await (await saved).path();
+  }
+  await row.getByRole('link').click();
+  await expect(page.locator('.link-state')).toHaveText('Ended');
   await head(page, 'Overview').click();
 
   const ids = await startRun(page);

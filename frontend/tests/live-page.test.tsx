@@ -543,11 +543,12 @@ describe('the live page address and creation rules', () => {
     expect(readRunAddress('?run=x,y,z')).toEqual({ kind: 'invalid' });
   });
 
-  it('opens with one sentence and the button, and sends no request before the click', () => {
+  it('opens with both ways to begin, and sends no command before the click', () => {
     const fetchSpy = vi.fn();
     vi.stubGlobal('fetch', fetchSpy);
     const html = renderToStaticMarkup(<LiveApp />);
-    expect(html).toContain('Live comparison of three synthetic vehicles');
+    expect(html).toContain('<h1>Overview</h1>');
+    expect(html).toContain('Launch Demo Scenario');
     expect(html).toContain('Compare 50% Conditions');
     expect(fetchSpy).not.toHaveBeenCalled();
     vi.unstubAllGlobals();

@@ -1,5 +1,5 @@
 import { useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
-import type { ComparisonSource } from '@/source';
+import type { ComparisonSource, ReportFormat } from '@/source';
 import { ASSESSMENT_WORDS, runWords } from '@/diagnosis/detail';
 import type { FindingView } from '@/contracts';
 import { NO_CAUSE_NOTE, assessVehicle, nextCheckText, titleForFinding } from '@/diagnosis';
@@ -44,6 +44,15 @@ export function VehiclePage({ source, back }: { source: ComparisonSource; back: 
     [vehicle, detail, t0],
   );
   const [opened, setOpened] = useState<ReadonlySet<string>>(new Set());
+  const [saved, setSaved] = useState('');
+  const save = (format: ReportFormat): void => {
+    const what = `${format.toUpperCase()} report`;
+    setSaved(`${what}: asked for`);
+    void source.saveReport?.(state.vehicleSessionIds?.[code] ?? '', format).then((results) => {
+      if (results) setSaved(`${what}: ${results[0]?.reason ?? 'not saved'}`);
+    });
+  };
+  const code = vehicle?.vehicle.synthetic_code ?? '';
   const findings = vehicle?.findings;
   const evidence = detail?.history.evidence;
   /** The reports of all opened findings, now and in their history, for the charts. */
@@ -118,6 +127,25 @@ export function VehiclePage({ source, back }: { source: ComparisonSource; back: 
                   ? 'No download was reported yet, so times count from the start of the simulation.'
                   : 'Times count from the first report of the download.'}
               </p>
+              {source.saveReport !== undefined && (
+                <div className="save-report">
+                  <span>Save the report</span>
+                  {(['html', 'json'] as const).map((format) => (
+                    <button
+                      key={format}
+                      type="button"
+                      className="btn btn-small"
+                      onClick={() => save(format)}
+                    >
+                      {format.toUpperCase()}
+                      <span className="vh"> report of {code}</span>
+                    </button>
+                  ))}
+                  <span className="save-result" role="status">
+                    {saved}
+                  </span>
+                </div>
+              )}
             </div>
             <div
               className={`vehicle-now${notCurrent ? ' is-not-current' : ''}`}

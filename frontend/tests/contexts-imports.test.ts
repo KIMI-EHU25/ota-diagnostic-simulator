@@ -85,8 +85,9 @@ describe('a document imports only its own files and what all of them share', () 
     expect(loads).toEqual({
       'styles.css': [],
       'vehicle.css': [],
+      'sessions.css': [],
       'frame/frame.css': [],
-      'technician.css': ['./styles.css', './frame/frame.css', './vehicle.css'],
+      'technician.css': ['./styles.css', './frame/frame.css', './vehicle.css', './sessions.css'],
       'lab/lab.css': ['../styles.css', '../frame/frame.css'],
       'evaluation/evaluation.css': ['../styles.css', '../frame/frame.css'],
     });

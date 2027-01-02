@@ -158,7 +158,7 @@ test('looking changes nothing: no command, no new event, no new session, no new 
   await expect(page.locator('.link-state')).toHaveText('Ended');
   await page.reload();
   await expect(page.locator('.link-state')).toHaveText('Ended');
-  await page.getByRole('link', { name: 'To the live comparison' }).click();
+  await page.getByRole('link', { name: 'To the overview' }).click();
   await expect(page.getByRole('button', { name: 'Compare 50% Conditions' })).toBeVisible();
   await page.close();
   expect(log.length).toBeGreaterThan(0);

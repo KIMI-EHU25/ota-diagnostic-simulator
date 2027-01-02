@@ -14,11 +14,16 @@ const post = async (path: string, body?: unknown): Promise<{ id: string }> => {
 };
 let made = 0;
 
-/** Changes what the simulation of a session does, in the database of this test. */
-function configure(id: string, change: Record<string, unknown>): void {
+/** Changes something in the database of this test, as its owner. */
+export function changeStored(sql: string): void {
   const url = process.env.OTA_MIGRATION_DATABASE_URL!.replace('+asyncpg', '');
-  const sql = `UPDATE private.simulation_configs SET config = config || '${JSON.stringify(change)}'::jsonb WHERE session_id = '${id}'`;
   execFileSync('psql', [url, '-XAtq', '-v', 'ON_ERROR_STOP=1', '-c', sql]);
+}
+
+/** Changes what the simulation of a session does. */
+function configure(id: string, change: Record<string, unknown>): void {
+  const sql = `UPDATE private.simulation_configs SET config = config || '${JSON.stringify(change)}'::jsonb WHERE session_id = '${id}'`;
+  changeStored(sql);
 }
 
 /** A vehicle code that says nothing: ten random characters, the same kind for every scenario. */

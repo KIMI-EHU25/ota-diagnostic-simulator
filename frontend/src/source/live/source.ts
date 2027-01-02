@@ -23,6 +23,7 @@ import type {
 import { ANSWER_MS, NoAnswer, StrangeAnswer, ask as askWith, ticks } from './ask';
 import { LIMITS, LiveClient } from './client';
 import { RetryWait } from './backoff';
+import { NOT_REACHED, NO_ANSWER, isObject, saveReportFile, serverWords, whyNot } from './report';
 import { MissingField, readDetail, readLiveVehicle, reportOf, type LiveVehicleRead } from './read';
 import { readSse } from './sse';
 import { parseEvent } from './validate';
@@ -59,13 +60,9 @@ const LIVE_SPEEDS = [10, 30, 60, 120] as const;
 const TERMINAL = new Set(['FINISHED', 'CANCELLED']);
 const PAUSED = new Set(['OPERATOR_PAUSED', 'RESTART_PAUSED']);
 const NOT_CREATED = 'No new run was created.';
-const REPORT_TYPES = { html: 'text/html', json: 'application/json' } as const;
 const PERHAPS_CREATED =
   'It is not known whether a new run was created. Press Compare 50% Conditions again: the same request is used.';
-const NO_ANSWER = `No answer after ${ANSWER_MS / 1000} s.`;
 const AT_STOP = 'it stands at the shared stop until all are there.';
-const NOT_REACHED = 'The server could not be reached.';
-const STRANGE = 'The answer did not come from the simulator. Is there a sign-in page in between?';
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 /** After a command the state is read; this long at least, also when the command took all the time. */
 const READ_AFTER_MS = 1_000;
@@ -80,34 +77,10 @@ const CAPABILITIES: SourceCapabilities = {
   checkpoints: [],
 };
 
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 /** The virtual time of a vehicle as it was read last; -1 before its start. */
 function timeOf(client: LiveClient): number {
   const session = client.view?.session;
   return session === undefined || session.runner_state === 'CREATED' ? -1 : session.sim_ms;
-}
-
-/** A virtual time that a report names; both its forms use the same words for it. */
-function timeIn(report: string, field: string): number | null {
-  const found = report.match(new RegExp(`${field}[ _]sim_ms(?:":|</td><td>)(\\d+)`));
-  return found === null ? null : Number(found[1]);
-}
-
-/** The vehicle and the moment that the report itself names; no moment is guessed. */
-function reportName(code: string, report: string, format: ReportFormat): string {
-  const at = timeIn(report, 'cutoff');
-  const began = timeIn(report, 'download[ _]started');
-  const moment = at === null || began === null ? '' : `-t${Math.floor((at - began) / 1000)}s`;
-  return `ota-report-${code}${moment}.${format}`;
-}
-
-/** Why nobody knows whether a command was carried out. */
-function whyNot(error: unknown): string {
-  if (error instanceof NoAnswer) return NO_ANSWER;
-  return error instanceof StrangeAnswer ? STRANGE : NOT_REACHED;
 }
 
 /** One press of a control: what it wants, and how those who wait for its result hear of it. */
@@ -129,19 +102,6 @@ interface Reply {
   ok: boolean;
   status: number;
   reason: string | null;
-}
-
-async function serverWords(response: Response): Promise<string> {
-  try {
-    const body: unknown = await response.json();
-    if (isObject(body) && typeof body.message === 'string' && body.message.length > 0)
-      return body.message;
-    if (isObject(body) && typeof body.code === 'string')
-      return `The server refused the request (${body.code}).`;
-  } catch {
-    /* no JSON body */
-  }
-  return `The server answered ${response.status}.`;
 }
 
 function emptyState(speed: number): SourceState {
@@ -1234,30 +1194,14 @@ export function createLiveSource(options: LiveSourceOptions = {}): LiveCompariso
     lastFailed = null;
     unsavedReport = null;
     const code = String(client.view?.session.synthetic_code ?? vehicleId);
-    try {
-      const reply = await ask(
-        `/sessions/${vehicleId}/report?format=${format}`,
-        { headers: { Accept: REPORT_TYPES[format] } },
-        async (response) => ({
-          status: response.status,
-          text: response.ok ? await response.text() : await serverWords(response),
-        }),
-      );
-      if (reply.status >= 400) {
-        const unconfirmed = [502, 503, 504].includes(reply.status);
-        if (unconfirmed) unsavedReport = { vehicleId, format };
-        return [outcome(vehicleId, unconfirmed ? 'not-confirmed' : 'refused', reply.text)];
-      }
-      // A sign-in page that repeats the address names the vehicle too, but no cutoff.
-      if (!reply.text.includes(vehicleId) || timeIn(reply.text, 'cutoff') === null)
-        return [outcome(vehicleId, 'refused', 'The answer is not the report of this vehicle.')];
-      const name = reportName(code, reply.text, format);
-      browserWindow.save(name, new Blob([reply.text], { type: REPORT_TYPES[format] }));
-      return [outcome(vehicleId, 'done', `saved as ${name}`)];
-    } catch (error) {
-      unsavedReport = { vehicleId, format };
-      return [outcome(vehicleId, 'not-confirmed', whyNot(error))];
-    }
+    const saved = await saveReportFile(
+      (path, init, read) => ask(path, init, read),
+      (name, content) => browserWindow.save(name, content),
+      { id: vehicleId, code },
+      format,
+    );
+    if (saved.outcome === 'not-confirmed') unsavedReport = { vehicleId, format };
+    return [outcome(vehicleId, saved.outcome, saved.reason)];
   }
 
   function startComparison(): Promise<CommandResult> {

@@ -1,10 +1,22 @@
 import { StrictMode, useEffect, useRef, useState, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import './technician.css';
-import { createLiveSource } from '@/source/live';
-import type { LiveComparisonSource } from '@/source/live';
-import { Empty, Loading, Page, PageLink } from '@/frame';
+import {
+  ask,
+  createLiveSource,
+  createOverview,
+  createSessionPage,
+  saveReportFile,
+  thisWindow,
+  type LiveComparisonSource,
+  type Reading,
+  type SessionRow,
+} from '@/source/live';
+import type { ReportFormat } from '@/source';
+import { Loading, Page, PageLink } from '@/frame';
 import { ComparisonPage } from '@/pages/ComparisonPage';
+import { HistoryPage, type Saved } from '@/pages/HistoryPage';
+import { OverviewPage } from '@/pages/OverviewPage';
 import { TechnicianHead, TechnicianPlaceContext } from '@/pages/TechnicianHead';
 import { VehiclePage } from '@/pages/VehiclePage';
 import {
@@ -26,6 +38,49 @@ function addressKey(address: AddressRun): string {
   return address.kind === 'run' ? address.ids.join(',') : address.kind;
 }
 
+const NOTHING_STATE = { data: null, readAt: null, problem: null, busy: false };
+/** Before the first question, and where nothing can be asked, for example in a test. */
+const NOTHING_READ: Reading<never> = {
+  getState: () => NOTHING_STATE,
+  subscribe: () => () => undefined,
+  read: () => Promise.resolve(),
+  dispose: () => undefined,
+};
+
+/** Reads for as long as the view is open. */
+function useReadingWhileOpen<T>(make: () => Reading<T>, key: string): Reading<T> {
+  const [made, setMade] = useState<{ key: string; reading: Reading<T> } | null>(null);
+  useEffect(() => {
+    const reading = make();
+    setMade({ key, reading });
+    void reading.read();
+    return () => reading.dispose();
+    // `make` belongs to the key.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key]);
+  return made?.key === key ? made.reading : NOTHING_READ;
+}
+
+function OverviewView(props: Omit<Parameters<typeof OverviewPage>[0], 'reading'>) {
+  return <OverviewPage reading={useReadingWhileOpen(createOverview, 'overview')} {...props} />;
+}
+
+async function saveReport(row: SessionRow, format: ReportFormat): Promise<Saved> {
+  const { signal } = new AbortController();
+  return saveReportFile(
+    (path, init, read) => ask(fetch, `/api/v1${path}`, { ...init, signal }, read),
+    thisWindow().save,
+    row,
+    format,
+  );
+}
+
+function HistoryView(props: Omit<Parameters<typeof HistoryPage>[0], 'reading' | 'onSave'>) {
+  const { cursor } = props;
+  const reading = useReadingWhileOpen(() => createSessionPage(cursor), `history ${cursor ?? ''}`);
+  return <HistoryPage key={cursor ?? ''} reading={reading} onSave={saveReport} {...props} />;
+}
+
 export function LiveApp({ initialSearch }: { initialSearch?: string } = {}) {
   const readInitial = (): AddressRun =>
     initialSearch !== undefined ? readRunAddress(initialSearch) : currentAddress();
@@ -36,6 +91,8 @@ export function LiveApp({ initialSearch }: { initialSearch?: string } = {}) {
   const addressRef = useRef<AddressRun>(address);
   const gate = useRef(new NewRunGate());
   const keeper = useRef(new AddressKeeper());
+  /** For each page of the history the one before it, as far as this window has come. */
+  const newerOf = useRef(new Map<string, string | null>());
 
   const searchNow = (): string => (typeof window === 'undefined' ? '' : window.location.search);
 
@@ -132,7 +189,7 @@ export function LiveApp({ initialSearch }: { initialSearch?: string } = {}) {
               to={address.run === null ? '?' : runAddress(address.run)}
               open={() => openView(address.run === null ? '' : runAddress(address.run))}
             >
-              {address.run === null ? 'To the live comparison' : 'Back to the comparison'}
+              {address.run === null ? 'To the overview' : 'Back to the comparison'}
             </PageLink>
           }
         />
@@ -188,31 +245,22 @@ export function LiveApp({ initialSearch }: { initialSearch?: string } = {}) {
     }
 
     if (address.kind === 'history') {
+      const { cursor } = address;
       return (
-        <Page head={<TechnicianHead />}>
-          <Empty title="History">Not built yet.</Empty>
-        </Page>
+        <HistoryView
+          cursor={cursor}
+          newer={cursor === null ? undefined : newerOf.current.get(cursor)}
+          onOpen={(search, older) => {
+            const next = readRunAddress(search);
+            if (older && next.kind === 'history' && next.cursor !== null)
+              newerOf.current.set(next.cursor, cursor);
+            openView(search);
+          }}
+        />
       );
     }
 
-    return (
-      <Page head={<TechnicianHead />}>
-        <section className="state-panel">
-          <h1>Live comparison of three synthetic vehicles</h1>
-          <p>
-            A local live simulation with synthetic data, run against the backend on this computer.
-          </p>
-          <button
-            type="button"
-            className="btn btn-primary"
-            disabled={creating}
-            onClick={() => void newRun()}
-          >
-            Compare 50% Conditions
-          </button>
-        </section>
-      </Page>
-    );
+    return <OverviewView creating={creating} onCompare={() => void newRun()} onOpen={openView} />;
   }
 
   const here =
