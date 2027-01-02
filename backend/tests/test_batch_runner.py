@@ -457,3 +457,24 @@ def test_argument_and_output_errors_exit_two_without_creating_or_overwriting_any
     assert completed.returncode == 2
     assert "cannot create" in completed.stderr
     assert not (tmp_path / "missing-parent").exists()
+
+
+def test_the_documents_give_the_numbers_of_the_published_command(tmp_path: Path) -> None:
+    """The README and docs/batch-run.md name results of one command; this is that command."""
+
+    output = tmp_path / "out"
+    finished = subprocess.run(
+        [sys.executable, str(SCRIPT), "--sessions", "200", "--seed", "1000", "--output", output],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    first, *rest = finished.stdout.strip().splitlines()
+    page = (ROOT / "docs" / "batch-run.md").read_text(encoding="utf-8")
+    shown = page.split("prints:", 1)[1].split("```", 2)[1].strip().splitlines()[1:]
+    assert shown == [first.rsplit(" in ", 1)[0] + " in ... s", *rest]
+    checks = f"{200 * len(EXPECTED_FIELDS):,}"
+    assert f"{len(EXPECTED_FIELDS)} checks\nper session, {checks} in all" in page
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert f"validating {checks} expected conditions" in readme

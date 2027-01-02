@@ -8,7 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 EXACT_REGRESSION_SENTENCE = (
     "Executed 200 deterministic regression sessions across four predefined OTA scenarios, "
-    "validating 2,400 expected conditions."
+    "validating 2,800 expected conditions."
 )
 FOLLOW_UP_SENTENCE = (
     "Each scenario runs 50 times with identical results; this is a regression test, "

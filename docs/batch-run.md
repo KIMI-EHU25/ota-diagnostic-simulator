@@ -28,15 +28,20 @@ four sessions.
 The command exits 0 and prints:
 
 ```text
-200/200 sessions passed all 12 checks in ... s
+200/200 sessions passed all 14 checks in ... s
 passed per case: healthy 50, actual_stall 50, stale_display 50, missing_telemetry 50
-sessions.csv sha256: 9b54e59ac054167e8ef3f27e4bfaa2efe429c969255227cbf3c2910b9755faaf
+sessions.csv sha256: 9d7791bdb7f7dbee2134241fd156456d923e084242909dc65acfd08db61d789b
 ```
 
-`...` is the wall-clock duration and changes between runs. The two recorded runs on
-2026-12-23 both exited 0 with 200/200 passing, 50 per case, 12 checks per session and
-4 distinct report histories. Their `sessions.csv` files were byte-identical and hashed
-to the value above. The SHA-256 can be checked with `shasum -a 256 batch-out/sessions.csv`
+`...` is the wall-clock duration and changes between runs. Recorded runs with the source of
+v0.2.0-beta.2 and with `main` on 2027-01-01 exited 0 with 200/200 passing, 50 per case, 14 checks
+per session, 2,800 in all, and 4 distinct report histories. Their `sessions.csv` files were
+byte-identical and hashed to the value above.
+
+Up to v0.2.0-beta.1 there were 12 checks per session, 2,400 in all, and the hash was
+`9b54e59ac054167e8ef3f27e4bfaa2efe429c969255227cbf3c2910b9755faaf`. The two
+checks of the assessment came with v0.2.0-beta.2. This page and the README of that release still
+gave the old numbers; that was a mistake in the documents, not in the program. The SHA-256 can be checked with `shasum -a 256 batch-out/sessions.csv`
 (or `sha256sum` on Linux) and is also stored in `summary.json`.
 
 Exit codes:
@@ -75,9 +80,9 @@ replayed events with the live run's events.
 
 ## `sessions.csv` columns
 
-There is one row per session, in session order. The 12 columns from
+There is one row per session, in session order. The 14 columns from
 `last_reported_bytes` through `all_events` are the checks compared with `EXPECTED`;
-`history_sha256`, `result` and `mismatches` are not part of the 12.
+`history_sha256`, `result` and `mismatches` are not part of the 14.
 
 | Column | Meaning |
 |---|---|
@@ -92,10 +97,12 @@ There is one row per session, in session order. The 12 columns from
 | `current_connected` | connection flag from that report, or `UNKNOWN` when telemetry is stale |
 | `current_throughput_mbps` | throughput from that report, or `UNKNOWN` when telemetry is stale |
 | `checkpoint_summary` | diagnostic summary at the checkpoint |
+| `checkpoint_assessment` | assessment at the checkpoint |
 | `checkpoint_findings` | findings at the checkpoint as `CODE STATUS@seconds` |
 | `observed_outcome` | outcome the delivered reports support by the end of the run |
 | `last_report_s` | source time of the final delivered report of the whole run |
 | `final_summary` | diagnostic summary after the run ends |
+| `final_assessment` | assessment after the run ends |
 | `all_events` | every diagnostic event of the run as `CODE EVENT@seconds` |
 | `history_sha256` | fingerprint of the delivered report history, without `vehicle_id` |
 | `result` | `PASS`, `FAIL`, or `ERROR` for a session that raised |
@@ -103,7 +110,7 @@ There is one row per session, in session order. The 12 columns from
 
 ## Expected outcome overview
 
-The full 12 expected values for each case are the `EXPECTED` table in
+The full 14 expected values for each case are the `EXPECTED` table in
 `scripts/run_batch.py`.
 
 | Case | At the 600 s checkpoint | Observed outcome | Final summary | Events |
@@ -137,7 +144,7 @@ Both are `null` if the script cannot run `git`.
 - It is not a measure of accuracy on real vehicles. All vehicles, reports, timings and
   expected values are synthetic and hand-written, and the thresholds are not Tesla
   thresholds.
-- It does not verify every diagnostic field. Only the 12 fields in `EXPECTED` per
+- It does not verify every diagnostic field. Only the 14 fields in `EXPECTED` per
   session are checked; evidence payloads, severities, thresholds, reasons and the
   completeness of the finding history are not. `history_sha256` detects that histories
   differ or changed, but having four distinct histories is not itself a correctness
