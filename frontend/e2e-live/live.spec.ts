@@ -62,7 +62,8 @@ test('way of a person: create, stop at 600, values, play, three ends', async ({ 
   const log = requests(page);
   await openLive(page);
   await expect(page.getByRole('button', { name: 'Compare 50% Conditions' })).toBeVisible();
-  expect(log).toEqual([]);
+  // The overview reads its numbers; nothing is commanded before the press.
+  expect(log.filter((line) => line !== 'GET /api/v1/overview')).toEqual([]);
   await page.getByRole('button', { name: 'Compare 50% Conditions' }).dblclick();
   await page.waitForURL(/\?run=/);
   await page.waitForSelector('text=What does the owner see?');

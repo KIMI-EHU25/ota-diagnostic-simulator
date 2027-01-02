@@ -23,6 +23,7 @@ const ID = '[0-9a-f-]{36}';
 
 /** Everything the page may ask for.  Whatever is not here must not be asked. */
 const ALLOWED = [
+  /^GET \/api\/v1\/overview$/,
   /^GET \/live\.html(\?run=[0-9a-f,-]+)?$/,
   /^GET \/assets\/[\w.-]+\.(js|css)$/,
   /^POST \/api\/v1\/comparisons\/50$/,
