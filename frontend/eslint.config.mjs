@@ -44,10 +44,8 @@ const LAYER_RULES = {
     forbidNames: ['vehicles', 'scenarios'],
     reason: 'diagnosis must not import source, vehicles, scenarios, playback, components or pages',
   },
-  frame: {
-    forbidLayers: ['contracts', 'source', 'playback', 'diagnosis', 'components', 'pages'],
-    reason: 'frame is shared by all documents and must not know any of them',
-  },
+  // What the frame may import follows from the three contexts below.
+  frame: {},
   format: {
     leaf: true,
     reason: 'format is a leaf helper layer and must not import any app layer',

@@ -1,0 +1,1649 @@
+{
+  "healthy": {
+    "truth": {
+      "session_id": "11111111-1111-4111-8111-111111111111",
+      "scenario_slug": "healthy",
+      "scenario_title": "01 Healthy",
+      "seed": 42,
+      "config": {
+        "seed": 42,
+        "faults": {
+          "display_freeze": null,
+          "network_outages": [],
+          "transfer_freeze": null,
+          "checkpoint_losses": [],
+          "verification_failure": false,
+          "telemetry_suppression": null,
+          "post_install_check_failure": false
+        },
+        "idle_ms": 1000,
+        "jitter_ms": 0,
+        "latency_ms": 35,
+        "vehicle_id": "SYN-T-healthy",
+        "precheck_ms": 20000,
+        "watchdog_ms": 14400000,
+        "heartbeat_ms": 5000,
+        "reconnect_ms": 1000,
+        "connecting_ms": 15000,
+        "ready_hold_ms": 5000,
+        "bandwidth_mbps": "10",
+        "target_version": "SYN-1.5.0",
+        "initial_version": "SYN-1.4.0",
+        "installation_ms": 180000,
+        "vehicle_profile": "synthetic-sedan-lr-v1",
+        "verification_ms": 60000,
+        "package_size_bytes": 1000000000,
+        "update_available_ms": 4000,
+        "post_install_check_ms": 10000,
+        "storage_available_bytes": 64000000000
+      },
+      "internal_outcome": "COMPLETED",
+      "failure_reason": null,
+      "installed_version": "SYN-1.5.0",
+      "transitions": [
+        {
+          "event_id": 5,
+          "sim_ms": 1000,
+          "from_stage": "IDLE",
+          "to_stage": "UPDATE_AVAILABLE",
+          "reason": "NORMAL"
+        },
+        {
+          "event_id": 8,
+          "sim_ms": 5000,
+          "from_stage": "UPDATE_AVAILABLE",
+          "to_stage": "PRECHECK",
+          "reason": "NORMAL"
+        },
+        {
+          "event_id": 14,
+          "sim_ms": 25000,
+          "from_stage": "PRECHECK",
+          "to_stage": "CONNECTING",
+          "reason": "NORMAL"
+        },
+        {
+          "event_id": 19,
+          "sim_ms": 40000,
+          "from_stage": "CONNECTING",
+          "to_stage": "DOWNLOADING",
+          "reason": "NORMAL"
+        },
+        {
+          "event_id": 183,
+          "sim_ms": 840000,
+          "from_stage": "DOWNLOADING",
+          "to_stage": "VERIFYING",
+          "reason": "NORMAL"
+        },
+        {
+          "event_id": 197,
+          "sim_ms": 900000,
+          "from_stage": "VERIFYING",
+          "to_stage": "READY_TO_INSTALL",
+          "reason": "NORMAL"
+        },
+        {
+          "event_id": 200,
+          "sim_ms": 905000,
+          "from_stage": "READY_TO_INSTALL",
+          "to_stage": "INSTALLING",
+          "reason": "NORMAL"
+        },
+        {
+          "event_id": 238,
+          "sim_ms": 1085000,
+          "from_stage": "INSTALLING",
+          "to_stage": "POST_INSTALL_CHECK",
+          "reason": "NORMAL"
+        },
+        {
+          "event_id": 242,
+          "sim_ms": 1095000,
+          "from_stage": "POST_INSTALL_CHECK",
+          "to_stage": "COMPLETED",
+          "reason": "NORMAL"
+        }
+      ]
+    },
+    "report": {
+      "content": {
+        "session": {
+          "id": "11111111-1111-4111-8111-111111111111",
+          "vehicle_id": "f745b454-9e49-4155-b2ed-719b50ab2f22",
+          "synthetic_code": "SYN-T-healthy",
+          "vehicle_profile": "synthetic-sedan-lr-v1",
+          "starting_version": "SYN-1.4.0",
+          "target_version": "SYN-1.5.0",
+          "runner_state": "FINISHED",
+          "observed_outcome": "COMPLETED",
+          "engine_version": "0.2.0",
+          "created_at": "2027-01-02T02:06:25.709306Z",
+          "started_at": "2027-01-02T02:06:25.736051Z",
+          "finished_at": "2027-01-02T02:06:28.121893Z"
+        },
+        "cutoff_sim_ms": 1095000,
+        "evidence": {
+          "state": "FINAL",
+          "last_report_source_sim_ms": 1095000,
+          "last_report_delivered_sim_ms": 1095000,
+          "age_ms": null,
+          "download_started_sim_ms": 40000
+        },
+        "readings": {
+          "stage": {
+            "state": "CURRENT",
+            "value": "COMPLETED",
+            "at_sim_ms": 1095000,
+            "last": null
+          },
+          "owner_display_pct": {
+            "state": "CURRENT",
+            "value": "100",
+            "at_sim_ms": 1095000,
+            "last": null
+          },
+          "received_progress_pct": {
+            "state": "CURRENT",
+            "value": "100",
+            "at_sim_ms": 1095000,
+            "last": null
+          },
+          "retained_bytes": {
+            "state": "CURRENT",
+            "value": 1000000000,
+            "at_sim_ms": 1095000,
+            "last": null
+          },
+          "package_size_bytes": {
+            "state": "CURRENT",
+            "value": 1000000000,
+            "at_sim_ms": 1095000,
+            "last": null
+          },
+          "throughput_mbps": {
+            "state": "CURRENT",
+            "value": "0",
+            "at_sim_ms": 1095000,
+            "last": null
+          },
+          "connected": {
+            "state": "CURRENT",
+            "value": true,
+            "at_sim_ms": 1095000,
+            "last": null
+          },
+          "retries": {
+            "state": "CURRENT",
+            "value": 0,
+            "at_sim_ms": 1095000,
+            "last": null
+          },
+          "latency_ms": {
+            "state": "CURRENT",
+            "value": 35,
+            "at_sim_ms": 1095000,
+            "last": null
+          },
+          "storage_available_bytes": {
+            "state": "CURRENT",
+            "value": 64000000000,
+            "at_sim_ms": 1095000,
+            "last": null
+          },
+          "reported_version": {
+            "state": "CURRENT",
+            "value": "SYN-1.5.0",
+            "at_sim_ms": 1095000,
+            "last": null
+          },
+          "eta_ms": {
+            "state": "NOT_APPLICABLE",
+            "value": null,
+            "at_sim_ms": null,
+            "last": null
+          }
+        },
+        "findings": [],
+        "limitations": [
+          "All data are synthetic. Thresholds are design choices, not values of a manufacturer.",
+          "A finding describes what the reports show. It does not name a cause.",
+          "The end of the simulation is an event of the simulator, not of the vehicle."
+        ],
+        "timeline": [
+          {
+            "event_id": 3,
+            "sim_ms": 0,
+            "recorded_at": "2027-01-02T02:06:25.733377Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports IDLE",
+            "occurrence_id": null
+          },
+          {
+            "event_id": 5,
+            "sim_ms": 1000,
+            "recorded_at": "2027-01-02T02:06:25.750400Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports UPDATE_AVAILABLE",
+            "occurrence_id": null
+          },
+          {
+            "event_id": 7,
+            "sim_ms": 5000,
+            "recorded_at": "2027-01-02T02:06:25.759843Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports PRECHECK",
+            "occurrence_id": null
+          },
+          {
+            "event_id": 12,
+            "sim_ms": 25000,
+            "recorded_at": "2027-01-02T02:06:25.801110Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports CONNECTING",
+            "occurrence_id": null
+          },
+          {
+            "event_id": 16,
+            "sim_ms": 40000,
+            "recorded_at": "2027-01-02T02:06:25.833893Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports DOWNLOADING",
+            "occurrence_id": null
+          },
+          {
+            "event_id": 179,
+            "sim_ms": 840000,
+            "recorded_at": "2027-01-02T02:06:27.582187Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports VERIFYING",
+            "occurrence_id": null
+          },
+          {
+            "event_id": 192,
+            "sim_ms": 900000,
+            "recorded_at": "2027-01-02T02:06:27.713785Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports READY_TO_INSTALL",
+            "occurrence_id": null
+          },
+          {
+            "event_id": 194,
+            "sim_ms": 905000,
+            "recorded_at": "2027-01-02T02:06:27.725804Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports INSTALLING",
+            "occurrence_id": null
+          },
+          {
+            "event_id": 231,
+            "sim_ms": 1085000,
+            "recorded_at": "2027-01-02T02:06:28.097251Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports POST_INSTALL_CHECK",
+            "occurrence_id": null
+          },
+          {
+            "event_id": 234,
+            "sim_ms": 1095000,
+            "recorded_at": "2027-01-02T02:06:28.121893Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports COMPLETED",
+            "occurrence_id": null
+          }
+        ]
+      }
+    }
+  },
+  "actual_stall": {
+    "truth": {
+      "session_id": "11111111-1111-4111-8111-111111111111",
+      "scenario_slug": "actual_stall",
+      "scenario_title": "04 A Actual transfer stall",
+      "seed": 42,
+      "config": {
+        "seed": 42,
+        "faults": {
+          "display_freeze": null,
+          "network_outages": [],
+          "transfer_freeze": {
+            "timeout_ms": 300000,
+            "at_download_ms": 400000
+          },
+          "checkpoint_losses": [],
+          "verification_failure": false,
+          "telemetry_suppression": null,
+          "post_install_check_failure": false
+        },
+        "idle_ms": 1000,
+        "jitter_ms": 0,
+        "latency_ms": 35,
+        "vehicle_id": "SYN-T-actual_stall",
+        "precheck_ms": 20000,
+        "watchdog_ms": 14400000,
+        "heartbeat_ms": 5000,
+        "reconnect_ms": 1000,
+        "connecting_ms": 15000,
+        "ready_hold_ms": 5000,
+        "bandwidth_mbps": "10",
+        "target_version": "SYN-1.5.0",
+        "initial_version": "SYN-1.4.0",
+        "installation_ms": 180000,
+        "vehicle_profile": "synthetic-sedan-lr-v1",
+        "verification_ms": 60000,
+        "package_size_bytes": 1000000000,
+        "update_available_ms": 4000,
+        "post_install_check_ms": 10000,
+        "storage_available_bytes": 64000000000
+      },
+      "internal_outcome": "FAILED",
+      "failure_reason": "TRANSFER_TIMEOUT",
+      "installed_version": "SYN-1.4.0",
+      "transitions": [
+        {
+          "event_id": 5,
+          "sim_ms": 1000,
+          "from_stage": "IDLE",
+          "to_stage": "UPDATE_AVAILABLE",
+          "reason": "NORMAL"
+        },
+        {
+          "event_id": 8,
+          "sim_ms": 5000,
+          "from_stage": "UPDATE_AVAILABLE",
+          "to_stage": "PRECHECK",
+          "reason": "NORMAL"
+        },
+        {
+          "event_id": 14,
+          "sim_ms": 25000,
+          "from_stage": "PRECHECK",
+          "to_stage": "CONNECTING",
+          "reason": "NORMAL"
+        },
+        {
+          "event_id": 19,
+          "sim_ms": 40000,
+          "from_stage": "CONNECTING",
+          "to_stage": "DOWNLOADING",
+          "reason": "NORMAL"
+        },
+        {
+          "event_id": 168,
+          "sim_ms": 740000,
+          "from_stage": "DOWNLOADING",
+          "to_stage": "FAILED",
+          "reason": "TRANSFER_TIMEOUT"
+        }
+      ]
+    },
+    "report": {
+      "content": {
+        "session": {
+          "id": "11111111-1111-4111-8111-111111111111",
+          "vehicle_id": "77c41aab-1121-4c0e-a913-db7c20adeb2d",
+          "synthetic_code": "SYN-T-actual_stall",
+          "vehicle_profile": "synthetic-sedan-lr-v1",
+          "starting_version": "SYN-1.4.0",
+          "target_version": "SYN-1.5.0",
+          "runner_state": "FINISHED",
+          "observed_outcome": "FAILED",
+          "engine_version": "0.2.0",
+          "created_at": "2027-01-02T02:06:23.791223Z",
+          "started_at": "2027-01-02T02:06:23.811313Z",
+          "finished_at": "2027-01-02T02:06:25.462105Z"
+        },
+        "cutoff_sim_ms": 740000,
+        "evidence": {
+          "state": "FINAL",
+          "last_report_source_sim_ms": 740000,
+          "last_report_delivered_sim_ms": 740000,
+          "age_ms": null,
+          "download_started_sim_ms": 40000
+        },
+        "readings": {
+          "stage": {
+            "state": "CURRENT",
+            "value": "FAILED",
+            "at_sim_ms": 740000,
+            "last": null
+          },
+          "owner_display_pct": {
+            "state": "CURRENT",
+            "value": "50",
+            "at_sim_ms": 740000,
+            "last": null
+          },
+          "received_progress_pct": {
+            "state": "CURRENT",
+            "value": "50",
+            "at_sim_ms": 740000,
+            "last": null
+          },
+          "retained_bytes": {
+            "state": "CURRENT",
+            "value": 500000000,
+            "at_sim_ms": 740000,
+            "last": null
+          },
+          "package_size_bytes": {
+            "state": "CURRENT",
+            "value": 1000000000,
+            "at_sim_ms": 740000,
+            "last": null
+          },
+          "throughput_mbps": {
+            "state": "CURRENT",
+            "value": "0",
+            "at_sim_ms": 740000,
+            "last": null
+          },
+          "connected": {
+            "state": "CURRENT",
+            "value": true,
+            "at_sim_ms": 740000,
+            "last": null
+          },
+          "retries": {
+            "state": "CURRENT",
+            "value": 0,
+            "at_sim_ms": 740000,
+            "last": null
+          },
+          "latency_ms": {
+            "state": "CURRENT",
+            "value": 35,
+            "at_sim_ms": 740000,
+            "last": null
+          },
+          "storage_available_bytes": {
+            "state": "CURRENT",
+            "value": 64000000000,
+            "at_sim_ms": 740000,
+            "last": null
+          },
+          "reported_version": {
+            "state": "CURRENT",
+            "value": "SYN-1.4.0",
+            "at_sim_ms": 740000,
+            "last": null
+          },
+          "eta_ms": {
+            "state": "NOT_APPLICABLE",
+            "value": null,
+            "at_sim_ms": null,
+            "last": null
+          }
+        },
+        "findings": [
+          {
+            "occurrence_id": "occ_70dc965c13e6f2208bee",
+            "code": "DOWNLOAD_STALLED",
+            "scope": "session",
+            "classification": "OBSERVED_SYMPTOM",
+            "severity": "HIGH",
+            "evidence_grade": "STRONG",
+            "status": "ENDED_UNRESOLVED",
+            "status_reason": null,
+            "present_support": "CLOSED",
+            "first_seen_sim_ms": 440000,
+            "detected_sim_ms": 560000,
+            "last_seen_sim_ms": 740000,
+            "resolved_sim_ms": 740000,
+            "resolution": "ENDED_UNRESOLVED",
+            "sample_refs": [150],
+            "compared_values": {
+              "failure_code": "TRANSFER_TIMEOUT",
+              "terminal_stage": "FAILED"
+            },
+            "threshold": "retained bytes unchanged for >= 120000 ms while fresh, connected and DOWNLOADING",
+            "suggested_next_check": "Check whether the vehicle reports another stage or any other activity. Confirm fresh telemetry, check the vehicle Wi-Fi signal and local internet link, then observe whether retained bytes advance on the next two reports.",
+            "uncertainty": "No new bytes were reported for the stated time. The reports do not show whether the transfer stopped or the vehicle is busy with work that it does not report. No network, server, vehicle or regional cause is identified.",
+            "policy_version": "1.1.0",
+            "evidence_history": [
+              {
+                "phase": "FINDING_OPENED",
+                "sim_ms": 560000,
+                "sample_refs": [89],
+                "compared_values": {
+                  "stage": "DOWNLOADING",
+                  "connected": true,
+                  "retained_bytes": 500000000,
+                  "throughput_mbps": "0.000",
+                  "reports_in_window": 26,
+                  "last_report_sim_ms": 560000,
+                  "first_report_sim_ms": 435000,
+                  "unchanged_elapsed_ms": 120000,
+                  "retained_progress_pct": "50.000",
+                  "displayed_progress_pct": "50.000"
+                },
+                "threshold": "retained bytes unchanged for >= 120000 ms while fresh, connected and DOWNLOADING",
+                "reason": null
+              },
+              {
+                "phase": "FINDING_ENDED_UNRESOLVED",
+                "sim_ms": 740000,
+                "sample_refs": [150],
+                "compared_values": {
+                  "failure_code": "TRANSFER_TIMEOUT",
+                  "terminal_stage": "FAILED"
+                },
+                "threshold": "retained bytes unchanged for >= 120000 ms while fresh, connected and DOWNLOADING",
+                "reason": "CONFIRMED_FAILURE"
+              }
+            ]
+          }
+        ],
+        "limitations": [
+          "All data are synthetic. Thresholds are design choices, not values of a manufacturer.",
+          "A finding describes what the reports show. It does not name a cause.",
+          "The end of the simulation is an event of the simulator, not of the vehicle."
+        ],
+        "timeline": [
+          {
+            "event_id": 3,
+            "sim_ms": 0,
+            "recorded_at": "2027-01-02T02:06:23.806217Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports IDLE",
+            "occurrence_id": null
+          },
+          {
+            "event_id": 5,
+            "sim_ms": 1000,
+            "recorded_at": "2027-01-02T02:06:23.827469Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports UPDATE_AVAILABLE",
+            "occurrence_id": null
+          },
+          {
+            "event_id": 7,
+            "sim_ms": 5000,
+            "recorded_at": "2027-01-02T02:06:23.838517Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports PRECHECK",
+            "occurrence_id": null
+          },
+          {
+            "event_id": 12,
+            "sim_ms": 25000,
+            "recorded_at": "2027-01-02T02:06:23.879426Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports CONNECTING",
+            "occurrence_id": null
+          },
+          {
+            "event_id": 16,
+            "sim_ms": 40000,
+            "recorded_at": "2027-01-02T02:06:23.908168Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports DOWNLOADING",
+            "occurrence_id": null
+          },
+          {
+            "event_id": 164,
+            "sim_ms": 740000,
+            "recorded_at": "2027-01-02T02:06:25.462105Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports FAILED",
+            "occurrence_id": null
+          }
+        ]
+      }
+    }
+  },
+  "stale_display": {
+    "truth": {
+      "session_id": "11111111-1111-4111-8111-111111111111",
+      "scenario_slug": "stale_display",
+      "scenario_title": "05 B Stale progress display",
+      "seed": 42,
+      "config": {
+        "seed": 42,
+        "faults": {
+          "display_freeze": {
+            "frozen_pct": "50",
+            "at_download_ms": 400000,
+            "until_download_ms": 680000
+          },
+          "network_outages": [],
+          "transfer_freeze": null,
+          "checkpoint_losses": [],
+          "verification_failure": false,
+          "telemetry_suppression": null,
+          "post_install_check_failure": false
+        },
+        "idle_ms": 1000,
+        "jitter_ms": 0,
+        "latency_ms": 35,
+        "vehicle_id": "SYN-T-stale_display",
+        "precheck_ms": 20000,
+        "watchdog_ms": 14400000,
+        "heartbeat_ms": 5000,
+        "reconnect_ms": 1000,
+        "connecting_ms": 15000,
+        "ready_hold_ms": 5000,
+        "bandwidth_mbps": "10",
+        "target_version": "SYN-1.5.0",
+        "initial_version": "SYN-1.4.0",
+        "installation_ms": 180000,
+        "vehicle_profile": "synthetic-sedan-lr-v1",
+        "verification_ms": 60000,
+        "package_size_bytes": 1000000000,
+        "update_available_ms": 4000,
+        "post_install_check_ms": 10000,
+        "storage_available_bytes": 64000000000
+      },
+      "internal_outcome": "COMPLETED",
+      "failure_reason": null,
+      "installed_version": "SYN-1.5.0",
+      "transitions": [
+        {
+          "event_id": 5,
+          "sim_ms": 1000,
+          "from_stage": "IDLE",
+          "to_stage": "UPDATE_AVAILABLE",
+          "reason": "NORMAL"
+        },
+        {
+          "event_id": 8,
+          "sim_ms": 5000,
+          "from_stage": "UPDATE_AVAILABLE",
+          "to_stage": "PRECHECK",
+          "reason": "NORMAL"
+        },
+        {
+          "event_id": 14,
+          "sim_ms": 25000,
+          "from_stage": "PRECHECK",
+          "to_stage": "CONNECTING",
+          "reason": "NORMAL"
+        },
+        {
+          "event_id": 19,
+          "sim_ms": 40000,
+          "from_stage": "CONNECTING",
+          "to_stage": "DOWNLOADING",
+          "reason": "NORMAL"
+        },
+        {
+          "event_id": 188,
+          "sim_ms": 840000,
+          "from_stage": "DOWNLOADING",
+          "to_stage": "VERIFYING",
+          "reason": "NORMAL"
+        },
+        {
+          "event_id": 202,
+          "sim_ms": 900000,
+          "from_stage": "VERIFYING",
+          "to_stage": "READY_TO_INSTALL",
+          "reason": "NORMAL"
+        },
+        {
+          "event_id": 205,
+          "sim_ms": 905000,
+          "from_stage": "READY_TO_INSTALL",
+          "to_stage": "INSTALLING",
+          "reason": "NORMAL"
+        },
+        {
+          "event_id": 243,
+          "sim_ms": 1085000,
+          "from_stage": "INSTALLING",
+          "to_stage": "POST_INSTALL_CHECK",
+          "reason": "NORMAL"
+        },
+        {
+          "event_id": 247,
+          "sim_ms": 1095000,
+          "from_stage": "POST_INSTALL_CHECK",
+          "to_stage": "COMPLETED",
+          "reason": "NORMAL"
+        }
+      ]
+    },
+    "report": {
+      "content": {
+        "session": {
+          "id": "11111111-1111-4111-8111-111111111111",
+          "vehicle_id": "78cd1637-5300-4dd1-ba23-300534b3c326",
+          "synthetic_code": "SYN-T-stale_display",
+          "vehicle_profile": "synthetic-sedan-lr-v1",
+          "starting_version": "SYN-1.4.0",
+          "target_version": "SYN-1.5.0",
+          "runner_state": "FINISHED",
+          "observed_outcome": "COMPLETED",
+          "engine_version": "0.2.0",
+          "created_at": "2027-01-02T02:06:33.255544Z",
+          "started_at": "2027-01-02T02:06:33.263461Z",
+          "finished_at": "2027-01-02T02:06:35.516555Z"
+        },
+        "cutoff_sim_ms": 1095000,
+        "evidence": {
+          "state": "FINAL",
+          "last_report_source_sim_ms": 1095000,
+          "last_report_delivered_sim_ms": 1095000,
+          "age_ms": null,
+          "download_started_sim_ms": 40000
+        },
+        "readings": {
+          "stage": {
+            "state": "CURRENT",
+            "value": "COMPLETED",
+            "at_sim_ms": 1095000,
+            "last": null
+          },
+          "owner_display_pct": {
+            "state": "CURRENT",
+            "value": "100",
+            "at_sim_ms": 1095000,
+            "last": null
+          },
+          "received_progress_pct": {
+            "state": "CURRENT",
+            "value": "100",
+            "at_sim_ms": 1095000,
+            "last": null
+          },
+          "retained_bytes": {
+            "state": "CURRENT",
+            "value": 1000000000,
+            "at_sim_ms": 1095000,
+            "last": null
+          },
+          "package_size_bytes": {
+            "state": "CURRENT",
+            "value": 1000000000,
+            "at_sim_ms": 1095000,
+            "last": null
+          },
+          "throughput_mbps": {
+            "state": "CURRENT",
+            "value": "0",
+            "at_sim_ms": 1095000,
+            "last": null
+          },
+          "connected": {
+            "state": "CURRENT",
+            "value": true,
+            "at_sim_ms": 1095000,
+            "last": null
+          },
+          "retries": {
+            "state": "CURRENT",
+            "value": 0,
+            "at_sim_ms": 1095000,
+            "last": null
+          },
+          "latency_ms": {
+            "state": "CURRENT",
+            "value": 35,
+            "at_sim_ms": 1095000,
+            "last": null
+          },
+          "storage_available_bytes": {
+            "state": "CURRENT",
+            "value": 64000000000,
+            "at_sim_ms": 1095000,
+            "last": null
+          },
+          "reported_version": {
+            "state": "CURRENT",
+            "value": "SYN-1.5.0",
+            "at_sim_ms": 1095000,
+            "last": null
+          },
+          "eta_ms": {
+            "state": "NOT_APPLICABLE",
+            "value": null,
+            "at_sim_ms": null,
+            "last": null
+          }
+        },
+        "findings": [
+          {
+            "occurrence_id": "occ_f1000961b390e306de91",
+            "code": "PROGRESS_REPORTING_MISMATCH",
+            "scope": "session",
+            "classification": "OBSERVED_SYMPTOM",
+            "severity": "MEDIUM",
+            "evidence_grade": "STRONG",
+            "status": "RESOLVED",
+            "status_reason": null,
+            "present_support": "CLOSED",
+            "first_seen_sim_ms": 525000,
+            "detected_sim_ms": 555000,
+            "last_seen_sim_ms": 735000,
+            "resolved_sim_ms": 735000,
+            "resolution": "RECOVERED",
+            "sample_refs": [146, 147, 148, 149],
+            "compared_values": {
+              "gap_pp": "0.000",
+              "sim_ms": 735000,
+              "throughput_mbps": "10.000",
+              "continuing_progress": true,
+              "retained_progress_pct": "86.875",
+              "displayed_progress_pct": "86.875"
+            },
+            "threshold": "retained progress minus displayed progress > 10 percentage points sustained for >= 30000 ms with continuing progress",
+            "suggested_next_check": "Compare the owner-facing display with progress reconstructed from delivered bytes, keep the report cadence live, and check whether the gap closes.",
+            "uncertainty": "The display and the retained-byte estimate disagree. A presentation delay is not distinguished from a reporting defect or a temporarily frozen client.",
+            "policy_version": "1.1.0",
+            "evidence_history": [
+              {
+                "phase": "FINDING_OPENED",
+                "sim_ms": 555000,
+                "sample_refs": [106],
+                "compared_values": {
+                  "gap_pp": "14.375",
+                  "sim_ms": 555000,
+                  "throughput_mbps": "10.000",
+                  "continuing_progress": true,
+                  "retained_progress_pct": "64.375",
+                  "displayed_progress_pct": "50.000"
+                },
+                "threshold": "retained progress minus displayed progress > 10 percentage points sustained for >= 30000 ms with continuing progress",
+                "reason": null
+              },
+              {
+                "phase": "FINDING_RECOVERED",
+                "sim_ms": 735000,
+                "sample_refs": [146],
+                "compared_values": {
+                  "gap_pp": "0.000",
+                  "sim_ms": 735000,
+                  "throughput_mbps": "10.000",
+                  "continuing_progress": true,
+                  "retained_progress_pct": "86.875",
+                  "displayed_progress_pct": "86.875"
+                },
+                "threshold": "retained progress minus displayed progress > 10 percentage points sustained for >= 30000 ms with continuing progress",
+                "reason": "PROGRESS_REPORTING_RECOVERED"
+              }
+            ]
+          }
+        ],
+        "limitations": [
+          "All data are synthetic. Thresholds are design choices, not values of a manufacturer.",
+          "A finding describes what the reports show. It does not name a cause.",
+          "The end of the simulation is an event of the simulator, not of the vehicle."
+        ],
+        "timeline": [
+          {
+            "event_id": 3,
+            "sim_ms": 0,
+            "recorded_at": "2027-01-02T02:06:33.261182Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports IDLE",
+            "occurrence_id": null
+          },
+          {
+            "event_id": 5,
+            "sim_ms": 1000,
+            "recorded_at": "2027-01-02T02:06:33.272646Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports UPDATE_AVAILABLE",
+            "occurrence_id": null
+          },
+          {
+            "event_id": 7,
+            "sim_ms": 5000,
+            "recorded_at": "2027-01-02T02:06:33.282879Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports PRECHECK",
+            "occurrence_id": null
+          },
+          {
+            "event_id": 12,
+            "sim_ms": 25000,
+            "recorded_at": "2027-01-02T02:06:33.318791Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports CONNECTING",
+            "occurrence_id": null
+          },
+          {
+            "event_id": 16,
+            "sim_ms": 40000,
+            "recorded_at": "2027-01-02T02:06:33.346399Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports DOWNLOADING",
+            "occurrence_id": null
+          },
+          {
+            "event_id": 184,
+            "sim_ms": 840000,
+            "recorded_at": "2027-01-02T02:06:35.071485Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports VERIFYING",
+            "occurrence_id": null
+          },
+          {
+            "event_id": 197,
+            "sim_ms": 900000,
+            "recorded_at": "2027-01-02T02:06:35.173264Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports READY_TO_INSTALL",
+            "occurrence_id": null
+          },
+          {
+            "event_id": 199,
+            "sim_ms": 905000,
+            "recorded_at": "2027-01-02T02:06:35.182582Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports INSTALLING",
+            "occurrence_id": null
+          },
+          {
+            "event_id": 236,
+            "sim_ms": 1085000,
+            "recorded_at": "2027-01-02T02:06:35.495940Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports POST_INSTALL_CHECK",
+            "occurrence_id": null
+          },
+          {
+            "event_id": 239,
+            "sim_ms": 1095000,
+            "recorded_at": "2027-01-02T02:06:35.516555Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports COMPLETED",
+            "occurrence_id": null
+          }
+        ]
+      }
+    }
+  },
+  "missing_telemetry": {
+    "truth": {
+      "session_id": "11111111-1111-4111-8111-111111111111",
+      "scenario_slug": "missing_telemetry",
+      "scenario_title": "12 C Missing telemetry",
+      "seed": 42,
+      "config": {
+        "seed": 42,
+        "faults": {
+          "display_freeze": null,
+          "network_outages": [],
+          "transfer_freeze": null,
+          "checkpoint_losses": [],
+          "verification_failure": false,
+          "telemetry_suppression": {
+            "after_download_ms": 400000,
+            "resume_at_download_ms": null
+          },
+          "post_install_check_failure": false
+        },
+        "idle_ms": 1000,
+        "jitter_ms": 0,
+        "latency_ms": 35,
+        "vehicle_id": "SYN-T-missing_telemetry",
+        "precheck_ms": 20000,
+        "watchdog_ms": 14400000,
+        "heartbeat_ms": 5000,
+        "reconnect_ms": 1000,
+        "connecting_ms": 15000,
+        "ready_hold_ms": 5000,
+        "bandwidth_mbps": "10",
+        "target_version": "SYN-1.5.0",
+        "initial_version": "SYN-1.4.0",
+        "installation_ms": 180000,
+        "vehicle_profile": "synthetic-sedan-lr-v1",
+        "verification_ms": 60000,
+        "package_size_bytes": 1000000000,
+        "update_available_ms": 4000,
+        "post_install_check_ms": 10000,
+        "storage_available_bytes": 64000000000
+      },
+      "internal_outcome": "COMPLETED",
+      "failure_reason": null,
+      "installed_version": "SYN-1.5.0",
+      "transitions": [
+        {
+          "event_id": 5,
+          "sim_ms": 1000,
+          "from_stage": "IDLE",
+          "to_stage": "UPDATE_AVAILABLE",
+          "reason": "NORMAL"
+        },
+        {
+          "event_id": 8,
+          "sim_ms": 5000,
+          "from_stage": "UPDATE_AVAILABLE",
+          "to_stage": "PRECHECK",
+          "reason": "NORMAL"
+        },
+        {
+          "event_id": 14,
+          "sim_ms": 25000,
+          "from_stage": "PRECHECK",
+          "to_stage": "CONNECTING",
+          "reason": "NORMAL"
+        },
+        {
+          "event_id": 19,
+          "sim_ms": 40000,
+          "from_stage": "CONNECTING",
+          "to_stage": "DOWNLOADING",
+          "reason": "NORMAL"
+        },
+        {
+          "event_id": 106,
+          "sim_ms": 840000,
+          "from_stage": "DOWNLOADING",
+          "to_stage": "VERIFYING",
+          "reason": "NORMAL"
+        },
+        {
+          "event_id": 107,
+          "sim_ms": 900000,
+          "from_stage": "VERIFYING",
+          "to_stage": "READY_TO_INSTALL",
+          "reason": "NORMAL"
+        },
+        {
+          "event_id": 108,
+          "sim_ms": 905000,
+          "from_stage": "READY_TO_INSTALL",
+          "to_stage": "INSTALLING",
+          "reason": "NORMAL"
+        },
+        {
+          "event_id": 109,
+          "sim_ms": 1085000,
+          "from_stage": "INSTALLING",
+          "to_stage": "POST_INSTALL_CHECK",
+          "reason": "NORMAL"
+        },
+        {
+          "event_id": 110,
+          "sim_ms": 1095000,
+          "from_stage": "POST_INSTALL_CHECK",
+          "to_stage": "COMPLETED",
+          "reason": "NORMAL"
+        }
+      ]
+    },
+    "report": {
+      "content": {
+        "session": {
+          "id": "11111111-1111-4111-8111-111111111111",
+          "vehicle_id": "d9a5594e-673b-4cd8-8a02-914b38a307ee",
+          "synthetic_code": "SYN-T-missing_telemetry",
+          "vehicle_profile": "synthetic-sedan-lr-v1",
+          "starting_version": "SYN-1.4.0",
+          "target_version": "SYN-1.5.0",
+          "runner_state": "FINISHED",
+          "observed_outcome": "UNCONFIRMED",
+          "engine_version": "0.2.0",
+          "created_at": "2027-01-02T02:06:28.241025Z",
+          "started_at": "2027-01-02T02:06:28.251360Z",
+          "finished_at": "2027-01-02T02:06:30.776307Z"
+        },
+        "cutoff_sim_ms": 1095000,
+        "evidence": {
+          "state": "ENDED",
+          "last_report_source_sim_ms": 440000,
+          "last_report_delivered_sim_ms": 440000,
+          "age_ms": 655000,
+          "download_started_sim_ms": 40000
+        },
+        "readings": {
+          "stage": {
+            "state": "UNKNOWN",
+            "value": null,
+            "at_sim_ms": null,
+            "last": {
+              "value": "DOWNLOADING",
+              "at_sim_ms": 440000
+            }
+          },
+          "owner_display_pct": {
+            "state": "UNKNOWN",
+            "value": null,
+            "at_sim_ms": null,
+            "last": {
+              "value": "50",
+              "at_sim_ms": 440000
+            }
+          },
+          "received_progress_pct": {
+            "state": "UNKNOWN",
+            "value": null,
+            "at_sim_ms": null,
+            "last": {
+              "value": "50",
+              "at_sim_ms": 440000
+            }
+          },
+          "retained_bytes": {
+            "state": "UNKNOWN",
+            "value": null,
+            "at_sim_ms": null,
+            "last": {
+              "value": 500000000,
+              "at_sim_ms": 440000
+            }
+          },
+          "package_size_bytes": {
+            "state": "UNKNOWN",
+            "value": null,
+            "at_sim_ms": null,
+            "last": {
+              "value": 1000000000,
+              "at_sim_ms": 440000
+            }
+          },
+          "throughput_mbps": {
+            "state": "UNKNOWN",
+            "value": null,
+            "at_sim_ms": null,
+            "last": {
+              "value": "10",
+              "at_sim_ms": 440000
+            }
+          },
+          "connected": {
+            "state": "UNKNOWN",
+            "value": null,
+            "at_sim_ms": null,
+            "last": {
+              "value": true,
+              "at_sim_ms": 440000
+            }
+          },
+          "retries": {
+            "state": "UNKNOWN",
+            "value": null,
+            "at_sim_ms": null,
+            "last": {
+              "value": 0,
+              "at_sim_ms": 440000
+            }
+          },
+          "latency_ms": {
+            "state": "UNKNOWN",
+            "value": null,
+            "at_sim_ms": null,
+            "last": {
+              "value": 35,
+              "at_sim_ms": 440000
+            }
+          },
+          "storage_available_bytes": {
+            "state": "UNKNOWN",
+            "value": null,
+            "at_sim_ms": null,
+            "last": {
+              "value": 64000000000,
+              "at_sim_ms": 440000
+            }
+          },
+          "reported_version": {
+            "state": "UNKNOWN",
+            "value": null,
+            "at_sim_ms": null,
+            "last": {
+              "value": "SYN-1.4.0",
+              "at_sim_ms": 440000
+            }
+          },
+          "eta_ms": {
+            "state": "UNKNOWN",
+            "value": null,
+            "at_sim_ms": null,
+            "last": null
+          }
+        },
+        "findings": [
+          {
+            "occurrence_id": "occ_bb5715d3eacf763ba477",
+            "code": "TELEMETRY_STALE",
+            "scope": "session",
+            "classification": "OBSERVABILITY_GAP",
+            "severity": "MEDIUM",
+            "evidence_grade": "STRONG",
+            "status": "OPEN",
+            "status_reason": null,
+            "present_support": "OPEN_AT_END",
+            "first_seen_sim_ms": 455000,
+            "detected_sim_ms": 455000,
+            "last_seen_sim_ms": 1095000,
+            "resolved_sim_ms": null,
+            "resolution": null,
+            "sample_refs": [90],
+            "compared_values": {
+              "age_ms": 655000,
+              "stale_after_ms": 15000,
+              "last_report_sim_ms": 440000,
+              "last_reported_stage": "DOWNLOADING",
+              "expected_heartbeat_ms": 5000
+            },
+            "threshold": "no heartbeat for >= 15000 ms (3 expected heartbeat intervals of 5000 ms)",
+            "suggested_next_check": "Ask the owner to reconnect the vehicle app, confirm vehicle connectivity, and wait for two fresh reports before drawing a transfer conclusion.",
+            "uncertainty": "Current throughput, connection, progress and time remaining are unknown while telemetry is stale. The last reported values are historical only.",
+            "policy_version": "1.1.0",
+            "evidence_history": [
+              {
+                "phase": "FINDING_OPENED",
+                "sim_ms": 455000,
+                "sample_refs": [90],
+                "compared_values": {
+                  "age_ms": 15000,
+                  "stale_after_ms": 15000,
+                  "last_report_sim_ms": 440000,
+                  "last_reported_stage": "DOWNLOADING",
+                  "expected_heartbeat_ms": 5000
+                },
+                "threshold": "no heartbeat for >= 15000 ms (3 expected heartbeat intervals of 5000 ms)",
+                "reason": null
+              }
+            ]
+          }
+        ],
+        "limitations": [
+          "All data are synthetic. Thresholds are design choices, not values of a manufacturer.",
+          "A finding describes what the reports show. It does not name a cause.",
+          "The end of the simulation is an event of the simulator, not of the vehicle.",
+          "The simulation ended without a final report. Nothing is said about the end of the update."
+        ],
+        "timeline": [
+          {
+            "event_id": 3,
+            "sim_ms": 0,
+            "recorded_at": "2027-01-02T02:06:28.248399Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports IDLE",
+            "occurrence_id": null
+          },
+          {
+            "event_id": 5,
+            "sim_ms": 1000,
+            "recorded_at": "2027-01-02T02:06:28.263367Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports UPDATE_AVAILABLE",
+            "occurrence_id": null
+          },
+          {
+            "event_id": 7,
+            "sim_ms": 5000,
+            "recorded_at": "2027-01-02T02:06:28.272932Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports PRECHECK",
+            "occurrence_id": null
+          },
+          {
+            "event_id": 12,
+            "sim_ms": 25000,
+            "recorded_at": "2027-01-02T02:06:28.313026Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports CONNECTING",
+            "occurrence_id": null
+          },
+          {
+            "event_id": 16,
+            "sim_ms": 40000,
+            "recorded_at": "2027-01-02T02:06:28.351674Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports DOWNLOADING",
+            "occurrence_id": null
+          }
+        ]
+      }
+    }
+  },
+  "missing_telemetry_recovery": {
+    "truth": {
+      "session_id": "11111111-1111-4111-8111-111111111111",
+      "scenario_slug": "missing_telemetry_recovery",
+      "scenario_title": "12 C Missing telemetry recovery variant",
+      "seed": 42,
+      "config": {
+        "seed": 42,
+        "faults": {
+          "display_freeze": null,
+          "network_outages": [],
+          "transfer_freeze": null,
+          "checkpoint_losses": [],
+          "verification_failure": false,
+          "telemetry_suppression": {
+            "after_download_ms": 400000,
+            "resume_at_download_ms": 650000
+          },
+          "post_install_check_failure": false
+        },
+        "idle_ms": 1000,
+        "jitter_ms": 0,
+        "latency_ms": 35,
+        "vehicle_id": "SYN-T-missing_telemetry_recovery",
+        "precheck_ms": 20000,
+        "watchdog_ms": 14400000,
+        "heartbeat_ms": 5000,
+        "reconnect_ms": 1000,
+        "connecting_ms": 15000,
+        "ready_hold_ms": 5000,
+        "bandwidth_mbps": "10",
+        "target_version": "SYN-1.5.0",
+        "initial_version": "SYN-1.4.0",
+        "installation_ms": 180000,
+        "vehicle_profile": "synthetic-sedan-lr-v1",
+        "verification_ms": 60000,
+        "package_size_bytes": 1000000000,
+        "update_available_ms": 4000,
+        "post_install_check_ms": 10000,
+        "storage_available_bytes": 64000000000
+      },
+      "internal_outcome": "COMPLETED",
+      "failure_reason": null,
+      "installed_version": "SYN-1.5.0",
+      "transitions": [
+        {
+          "event_id": 5,
+          "sim_ms": 1000,
+          "from_stage": "IDLE",
+          "to_stage": "UPDATE_AVAILABLE",
+          "reason": "NORMAL"
+        },
+        {
+          "event_id": 8,
+          "sim_ms": 5000,
+          "from_stage": "UPDATE_AVAILABLE",
+          "to_stage": "PRECHECK",
+          "reason": "NORMAL"
+        },
+        {
+          "event_id": 14,
+          "sim_ms": 25000,
+          "from_stage": "PRECHECK",
+          "to_stage": "CONNECTING",
+          "reason": "NORMAL"
+        },
+        {
+          "event_id": 19,
+          "sim_ms": 40000,
+          "from_stage": "CONNECTING",
+          "to_stage": "DOWNLOADING",
+          "reason": "NORMAL"
+        },
+        {
+          "event_id": 139,
+          "sim_ms": 840000,
+          "from_stage": "DOWNLOADING",
+          "to_stage": "VERIFYING",
+          "reason": "NORMAL"
+        },
+        {
+          "event_id": 153,
+          "sim_ms": 900000,
+          "from_stage": "VERIFYING",
+          "to_stage": "READY_TO_INSTALL",
+          "reason": "NORMAL"
+        },
+        {
+          "event_id": 156,
+          "sim_ms": 905000,
+          "from_stage": "READY_TO_INSTALL",
+          "to_stage": "INSTALLING",
+          "reason": "NORMAL"
+        },
+        {
+          "event_id": 194,
+          "sim_ms": 1085000,
+          "from_stage": "INSTALLING",
+          "to_stage": "POST_INSTALL_CHECK",
+          "reason": "NORMAL"
+        },
+        {
+          "event_id": 198,
+          "sim_ms": 1095000,
+          "from_stage": "POST_INSTALL_CHECK",
+          "to_stage": "COMPLETED",
+          "reason": "NORMAL"
+        }
+      ]
+    },
+    "report": {
+      "content": {
+        "session": {
+          "id": "11111111-1111-4111-8111-111111111111",
+          "vehicle_id": "6fd30af1-8d92-41ce-a336-7e8b01f577e2",
+          "synthetic_code": "SYN-T-missing_telemetry_recovery",
+          "vehicle_profile": "synthetic-sedan-lr-v1",
+          "starting_version": "SYN-1.4.0",
+          "target_version": "SYN-1.5.0",
+          "runner_state": "FINISHED",
+          "observed_outcome": "COMPLETED",
+          "engine_version": "0.2.0",
+          "created_at": "2027-01-02T02:06:30.953954Z",
+          "started_at": "2027-01-02T02:06:30.963057Z",
+          "finished_at": "2027-01-02T02:06:33.224071Z"
+        },
+        "cutoff_sim_ms": 1095000,
+        "evidence": {
+          "state": "FINAL",
+          "last_report_source_sim_ms": 1095000,
+          "last_report_delivered_sim_ms": 1095000,
+          "age_ms": null,
+          "download_started_sim_ms": 40000
+        },
+        "readings": {
+          "stage": {
+            "state": "CURRENT",
+            "value": "COMPLETED",
+            "at_sim_ms": 1095000,
+            "last": null
+          },
+          "owner_display_pct": {
+            "state": "CURRENT",
+            "value": "100",
+            "at_sim_ms": 1095000,
+            "last": null
+          },
+          "received_progress_pct": {
+            "state": "CURRENT",
+            "value": "100",
+            "at_sim_ms": 1095000,
+            "last": null
+          },
+          "retained_bytes": {
+            "state": "CURRENT",
+            "value": 1000000000,
+            "at_sim_ms": 1095000,
+            "last": null
+          },
+          "package_size_bytes": {
+            "state": "CURRENT",
+            "value": 1000000000,
+            "at_sim_ms": 1095000,
+            "last": null
+          },
+          "throughput_mbps": {
+            "state": "CURRENT",
+            "value": "0",
+            "at_sim_ms": 1095000,
+            "last": null
+          },
+          "connected": {
+            "state": "CURRENT",
+            "value": true,
+            "at_sim_ms": 1095000,
+            "last": null
+          },
+          "retries": {
+            "state": "CURRENT",
+            "value": 0,
+            "at_sim_ms": 1095000,
+            "last": null
+          },
+          "latency_ms": {
+            "state": "CURRENT",
+            "value": 35,
+            "at_sim_ms": 1095000,
+            "last": null
+          },
+          "storage_available_bytes": {
+            "state": "CURRENT",
+            "value": 64000000000,
+            "at_sim_ms": 1095000,
+            "last": null
+          },
+          "reported_version": {
+            "state": "CURRENT",
+            "value": "SYN-1.5.0",
+            "at_sim_ms": 1095000,
+            "last": null
+          },
+          "eta_ms": {
+            "state": "NOT_APPLICABLE",
+            "value": null,
+            "at_sim_ms": null,
+            "last": null
+          }
+        },
+        "findings": [
+          {
+            "occurrence_id": "occ_bb5715d3eacf763ba477",
+            "code": "TELEMETRY_STALE",
+            "scope": "session",
+            "classification": "OBSERVABILITY_GAP",
+            "severity": "MEDIUM",
+            "evidence_grade": "STRONG",
+            "status": "RESOLVED",
+            "status_reason": null,
+            "present_support": "CLOSED",
+            "first_seen_sim_ms": 455000,
+            "detected_sim_ms": 455000,
+            "last_seen_sim_ms": 695000,
+            "resolved_sim_ms": 695000,
+            "resolution": "RECOVERED",
+            "sample_refs": [140, 141],
+            "compared_values": {
+              "spacing_ms": 5000,
+              "fresh_reports": 2,
+              "last_report_sim_ms": 695000
+            },
+            "threshold": "no heartbeat for >= 15000 ms (3 expected heartbeat intervals of 5000 ms)",
+            "suggested_next_check": "Ask the owner to reconnect the vehicle app, confirm vehicle connectivity, and wait for two fresh reports before drawing a transfer conclusion.",
+            "uncertainty": "Current throughput, connection, progress and time remaining are unknown while telemetry is stale. The last reported values are historical only.",
+            "policy_version": "1.1.0",
+            "evidence_history": [
+              {
+                "phase": "FINDING_OPENED",
+                "sim_ms": 455000,
+                "sample_refs": [90],
+                "compared_values": {
+                  "age_ms": 15000,
+                  "stale_after_ms": 15000,
+                  "last_report_sim_ms": 440000,
+                  "last_reported_stage": "DOWNLOADING",
+                  "expected_heartbeat_ms": 5000
+                },
+                "threshold": "no heartbeat for >= 15000 ms (3 expected heartbeat intervals of 5000 ms)",
+                "reason": null
+              },
+              {
+                "phase": "FINDING_RECOVERED",
+                "sim_ms": 695000,
+                "sample_refs": [140],
+                "compared_values": {
+                  "spacing_ms": 5000,
+                  "fresh_reports": 2,
+                  "last_report_sim_ms": 695000
+                },
+                "threshold": "no heartbeat for >= 15000 ms (3 expected heartbeat intervals of 5000 ms)",
+                "reason": "TWO_CONSECUTIVE_FRESH_REPORTS"
+              }
+            ]
+          }
+        ],
+        "limitations": [
+          "All data are synthetic. Thresholds are design choices, not values of a manufacturer.",
+          "A finding describes what the reports show. It does not name a cause.",
+          "The end of the simulation is an event of the simulator, not of the vehicle."
+        ],
+        "timeline": [
+          {
+            "event_id": 3,
+            "sim_ms": 0,
+            "recorded_at": "2027-01-02T02:06:30.960696Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports IDLE",
+            "occurrence_id": null
+          },
+          {
+            "event_id": 5,
+            "sim_ms": 1000,
+            "recorded_at": "2027-01-02T02:06:30.973772Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports UPDATE_AVAILABLE",
+            "occurrence_id": null
+          },
+          {
+            "event_id": 7,
+            "sim_ms": 5000,
+            "recorded_at": "2027-01-02T02:06:30.984453Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports PRECHECK",
+            "occurrence_id": null
+          },
+          {
+            "event_id": 12,
+            "sim_ms": 25000,
+            "recorded_at": "2027-01-02T02:06:31.023943Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports CONNECTING",
+            "occurrence_id": null
+          },
+          {
+            "event_id": 16,
+            "sim_ms": 40000,
+            "recorded_at": "2027-01-02T02:06:31.054478Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports DOWNLOADING",
+            "occurrence_id": null
+          },
+          {
+            "event_id": 135,
+            "sim_ms": 840000,
+            "recorded_at": "2027-01-02T02:06:32.679536Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports VERIFYING",
+            "occurrence_id": null
+          },
+          {
+            "event_id": 148,
+            "sim_ms": 900000,
+            "recorded_at": "2027-01-02T02:06:32.802780Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports READY_TO_INSTALL",
+            "occurrence_id": null
+          },
+          {
+            "event_id": 150,
+            "sim_ms": 905000,
+            "recorded_at": "2027-01-02T02:06:32.814644Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports INSTALLING",
+            "occurrence_id": null
+          },
+          {
+            "event_id": 187,
+            "sim_ms": 1085000,
+            "recorded_at": "2027-01-02T02:06:33.203166Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports POST_INSTALL_CHECK",
+            "occurrence_id": null
+          },
+          {
+            "event_id": 190,
+            "sim_ms": 1095000,
+            "recorded_at": "2027-01-02T02:06:33.224071Z",
+            "kind": "REPORTED_STAGE",
+            "text": "The vehicle reports COMPLETED",
+            "occurrence_id": null
+          }
+        ]
+      }
+    }
+  }
+}

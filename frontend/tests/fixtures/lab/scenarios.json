@@ -1,0 +1,205 @@
+[
+  {
+    "id": "afa4360f-f82c-5d0a-af96-da51d5b51458",
+    "slug": "actual_stall",
+    "version": 1,
+    "title": "04 A Actual transfer stall",
+    "config": {
+      "seed": 42,
+      "faults": {
+        "display_freeze": null,
+        "network_outages": [],
+        "transfer_freeze": {
+          "timeout_ms": 300000,
+          "at_download_ms": 400000
+        },
+        "checkpoint_losses": [],
+        "verification_failure": false,
+        "telemetry_suppression": null,
+        "post_install_check_failure": false
+      },
+      "idle_ms": 1000,
+      "jitter_ms": 0,
+      "latency_ms": 35,
+      "vehicle_id": "SYN-VEH-001",
+      "precheck_ms": 20000,
+      "watchdog_ms": 14400000,
+      "heartbeat_ms": 5000,
+      "reconnect_ms": 1000,
+      "connecting_ms": 15000,
+      "ready_hold_ms": 5000,
+      "bandwidth_mbps": "10",
+      "target_version": "SYN-1.5.0",
+      "initial_version": "SYN-1.4.0",
+      "installation_ms": 180000,
+      "vehicle_profile": "synthetic-sedan-lr-v1",
+      "verification_ms": 60000,
+      "package_size_bytes": 1000000000,
+      "update_available_ms": 4000,
+      "post_install_check_ms": 10000,
+      "storage_available_bytes": 64000000000
+    }
+  },
+  {
+    "id": "4871a394-b41d-50b8-8012-abef9d8757cb",
+    "slug": "healthy",
+    "version": 1,
+    "title": "01 Healthy",
+    "config": {
+      "seed": 42,
+      "faults": {
+        "display_freeze": null,
+        "network_outages": [],
+        "transfer_freeze": null,
+        "checkpoint_losses": [],
+        "verification_failure": false,
+        "telemetry_suppression": null,
+        "post_install_check_failure": false
+      },
+      "idle_ms": 1000,
+      "jitter_ms": 0,
+      "latency_ms": 35,
+      "vehicle_id": "SYN-VEH-001",
+      "precheck_ms": 20000,
+      "watchdog_ms": 14400000,
+      "heartbeat_ms": 5000,
+      "reconnect_ms": 1000,
+      "connecting_ms": 15000,
+      "ready_hold_ms": 5000,
+      "bandwidth_mbps": "10",
+      "target_version": "SYN-1.5.0",
+      "initial_version": "SYN-1.4.0",
+      "installation_ms": 180000,
+      "vehicle_profile": "synthetic-sedan-lr-v1",
+      "verification_ms": 60000,
+      "package_size_bytes": 1000000000,
+      "update_available_ms": 4000,
+      "post_install_check_ms": 10000,
+      "storage_available_bytes": 64000000000
+    }
+  },
+  {
+    "id": "416dbb0e-9438-50bd-8f8e-06612b53d385",
+    "slug": "missing_telemetry",
+    "version": 1,
+    "title": "12 C Missing telemetry",
+    "config": {
+      "seed": 42,
+      "faults": {
+        "display_freeze": null,
+        "network_outages": [],
+        "transfer_freeze": null,
+        "checkpoint_losses": [],
+        "verification_failure": false,
+        "telemetry_suppression": {
+          "after_download_ms": 400000,
+          "resume_at_download_ms": null
+        },
+        "post_install_check_failure": false
+      },
+      "idle_ms": 1000,
+      "jitter_ms": 0,
+      "latency_ms": 35,
+      "vehicle_id": "SYN-VEH-001",
+      "precheck_ms": 20000,
+      "watchdog_ms": 14400000,
+      "heartbeat_ms": 5000,
+      "reconnect_ms": 1000,
+      "connecting_ms": 15000,
+      "ready_hold_ms": 5000,
+      "bandwidth_mbps": "10",
+      "target_version": "SYN-1.5.0",
+      "initial_version": "SYN-1.4.0",
+      "installation_ms": 180000,
+      "vehicle_profile": "synthetic-sedan-lr-v1",
+      "verification_ms": 60000,
+      "package_size_bytes": 1000000000,
+      "update_available_ms": 4000,
+      "post_install_check_ms": 10000,
+      "storage_available_bytes": 64000000000
+    }
+  },
+  {
+    "id": "43c6d642-e550-5cd7-ad2a-9ad35887cbcf",
+    "slug": "missing_telemetry_recovery",
+    "version": 1,
+    "title": "12 C Missing telemetry recovery variant",
+    "config": {
+      "seed": 42,
+      "faults": {
+        "display_freeze": null,
+        "network_outages": [],
+        "transfer_freeze": null,
+        "checkpoint_losses": [],
+        "verification_failure": false,
+        "telemetry_suppression": {
+          "after_download_ms": 400000,
+          "resume_at_download_ms": 650000
+        },
+        "post_install_check_failure": false
+      },
+      "idle_ms": 1000,
+      "jitter_ms": 0,
+      "latency_ms": 35,
+      "vehicle_id": "SYN-VEH-001",
+      "precheck_ms": 20000,
+      "watchdog_ms": 14400000,
+      "heartbeat_ms": 5000,
+      "reconnect_ms": 1000,
+      "connecting_ms": 15000,
+      "ready_hold_ms": 5000,
+      "bandwidth_mbps": "10",
+      "target_version": "SYN-1.5.0",
+      "initial_version": "SYN-1.4.0",
+      "installation_ms": 180000,
+      "vehicle_profile": "synthetic-sedan-lr-v1",
+      "verification_ms": 60000,
+      "package_size_bytes": 1000000000,
+      "update_available_ms": 4000,
+      "post_install_check_ms": 10000,
+      "storage_available_bytes": 64000000000
+    }
+  },
+  {
+    "id": "067f61c4-cdca-5a36-9469-2927e48a076f",
+    "slug": "stale_display",
+    "version": 1,
+    "title": "05 B Stale progress display",
+    "config": {
+      "seed": 42,
+      "faults": {
+        "display_freeze": {
+          "frozen_pct": "50",
+          "at_download_ms": 400000,
+          "until_download_ms": 680000
+        },
+        "network_outages": [],
+        "transfer_freeze": null,
+        "checkpoint_losses": [],
+        "verification_failure": false,
+        "telemetry_suppression": null,
+        "post_install_check_failure": false
+      },
+      "idle_ms": 1000,
+      "jitter_ms": 0,
+      "latency_ms": 35,
+      "vehicle_id": "SYN-VEH-001",
+      "precheck_ms": 20000,
+      "watchdog_ms": 14400000,
+      "heartbeat_ms": 5000,
+      "reconnect_ms": 1000,
+      "connecting_ms": 15000,
+      "ready_hold_ms": 5000,
+      "bandwidth_mbps": "10",
+      "target_version": "SYN-1.5.0",
+      "initial_version": "SYN-1.4.0",
+      "installation_ms": 180000,
+      "vehicle_profile": "synthetic-sedan-lr-v1",
+      "verification_ms": 60000,
+      "package_size_bytes": 1000000000,
+      "update_available_ms": 4000,
+      "post_install_check_ms": 10000,
+      "storage_available_bytes": 64000000000
+    }
+  }
+]

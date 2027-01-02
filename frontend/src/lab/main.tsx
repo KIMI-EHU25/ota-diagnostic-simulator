@@ -5,6 +5,6 @@ import { LabPage } from './LabPage';
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <LabPage />
+    <LabPage search={window.location.search} />
   </StrictMode>,
 );

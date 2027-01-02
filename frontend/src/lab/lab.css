@@ -1,3 +1,201 @@
 /* The style sheet of the lab. */
 @import '../styles.css';
 @import '../frame/frame.css';
+
+.lab {
+  display: grid;
+  gap: 14px;
+  padding-top: 8px;
+}
+
+.lab > * {
+  min-width: 0;
+}
+
+.lab-panel {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 14px 16px;
+}
+
+.lab-panel h2 {
+  font-size: 15px;
+  font-weight: 600;
+  margin: 0 0 8px;
+}
+
+.lab code {
+  overflow-wrap: anywhere;
+}
+
+.lab-form {
+  display: grid;
+  gap: 16px;
+}
+
+.lab fieldset {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.lab legend,
+.lab .field label,
+.commands label {
+  font-weight: 600;
+  padding: 0;
+  margin-bottom: 4px;
+}
+
+.presets label {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.presets .variant {
+  margin: 4px 0 0 24px;
+  color: var(--ink2);
+}
+
+.fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 14px 20px;
+  align-items: start;
+}
+
+.field {
+  display: grid;
+  gap: 4px;
+}
+
+.lab select,
+.lab input[type='text'] {
+  width: 100%;
+  min-width: 0;
+  background: var(--sunk);
+  color: var(--ink);
+  border: 1px solid var(--edge);
+  border-radius: 2px;
+  padding: 6px 8px;
+  font: inherit;
+}
+
+.lab [aria-invalid='true'] {
+  border-color: var(--high);
+}
+
+.field-error {
+  color: var(--high);
+  font-size: 12.5px;
+}
+
+.lab :disabled {
+  cursor: not-allowed;
+  color: var(--ink2);
+  border-style: dashed;
+}
+
+.lab .btn-primary:disabled {
+  background: var(--panel);
+  border-color: var(--edge);
+}
+
+.lab-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.lab-state {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 12px 20px;
+}
+
+.lab-state dt {
+  color: var(--ink2);
+  font-size: 12.5px;
+}
+
+.lab-state dd b {
+  display: block;
+  font-size: 18px;
+}
+
+.lab-state[data-away] dd {
+  color: var(--ink2);
+}
+
+.commands {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px 16px;
+  align-items: start;
+}
+
+.commands label {
+  display: block;
+}
+
+.ways,
+.running-list {
+  padding-left: 18px;
+}
+
+/* Virtual time from left to right; the same in words stands below. */
+.preview-line {
+  position: relative;
+  height: 26px;
+  margin: 12px 0;
+  background: var(--sunk);
+}
+
+.preview-line span {
+  position: absolute;
+  top: 0;
+  height: 12px;
+  min-width: 2px;
+  background: var(--received);
+  border-right: 2px solid var(--panel);
+}
+
+.preview-line span[data-kind='fault'] {
+  top: 14px;
+  background: var(--med);
+}
+
+.preview-line span[data-kind='end'] {
+  height: 26px;
+  width: 3px;
+  background: var(--ink);
+}
+
+.preview-steps {
+  list-style: none;
+  display: grid;
+  gap: 6px;
+}
+
+.preview-steps li {
+  display: grid;
+  grid-template-columns: 170px 1fr;
+  gap: 4px 12px;
+}
+
+.preview-steps em {
+  color: var(--med);
+  font-style: normal;
+  font-weight: 600;
+}
+
+@media (max-width: 600px) {
+  .preview-steps li {
+    grid-template-columns: 1fr;
+  }
+}
