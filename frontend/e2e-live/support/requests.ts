@@ -72,6 +72,9 @@ export interface Asked {
   by: Context | null;
 }
 
+/** A header that only the browser of a test has; it never reaches the server. */
+const MARK = 'x-test-asked-by';
+
 const CONTEXTS: Readonly<Record<string, Context>> = {
   '/live.html': 'technician',
   '/lab.html': 'lab',
@@ -121,15 +124,18 @@ export interface Watched {
 
 /**
  * A browser window whose whole traffic goes through a proxy of the test.  The proxy sees what
- * the page itself cannot hide: streams, downloads, beacons and every kind of worker.  The
- * events of the browser say which document asked.  A request that only the proxy saw belongs
- * to nobody, and then it is refused.
+ * the page itself cannot hide: streams, downloads, beacons and every kind of worker.
+ *
+ * Which document asked is said by the events of the browser and, for a `fetch`, by a mark on the
+ * request itself, which the proxy takes off.  The events alone are not enough: they come after the
+ * request, and when a page is left at that very moment there is none at all.  A request without
+ * both belongs to nobody, and then it is refused.
  */
 export async function watched(
   browser: Browser,
   options: BrowserContextOptions = {},
 ): Promise<Watched> {
-  const wire: { method: string; url: string }[] = [];
+  const wire: Asked[] = [];
   const told: Asked[] = [];
   const comparison = new Set<string>();
   const losing: { line: string; when: 'before' | 'after' }[] = [];
@@ -138,9 +144,18 @@ export async function watched(
     response.writeHead(200, { 'content-type': 'application/json', 'content-length': '1000' });
     response.write('{', () => response.destroy());
   };
+  /** The sessions of the comparison that a document has in its address. */
+  const remember = ({ pathname, searchParams }: URL): void => {
+    const run = pathname === '/live.html' ? searchParams.get('run') : null;
+    for (const id of run?.split(',') ?? []) comparison.add(id);
+  };
   const proxy = http.createServer((request, response) => {
     const url = request.url!;
-    wire.push({ method: request.method!, url });
+    const mark = request.headers[MARK];
+    delete request.headers[MARK];
+    const from = typeof mark === 'string' ? new URL(mark, LIVE) : null;
+    if (from !== null) remember(from);
+    wire.push({ method: request.method!, url, by: CONTEXTS[from?.pathname ?? ''] ?? null });
     const line = `${request.method} ${new URL(url).pathname.split('/').at(-1)}`;
     const index = losing.findIndex((one) => one.line === line);
     const lost = index < 0 ? null : losing.splice(index, 1)[0].when;
@@ -176,7 +191,7 @@ export async function watched(
   });
   // An encrypted connection or a web socket; neither belongs to this page.
   proxy.on('connect', (request, socket) => {
-    wire.push({ method: 'CONNECT', url: `https://${request.url}/` });
+    wire.push({ method: 'CONNECT', url: `https://${request.url}/`, by: null });
     socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
   });
   await new Promise<void>((done) => proxy.listen(0, '127.0.0.1', done));
@@ -185,6 +200,16 @@ export async function watched(
     ...options,
     proxy: { server: `http://127.0.0.1:${port}` },
   });
+  await context.addInitScript((name) => {
+    const real = window.fetch.bind(window);
+    window.fetch = (input, init) => {
+      const request = new Request(input, init);
+      // Another host would be asked for its permission first, and that is another request.
+      if (new URL(request.url).origin === location.origin)
+        request.headers.set(name, `${location.pathname}${location.search}`);
+      return real(request);
+    };
+  }, MARK);
   const documentOf = (request: Request): URL | null => {
     try {
       return new URL(request.frame().url());
@@ -195,9 +220,7 @@ export async function watched(
   context.on('request', (request) => {
     if (!/^https?:/.test(request.url())) return;
     const document = documentOf(request);
-    const run = document?.searchParams.get('run');
-    if (document?.pathname === '/live.html' && run)
-      for (const id of run.split(',')) comparison.add(id);
+    if (document !== null) remember(document);
     told.push({
       method: request.method(),
       url: request.url(),
@@ -211,7 +234,7 @@ export async function watched(
       if (index >= 0) rest.splice(index, 1);
       return index < 0;
     });
-    return [...told, ...untold.map((one) => ({ ...one, by: null }))];
+    return [...told, ...untold];
   };
   return {
     context,
