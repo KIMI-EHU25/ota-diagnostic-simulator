@@ -11,7 +11,13 @@ import {
   startBackend,
 } from './support/live';
 import { watched } from './support/requests';
-import { changeStored, neutralCode, newSession, vehicleUrl } from './support/vehicle';
+import {
+  changeStored,
+  databaseIsThere,
+  neutralCode,
+  newSession,
+  vehicleUrl,
+} from './support/vehicle';
 
 /** The overview and the history, read by a person. */
 interface Session {
@@ -168,6 +174,33 @@ test('without a backend the old numbers stay, say how old they are, and come bac
     timeout: 20_000,
   });
   await expect(late.locator('tr[data-session]').first()).toBeVisible({ timeout: 20_000 });
+  await page.close();
+  await late.close();
+});
+
+test('the database away: its words, the old numbers with their age, and back alone', async ({
+  browser,
+}) => {
+  await over(await newSession('healthy', 'instant'));
+  const [page, late] = [await browser.newPage(), await browser.newPage()];
+  await page.goto(LIVE);
+  const total = (await figure(page, 'total').textContent())!;
+  const note = page.locator('.reading-note');
+  databaseIsThere(false);
+  try {
+    await page.getByRole('button', { name: 'Read again' }).click();
+    await expect(note.getByRole('alert')).toContainText('The database is unavailable.');
+    await expect(note.locator('[data-age]')).toHaveText(/^, \d+ s old$/);
+    await expect(figure(page, 'total')).toHaveText(total);
+    await late.goto(LIVE);
+    await expect(late.getByRole('alert')).toContainText('The database is unavailable.');
+    await expect(late.locator('[data-figure]')).toHaveCount(0);
+  } finally {
+    databaseIsThere(true);
+  }
+  // Nobody presses a button.
+  await expect(figure(late, 'total')).toHaveText(total, { timeout: 20_000 });
+  await expect(note.getByRole('alert')).toHaveCount(0, { timeout: 20_000 });
   await page.close();
   await late.close();
 });

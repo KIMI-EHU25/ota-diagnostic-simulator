@@ -132,13 +132,52 @@ describe('when nothing new comes', () => {
     reading.dispose();
   });
 
+  const noDatabase = () =>
+    new Response('{"message":"The database is unavailable."}', { status: 503 });
+  const unavailable = { kind: 'refused', words: 'The database is unavailable.', status: 503 };
+
+  it('opened while the database is away, it comes by itself as soon as it can', async () => {
+    const { asked, backend, options } = setUp(noDatabase);
+    const reading = createOverview(options);
+    await reading.read();
+    await vi.advanceTimersByTimeAsync(2 * AGAIN_MS);
+    expect(asked).toHaveLength(3);
+    expect(reading.getState()).toMatchObject({ data: null, problem: unavailable });
+    backend.answer = () => ok(overview());
+    await vi.advanceTimersByTimeAsync(AGAIN_MS);
+    expect(reading.getState()).toMatchObject({ data: { vehicles: 6 }, problem: null });
+    await vi.advanceTimersByTimeAsync(20 * AGAIN_MS);
+    expect(asked).toHaveLength(4);
+    reading.dispose();
+  });
+
+  it('the database goes away when all sessions have ended: it comes back by itself', async () => {
+    const { asked, backend, options } = setUp(() => ok(overview()));
+    const reading = createOverview(options);
+    await reading.read();
+    const { data, readAt } = reading.getState();
+    backend.answer = noDatabase;
+    await reading.read();
+    expect(reading.getState()).toMatchObject({ data, readAt, problem: unavailable });
+    backend.answer = () => ok(overview({ vehicles: 9 }));
+    await vi.advanceTimersByTimeAsync(AGAIN_MS);
+    expect(asked).toHaveLength(3);
+    expect(reading.getState()).toMatchObject({ data: { vehicles: 9 }, problem: null });
+    reading.dispose();
+  });
+
+  it('a refusal that stays the same is not asked for again', async () => {
+    const { asked, options } = setUp(() => new Response('{"message":"No."}', { status: 422 }));
+    const reading = createSessionPage('odd', options);
+    await reading.read();
+    await vi.advanceTimersByTimeAsync(20 * AGAIN_MS);
+    expect(asked).toHaveLength(1);
+    reading.dispose();
+  });
+
   it.each([
     ['a gateway without a backend', () => new Response('', { status: 502 }), 'offline'],
-    [
-      'a refusal in the words of the server',
-      () => new Response('{"message":"The database is unavailable."}', { status: 503 }),
-      'refused',
-    ],
+    ['a refusal in the words of the server', noDatabase, 'refused'],
     ['a sign-in page', () => new Response('<html>'), 'offline'],
     ['an answer without a field', () => ok(overview({ durations: undefined })), 'refused'],
   ])('%s', async (_, answer, kind) => {

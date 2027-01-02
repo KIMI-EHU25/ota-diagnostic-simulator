@@ -48,6 +48,8 @@ export interface ReadingOptions<T> {
 }
 
 const UNREACHABLE = [502, 504];
+/** The backend answers, but it has no database at the moment. */
+const UNAVAILABLE = 503;
 
 export function createReading<T>(options: ReadingOptions<T>): Reading<T> {
   const base = (options.baseUrl ?? '/api/v1').replace(/\/$/, '');
@@ -69,7 +71,8 @@ export function createReading<T>(options: ReadingOptions<T>): Reading<T> {
   function lookAgainLater(): void {
     clearTimeout(timer);
     if (ending.signal.aborted || !browserWindow.visible()) return;
-    if (state.problem?.kind === 'offline' || (state.data !== null && options.changes(state.data)))
+    const passing = state.problem?.kind === 'offline' || state.problem?.status === UNAVAILABLE;
+    if (passing || (state.data !== null && options.changes(state.data)))
       timer = setTimeout(() => void read(), AGAIN_MS);
   }
 

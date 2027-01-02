@@ -176,7 +176,8 @@ list of all sessions (`pages/HistoryPage.tsx`), 25 on a page, and `&cursor=C` on
 
 - `source/live/reading.ts` reads for both. It keeps the last answer with the time it is from, and
   the reason when the newest try brought nothing. It asks again when the window is shown, every
-  5 s while a session runs or nobody answers, and never in a hidden window.
+  5 s while a session runs, nobody answers or the database is away (503), and never in a hidden
+  window. Any other refusal waits for the person.
 - An old answer stays on the page and says how old it is. It is never shown as if it were from now.
 - "No data" stands where there is nothing to divide by or to measure; a real zero is a number.
 - "Launch Demo Scenario" is an ordinary link to the lab with a neutral vehicle code. Two clicks

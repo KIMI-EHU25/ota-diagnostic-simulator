@@ -20,6 +20,17 @@ export function changeStored(sql: string): void {
   execFileSync('psql', [url, '-XAtq', '-v', 'ON_ERROR_STOP=1', '-c', sql]);
 }
 
+/** Takes the database away from the backend, or gives it back; the server itself stays. */
+export function databaseIsThere(there: boolean): void {
+  const url = process.env.OTA_BOOTSTRAP_DATABASE_URL!.replace('+asyncpg', '');
+  const name = new URL(process.env.OTA_MIGRATION_DATABASE_URL!).pathname.slice(1);
+  const run = (sql: string) =>
+    execFileSync('psql', [url, '-XAtq', '-v', 'ON_ERROR_STOP=1', '-c', sql]);
+  run(`ALTER DATABASE "${name}" WITH ALLOW_CONNECTIONS ${there}`);
+  if (!there)
+    run(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${name}'`);
+}
+
 /** Changes what the simulation of a session does. */
 function configure(id: string, change: Record<string, unknown>): void {
   const sql = `UPDATE private.simulation_configs SET config = config || '${JSON.stringify(change)}'::jsonb WHERE session_id = '${id}'`;

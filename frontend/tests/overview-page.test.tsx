@@ -145,6 +145,13 @@ describe('the overview', () => {
     const readAt = { clock: new Date(2027, 0, 1, 10, 3, 20).getTime(), ticks: ticks() - 45_000 };
     const fresh = page({ data, readAt: { ...readAt, ticks: ticks() } });
     expect(text(fresh)).toMatch(/Read at 10:03:20, clock time\. Read again/);
+    // With a problem the age stands there at once, however young the numbers are.
+    for (const kind of ['offline', 'refused'] as const) {
+      const young = { ...readAt, ticks: ticks() - 3_000 };
+      const problem = { kind, words: 'The database is unavailable.', status: null };
+      expect(text(page({ data, readAt: young, problem }))).toContain('clock time , 3 s old');
+      expect(text(page({ data, readAt: young }))).not.toContain('old');
+    }
     const aged = page({ data, readAt });
     expect(text(aged)).toContain('Read at 10:03:20, clock time , 45 s old');
     const away = page({ data, readAt, problem: { kind: 'offline', words: '', status: null } });
