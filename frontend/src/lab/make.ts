@@ -33,8 +33,9 @@ export type Made<T> =
   | { kind: 'away' };
 
 /**
- * How long a request whose answer is lost can still be at work.  While the server answers the
- * reads of this time, its database works, and nothing waits longer than this.
+ * After this time a request whose answer is lost is no longer at work.  This rests on the
+ * backend, which ends both requests after COMMAND_TIMEOUT_SECONDS (5 s, `runner/config.py`);
+ * reads that are answered meanwhile prove nothing, because they use other connections.
  */
 export const SETTLE_MS = 10_000;
 const LOOK_EVERY_MS = 500;
@@ -153,7 +154,8 @@ export async function makeSession(
       seed: wanted.seed,
       speed: wanted.speed,
     });
-    // An error of the server can come after the work was done; a refusal comes before it.
+    // An error of the server, also its time limit, can come when the work was done already; a
+    // refusal comes before it.
     wanted.calm = made.kind === 'ok' || (made.kind === 'refused' && made.status < 500);
     if (made.kind !== 'lost') return made;
     unsure = true;

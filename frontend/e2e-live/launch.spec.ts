@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { expect, test, type Browser, type Page } from '@playwright/test';
 import {
   API,
@@ -152,6 +153,47 @@ test('a launch that was interrupted after the vehicle, opened in two windows at 
   expect([idOf(page), idOf(second)]).toEqual([id, id]);
   await window.close();
 });
+
+/**
+ * Another transaction holds the lock that making a session needs.  Reads are not touched by it, so
+ * the page cannot see that its request still waits.  This is longer than the page looks.
+ */
+for (const way of ['the person presses "Try again"', 'the page is reloaded in the middle'])
+  test(`making a session is held up for 24 s, and ${way}: one session`, async ({ browser }) => {
+    const { window, page, code, url } = await open(browser);
+    const holder = spawn('psql', [
+      process.env.OTA_MIGRATION_DATABASE_URL!.replace('+asyncpg', ''),
+      '-XAtq',
+      '-c',
+      "BEGIN; SELECT pg_advisory_xact_lock(x'4F54415F4C494D49'::bigint); SELECT pg_sleep(24); COMMIT",
+    ]);
+    const released = new Promise((done) => holder.on('close', done));
+    await expect
+      .poll(() => sql("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted")[0])
+      .toBe('2');
+    await press(page, url);
+    if (way.includes('reloaded')) {
+      await expect.poll(() => sentBy(window)).toContain('POST sessions');
+      await page.reload();
+    }
+    const again = button(page, 'Try again');
+    for (;;) {
+      await Promise.race([
+        arrived(page, VIRTUAL_TIME),
+        again.waitFor({ timeout: VIRTUAL_TIME }).catch(() => undefined),
+      ]);
+      if (page.url().includes('live.html')) break;
+      await expect(page.getByRole('alert')).toContainText('the result is not known');
+      expect(sessionsOfCode(code)).toEqual([]);
+      await again.click();
+      await expect(again).toHaveCount(0);
+    }
+    await released;
+    // Whatever was still waiting has its turn now.
+    await page.waitForTimeout(3_000);
+    expect(idOf(page)).toBe(one(code));
+    await window.close();
+  });
 
 test('Back and Forward to a launch that did not end start nothing until the person says so', async ({
   browser,

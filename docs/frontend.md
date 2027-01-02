@@ -185,9 +185,10 @@ one wish makes one session:
 
 - A session of that code is the wanted one, so it reads first. That covers a second window, a reload
   and "Try again".
-- An answer that did not come is never taken for a failure. It reads for ten seconds, as long as a
-  request can still be at work, and sends again only then. This is the wait you can see after a
-  broken connection or a reload in the middle.
+- An answer that did not come is never taken for a failure. It reads for ten seconds and sends again
+  only then. The backend ends such a request after five seconds, so it cannot be at work any more
+  (see [database.md](database.md#a-committed-create-whose-response-cannot-be-read)). This is the wait
+  you can see after a broken connection or a reload in the middle.
 - A Web Lock lets one window of the browser make sessions at a time.
 - When the browser shows the address again because of Back or Forward, nothing starts until the
   person presses the button.

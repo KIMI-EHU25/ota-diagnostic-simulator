@@ -431,6 +431,15 @@ request (or a transport error after sending it) should therefore look at the lis
 when its session is not in the list. `GET /api/v1/vehicles` serves the same purpose
 after a vehicle create.
 
+Looking once is not enough when the answer was lost: the request can still be waiting, and the
+server goes on with it after the client is gone. Both create routes therefore end as a whole within
+`COMMAND_TIMEOUT_SECONDS` (5 s), which covers the wait for a connection of the pool, every
+statement and the read of the answer. After that they answer `503 DATABASE_UNAVAILABLE`, and
+nothing is stored later. A commit that was under way at that moment can have happened; its row is then visible
+at once. So a client that finds nothing ten seconds after it lost the answer can send again. The lab
+does that (`SETTLE_MS` in `frontend/src/lab/make.ts`), and `test_environment.py` holds the two numbers
+apart. Reads that are answered meanwhile prove nothing: they use other connections.
+
 
 ### A committed command whose answer cannot be read
 
