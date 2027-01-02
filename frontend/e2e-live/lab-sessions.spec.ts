@@ -21,6 +21,16 @@ const press = (page: Page, name: string) =>
   panel(page).getByRole('button', { name, exact: true }).click();
 const listed = (page: Page) =>
   rows(page).evaluateAll((all) => all.map((row) => (row as HTMLElement).dataset.session!));
+/** What the list says and carries, without the vehicle codes: those are data and may say anything. */
+async function saidBesideCodes(page: Page): Promise<string> {
+  let said = await panel(page).innerHTML();
+  // The longest first: one code can be the beginning of another.
+  for (const code of sql(
+    'SELECT synthetic_code FROM observed.vehicles ORDER BY length(synthetic_code) DESC',
+  ))
+    said = said.replaceAll(code, 'CODE');
+  return said;
+}
 const stored = () => sql('SELECT id FROM runner.update_sessions ORDER BY created_at DESC, id DESC');
 /** Not the questions of the form, which reads 200 at a time, and not its command. */
 const isList = ({ pathname, searchParams }: URL) =>
@@ -56,7 +66,8 @@ test('ten at first, more with each press, in the order of the server, and each l
   browser,
 }) => {
   const presets = ['healthy', 'actual_stall', 'stale_display', 'missing_telemetry'];
-  for (let n = 0; n < 23; n += 1) await make(neutralCode(), presets[n % 4]);
+  await make(`SYN-stall-Preset-${neutralCode()}`);
+  for (let n = 0; n < 22; n += 1) await make(neutralCode(), presets[n % 4]);
   const [newest, second, third] = stored();
   await command(second, 'start');
   await command(second, 'pause');
@@ -93,9 +104,10 @@ test('ten at first, more with each press, in the order of the server, and each l
     'href',
     `evaluation.html?session=${third}`,
   );
-  // Nothing in the list tells one preset from another.
-  const words = await panel(page).innerText();
-  expect(words).not.toMatch(/healthy|stall|stale|telemetry|missing|preset|seed|fault/i);
+  // Nothing in the list tells one preset from another, not even what only a pointer shows.
+  expect(await saidBesideCodes(page)).not.toMatch(
+    /healthy|stall|stale|telemetry|missing|preset|seed|fault/i,
+  );
 
   expect(sentBy(lab)).toEqual([]);
   expect(lab.refused()).toEqual([]);
@@ -238,7 +250,7 @@ test('an older answer never replaces a newer one', async ({ browser }) => {
 
 test('on a phone and by keyboard alone', async ({ browser }) => {
   // The longest code that a vehicle can have, and the longest word for a state.
-  const id = await make(`SYN-${'W'.repeat(60)}`);
+  const id = await make(`${neutralCode()}${'W'.repeat(50)}`);
   sql(
     `UPDATE runner.runner_states SET runner_state = 'RESTART_PAUSED', pause_reason = 'BACKEND_RESTART' WHERE session_id = '${id}'`,
   );

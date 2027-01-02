@@ -118,13 +118,22 @@ for (const [name, slug, recovery] of [
 test('the page refuses what the API refuses, beside the field, and the API has the last word', async ({
   browser,
 }) => {
+  const code = neutralCode();
+  const made = await fetch(`${API}/vehicles`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      synthetic_code: code,
+      profile: 'synthetic-sedan-lr-v1',
+      last_confirmed_version: 'SYN-1.4.0',
+    }),
+  });
+  expect(made.status).toBe(201);
+  const vehicle = ((await made.json()) as { id: string }).id;
   const lab = await openLab(browser);
   const { page } = lab;
   const before = stored();
   const scenario = (await (await fetch(`${API}/scenarios`)).json()).items[0].id as string;
-  const vehicle = sql(
-    "SELECT id FROM observed.vehicles WHERE last_confirmed_version = 'SYN-1.4.0' LIMIT 1",
-  )[0];
   /** Asked with a speed that no API takes, so that nothing is ever made by this question. */
   const refusedByApi = async (field: string, body: object): Promise<boolean> => {
     const answer = await fetch(`${API}/sessions`, {
@@ -168,17 +177,6 @@ test('the page refuses what the API refuses, beside the field, and the API has t
 
   // What the page cannot know: the version of a known vehicle has changed meanwhile.
   await button(page, 'Reset the inputs').click();
-  const code = neutralCode();
-  await fetch(`${API}/vehicles`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      synthetic_code: code,
-      profile: 'synthetic-sedan-lr-v1',
-      last_confirmed_version: 'SYN-1.4.0',
-    }),
-  });
-  await page.reload();
   await page.getByLabel('Vehicle', { exact: true }).selectOption({ label: `${code} (SYN-1.4.0)` });
   sql(
     `UPDATE observed.vehicles SET last_confirmed_version = 'SYN-1.5.0' WHERE synthetic_code = '${code}'`,

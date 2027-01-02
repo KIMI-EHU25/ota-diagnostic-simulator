@@ -287,6 +287,8 @@ test('ten sessions are running: the start is refused, the one session waits, the
 });
 
 test('the store of sessions is full: a clear sentence and no session', async ({ browser }) => {
+  // One of its own: a limit of none at all is not accepted by the server.
+  await newSession('healthy', 1);
   const stands = sql('SELECT count(*) FROM runner.update_sessions')[0];
   await killBackend();
   await startBackend({ OTA_MAX_SESSIONS: stands });
