@@ -442,8 +442,10 @@ virtual time from the first report of the download to the final report, of compl
 only: the median, and the 95th percentile by nearest rank. When the report before the first one
 of the download was not delivered, nobody knows when the download began; the session is counted
 in `left_out` and has no duration. `open_findings` has the numbers by severity and names at most
-20, the most severe first; `recent` has the ten newest sessions in the order of
-`GET /api/v1/sessions`. An answer whose parts do not fit each other is refused with 500.
+20, the most severe first, then the newest session; `total` is always the whole number. Their
+`detected_sim_ms` counts from the start of the simulation, not of the download, so the overview page
+does not show it. `recent` has the ten newest sessions in the order of `GET /api/v1/sessions`.
+An answer whose parts do not fit each other is refused with 500.
 
 
 ## Comparison, the three-session bundle, reports and ground truth

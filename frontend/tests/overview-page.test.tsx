@@ -115,9 +115,22 @@ describe('the overview', () => {
     expect(html).toContain(`href="?session=${ID(4)}">SYN-VEHICLE4</a>`);
     expect(text(html)).toContain('SYN-VEHICLE4 High Download stalled');
     expect(text(html)).not.toContain('are listed');
-    const found = overview().open_findings;
-    const more = withNumbers({ open_findings: { ...found, total: 31, high: 31 } });
-    expect(text(more)).toContain('1 of 31 are listed, the most severe first.');
+    // Its time counts from the start of the simulation, other pages count from the download.
+    expect(html).not.toMatch(/560 s|560000|t = /);
+    const [one] = overview().open_findings.items;
+    const items = Array.from({ length: 20 }, (_, n) => ({
+      ...one,
+      session_id: ID(100 + n),
+      synthetic_code: `SYN-MANY${n}`,
+    }));
+    const found = { ...overview().open_findings, total: 31, high: 31, items };
+    const more = withNumbers({ open_findings: found });
+    const table = more.match(/<table[^>]*data-open-findings.*?<\/table>/)![0];
+    const links = [...table.matchAll(/href="\?session=([^"]+)">(SYN-MANY\d+)</g)];
+    expect(links.map(([, id, code]) => [id, code])).toEqual(
+      items.map((item) => [item.session_id, item.synthetic_code]),
+    );
+    expect(text(more)).toContain('20 of 31 are listed, the most severe first.');
   });
 
   it('without a session it is empty and shows no number at all', () => {

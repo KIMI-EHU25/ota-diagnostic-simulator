@@ -598,7 +598,8 @@ def test_only_views_of_the_technician_are_read(overview_urls: DatabaseUrls) -> N
     statements: list[str] = []
     _read_here(overview_urls, statements.append)
     read = " ".join(statements)
-    assert "technician.sessions" in read and "technician.telemetry_samples" in read
+    for view in ("sessions", "telemetry_samples", "findings"):
+        assert f"technician.{view}" in read, view
     for schema in ("private.", "runner.", "observed."):
         assert schema not in read, schema
 
@@ -634,6 +635,69 @@ def test_a_value_that_does_not_fit_refuses_the_answer(
         lambda c: _insert(c, "RUNNING", findings=[("EXCESSIVE_RETRIES", "INFO", "OPEN")]),
     )
     assert reader.get("/overview").status_code == 500
+
+
+def test_of_many_open_findings_the_twenty_most_severe_and_newest_are_named(
+    reader: httpx.Client, overview_urls: DatabaseUrls
+) -> None:
+    """31 open ones in 16 sessions of which most have ended; the closed ones do not count."""
+
+    places = {"CRITICAL": 3, "HIGH": 9, "MEDIUM": 19}
+
+    async def write(connection: asyncpg.Connection) -> list[uuid.UUID]:
+        ids = []
+        for n in range(16):
+            # Two of the same time each, so that the ID decides between them.
+            first = "CRITICAL" if n < 3 else "HIGH" if n < 12 else "MEDIUM"
+            findings = [("DOWNLOAD_STALLED", first, "OPEN")]
+            if n > 0:
+                findings.append(("EXCESSIVE_RETRIES", "MEDIUM", "OPEN"))
+            findings.append(("TELEMETRY_STALE", "CRITICAL", "ENDED_UNRESOLVED"))
+            state, outcome = [("FINISHED", "UNCONFIRMED"), ("CANCELLED", "PENDING")][n % 2]
+            if n == 5:
+                state, outcome = "RUNNING", "PENDING"
+            at = BEGAN + timedelta(seconds=n // 2)
+            ids.append(await _insert(connection, state, outcome, created_at=at, findings=findings))
+        return ids
+
+    ids = _store(overview_urls, write)
+    found = _read(reader)["open_findings"]
+    assert {name: found[name] for name in ("total", "critical", "high", "medium", "low")} == {
+        "total": 31,
+        "critical": places["CRITICAL"],
+        "high": places["HIGH"],
+        "medium": places["MEDIUM"],
+        "low": 0,
+    }
+    newest = sorted(range(16), key=lambda n: (n // 2, ids[n]), reverse=True)
+    expected = [("CRITICAL", n, "DOWNLOAD_STALLED") for n in newest if n < 3]
+    expected += [("HIGH", n, "DOWNLOAD_STALLED") for n in newest if 3 <= n < 12]
+    for n in newest:
+        expected += [("MEDIUM", n, "DOWNLOAD_STALLED")] if n >= 12 else []
+        expected += [("MEDIUM", n, "EXCESSIVE_RETRIES")] if n > 0 else []
+    assert [(f["severity"], f["session_id"], f["code"]) for f in found["items"]] == [
+        (severity, str(ids[n]), code) for severity, n, code in expected[:20]
+    ]
+
+
+def test_an_ended_session_with_an_open_finding_is_named(
+    reader: httpx.Client, overview_urls: DatabaseUrls
+) -> None:
+    """What was open at the end stays open; the session and its vehicle are in the lists."""
+
+    stale = [("TELEMETRY_STALE", "MEDIUM", "OPEN")]
+    session = _store(overview_urls, lambda c: _insert(c, "FINISHED", "UNCONFIRMED", findings=stale))
+    answer = _read(reader)
+    (named,) = answer["open_findings"]["items"]
+    (listed,) = reader.get("/sessions").json()["items"]
+    assert listed["runner_state"] == "FINISHED"
+    assert named == {
+        "session_id": str(session),
+        "synthetic_code": listed["synthetic_code"],
+        "code": "TELEMETRY_STALE",
+        "severity": "MEDIUM",
+        "detected_sim_ms": 200,
+    }
 
 
 def test_a_severity_beyond_the_named_findings_is_not_left_out_either(
