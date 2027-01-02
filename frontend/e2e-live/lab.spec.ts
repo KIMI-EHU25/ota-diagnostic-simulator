@@ -8,7 +8,16 @@ import {
   sessionsOf,
   startBackend,
 } from './support/live';
-import { command, openLab, scenarioOf, sentBy, sessionsOfCode, sql, stored } from './support/lab';
+import {
+  at,
+  command,
+  openLab,
+  scenarioOf,
+  sentBy,
+  sessionsOfCode,
+  sql,
+  stored,
+} from './support/lab';
 import { neutralCode, newSession } from './support/vehicle';
 
 /** The lab: what will happen is chosen here, and nothing is made before the person says so. */
@@ -254,6 +263,76 @@ test('a command whose answer is lost is not called done, and the state is read a
   await is(page, 'CANCELLED');
   await lab.close();
 });
+
+for (const order of ['before the command', 'while the command is under way'])
+  test(`a read sent ${order} is answered after it: the older state does not come back`, async ({
+    browser,
+  }) => {
+    const id = await newSession('healthy', 1, undefined, neutralCode());
+    const page = await browser.newPage();
+    await page.goto(at(`/lab.html?session=${id}`));
+    await is(page, 'RUNNING');
+    // Every state that the page shows from now on, also one that stays for a moment only.
+    await page.evaluate(() => {
+      const seen: string[] = [];
+      const panel = document.querySelector<HTMLElement>('[data-runner]')!;
+      new MutationObserver(() => seen.push(panel.dataset.runner!)).observe(panel, {
+        attributeFilter: ['data-runner'],
+      });
+      Object.assign(window, { seen });
+    });
+    const gate = () => {
+      let open = (): void => undefined;
+      const opened = new Promise<void>((done) => (open = done));
+      return { open, opened };
+    };
+    const [readDone, sendRead, sendCommand, sendRest] = [gate(), gate(), gate(), gate()];
+    const isRead = (url: URL) => url.pathname === `/api/v1/sessions/${id}`;
+    /** The next read is the old one.  Those after it wait as well, so that none covers it up. */
+    let held = 0;
+    let answered = false;
+    const holdReads = () =>
+      page.route(isRead, async (route) => {
+        held += 1;
+        if (held > 1) {
+          await sendRest.opened;
+          await route.continue();
+          return;
+        }
+        const response = await route.fetch();
+        expect((await response.json()).runner_state).toBe('RUNNING');
+        readDone.open();
+        await sendRead.opened;
+        await route.fulfill({ response });
+        answered = true;
+      });
+    if (order === 'before the command') {
+      await holdReads();
+      await readDone.opened;
+      await button(page, 'Cancel for good').click();
+    } else {
+      await page.route('**/cancel', async (route) => {
+        await sendCommand.opened;
+        await route.continue();
+      });
+      await button(page, 'Cancel for good').click();
+      await expect(page.locator('#cancel-why')).toHaveText('Waiting for the answer…');
+      await holdReads();
+      await readDone.opened;
+      sendCommand.open();
+    }
+    await is(page, 'CANCELLED');
+    sendRead.open();
+    await expect.poll(() => answered).toBe(true);
+    // The page has the old answer now and nothing newer.
+    await page.waitForTimeout(500);
+    const seen = () => page.evaluate(() => (window as unknown as { seen: string[] }).seen);
+    expect(await seen()).toEqual(['CANCELLED']);
+    sendRest.open();
+    await page.waitForTimeout(500);
+    expect(await seen()).toEqual(['CANCELLED']);
+    await page.close();
+  });
 
 test('the backend goes and comes back: the old state says so, nothing goes on by itself', async ({
   browser,

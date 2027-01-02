@@ -67,6 +67,7 @@ export function Control({ id }: { id: string }) {
   const read = useCallback(async (): Promise<void> => {
     const number = (asked.current += 1);
     const answer = await labApi(page.current.signal).session(id);
+    // An older answer never replaces a newer one.
     if (number < shown.current) return;
     shown.current = number;
     setAway(answer.kind === 'lost');
@@ -116,13 +117,13 @@ export function Control({ id }: { id: string }) {
     working.current = true;
     setBusy(action);
     setSaid(null);
-    const number = (asked.current += 1);
     const api = labApi(page.current.signal);
     const answer = await (action === 'speed' ? api.setSpeed(id, speed!) : api.command(id, action));
     working.current = false;
     setBusy(null);
     if (answer.kind === 'ok') {
-      shown.current = Math.max(shown.current, number);
+      // Every read that was sent until now can have seen the state before the command.
+      shown.current = asked.current += 1;
       setSession(answer.value);
       setReadAt(Date.now());
       setAway(false);
