@@ -200,7 +200,9 @@ jobs:
         run: uv sync --frozen
       # The update test makes its old database with the released code, which it takes from the tag.
       - name: Fetch the tag of the old release
-        run: git fetch --depth 1 origin tag v0.2.0-beta.1
+        run: |
+          git fetch --depth 1 origin tag v0.2.0-beta.1
+          git fetch --depth 1 origin tag v0.2.0-beta.2
       - name: Run integration part 2 with coverage
         run: |
           mkdir -p coverage-parts
