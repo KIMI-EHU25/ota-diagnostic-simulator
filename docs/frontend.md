@@ -146,8 +146,8 @@ interruption with recovery.
 
 The live build has three HTML files with a start file each: `live.html` (the technician, everything
 described above), `lab.html` (`src/lab/`) and `evaluation.html` (`src/evaluation/`). The lab chooses
-what is simulated and the evaluation knows the truth, so neither may reach the technician. Lab and
-evaluation are not built yet: they show the common head and say so. `/` leads to `live.html`.
+what is simulated and the evaluation knows the truth, so neither may reach the technician.
+`/` leads to `live.html`.
 
 What all three share is neutral: `src/format/`, `src/styles.css`, `src/source/live/ask.ts` and
 `src/frame/` (head, notice and links; one pattern each for loading, empty, no connection and error).
@@ -163,11 +163,43 @@ without a new page. The head has: for the technician Overview, History (`?view=h
 | Imports: no document imports from another one, in any form, also not in a style sheet | the rule `architecture/boundaries` in `eslint.config.mjs`, `tests/contexts-imports.test.ts` |
 | Built files: every file a document can load, shared pieces included, has no route and no code of another one, and no service worker, shared worker or IndexedDB | `tests/contexts-build.test.ts` with `tests/support/contexts.ts` |
 | Requests: everything that leaves the browser is in the list of its document | `e2e-live/contexts.spec.ts` with `e2e-live/support/requests.ts`, the only place of the list |
-| From the lab to the technician goes the session ID in the address and nothing else | `e2e-live/contexts.spec.ts` with `e2e-live/support/handover.ts` |
+| From the lab to the technician goes the session ID in the address and nothing else | `e2e-live/contexts.spec.ts` and `e2e-live/evaluation.spec.ts` with `e2e-live/support/handover.ts` |
 
 Each of these tests also plants the breach it looks for and must find it. `watched()` in
 `requests.ts` opens a browser window whose traffic goes through a proxy of the test, so that it sees
 streams, downloads, beacons and workers as well.
+
+### The lab
+
+`lab.html` has the four core presets (the recovery variant is an option of the fourth), seed,
+vehicle, target version and speed. `inputs.ts` checks as the API does; the API has the last word,
+and `words.ts` says its refusals in words. The preview (`preview.ts`) is worked out from the settings
+of the preset and sends nothing but GET. `lab.html?session=ID` controls one session: it reads the
+state of the server twice a second while it runs, starts nothing by itself, and says beside each
+disabled command why it is not possible. The evaluation is linked here only, when a session has
+ended.
+
+`lab.html?launch=CODE` is "Launch Demo Scenario": one vehicle with this code, one session (preset A,
+seed 42, 60x), started, and then the page of the vehicle in its place. `make.ts` holds the rule that
+one wish makes one session:
+
+- A session of that code is the wanted one, so it reads first. That covers a second window, a reload
+  and "Try again".
+- An answer that did not come is never taken for a failure. It reads for ten seconds, as long as a
+  request can still be at work, and sends again only then. This is the wait you can see after a
+  broken connection or a reload in the middle.
+- A Web Lock lets one window of the browser make sessions at a time.
+- When the browser shows the address again because of Back or Forward, nothing starts until the
+  person presses the button.
+
+### The evaluation
+
+`evaluation.html?session=ID` shows the truth of an ended session beside what the engine said, and
+names what the engine could not know. It needs the token that the backend was started with
+(`OTA_EVALUATOR_TOKEN`). The token is read out of its field, sent in one header and kept nowhere, so
+it is typed again for each look. The server gives the same answer for a wrong token and for none set
+up, and the page therefore names both. Leaving the page clears everything on it, before the browser can
+put it away, and a page that comes back out of the browser's memory asks again.
 
 ## Overview and history
 

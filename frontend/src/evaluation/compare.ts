@@ -165,7 +165,7 @@ export function compare(truth: Truth, { content }: Report): Comparison {
             : [
                 ...planned.map(
                   (one) =>
-                    `${one.text}: ${at(one.from)}${one.to === null ? ' and for the rest' : ` to ${at(one.to)}`}${
+                    `${one.text}: ${at(one.from)}${one.to === null ? ' to the end' : ` to ${at(one.to)}`}${
                       reached.includes(one) ? '' : '. It was not reached'
                     }`,
                 ),
