@@ -13,8 +13,11 @@ const TITLES: Readonly<Record<string, string>> = {
 };
 
 export interface Handover {
-  /** Call it in the technician's document: what came over beside the ID, as `way: what`. */
-  look(page: Page, id: string): Promise<string[]>;
+  /**
+   * Call it in the document that was reached: what came over beside the ID, as `way: what`.
+   * The address is that of the vehicle, if no other one is given.
+   */
+  look(page: Page, id: string, address?: string): Promise<string[]>;
 }
 
 /** Call it before the first page of the context is opened. */
@@ -57,14 +60,17 @@ export async function watchHandover(context: BrowserContext): Promise<Handover> 
     window.addEventListener('storage', (event) => tell('storage event', event.newValue), true);
   });
 
-  async function look(page: Page, id: string): Promise<string[]> {
+  async function look(
+    page: Page,
+    id: string,
+    address = `/live.html?session=${id}`,
+  ): Promise<string[]> {
     const found: string[] = [];
     const wrong = (way: string, what: unknown): void => {
       found.push(`${way}: ${typeof what === 'string' ? what : JSON.stringify(what)}`);
     };
     const url = new URL(page.url());
-    if (`${url.pathname}${url.search}${url.hash}` !== `/live.html?session=${id}`)
-      wrong('address', page.url());
+    if (`${url.pathname}${url.search}${url.hash}` !== address) wrong('address', page.url());
     const left = await page.evaluate(async () => {
       const files: string[] = [];
       const directory = (await navigator.storage.getDirectory()) as unknown as {

@@ -121,7 +121,12 @@ export async function killBackend(): Promise<void> {
   for (const name of ['kill', 'up', 'down', 'ready']) fs.rmSync(flag(name), { force: true });
   await ask('kill', 'down');
 }
-export const startBackend = (): Promise<void> => ask('up', 'ready');
+/** Starts it with these settings beside the usual ones; without any it has the usual ones again. */
+export const startBackend = (settings: Record<string, string> = {}): Promise<void> => {
+  const lines = Object.entries(settings).map(([name, value]) => `${name}='${value}'`);
+  fs.writeFileSync(flag('env'), lines.join('\n'));
+  return ask('up', 'ready');
+};
 
 /** The sessions as the backend has them now, without the page. */
 export const sessionsOf = (

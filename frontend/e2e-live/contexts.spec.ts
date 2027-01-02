@@ -22,7 +22,7 @@ const button = (page: Page, name: string) => page.getByRole('button', { name, ex
 
 test.afterEach(() => cancelAll());
 
-test('three documents with one head; / leads to the technician; lab and evaluation ask nothing', async ({
+test('three documents with one head; / leads to the technician; opening one commands nothing', async ({
   browser,
 }) => {
   for (const width of [1440, 390]) {
@@ -69,11 +69,18 @@ test('three documents with one head; / leads to the technician; lab and evaluati
     await expect(button(page, 'Compare 50% Conditions')).toBeVisible();
     expect((await fetch(at('/nothing.html'))).status).toBe(404);
     expect(window.refused()).toEqual([]);
-    // The overview and the history read; the lab and the evaluation ask for nothing yet.
+    // Opening a page reads, sends no command, and each document reads only what is its own.
     const read = window.asked().filter(({ url }) => url.includes('/api/'));
     expect(
       new Set(read.map(({ by, method, url }) => `${by} ${method} ${new URL(url).pathname}`)),
-    ).toEqual(new Set(['technician GET /api/v1/overview', 'technician GET /api/v1/sessions']));
+    ).toEqual(
+      new Set([
+        'technician GET /api/v1/overview',
+        'technician GET /api/v1/sessions',
+        'lab GET /api/v1/scenarios',
+        'lab GET /api/v1/vehicles',
+      ]),
+    );
     expect(errors).toEqual([]);
     await window.close();
   }

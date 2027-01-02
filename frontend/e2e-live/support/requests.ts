@@ -111,6 +111,11 @@ export interface Watched {
   asked(): Asked[];
   /** What of it is not in the list. */
   refused(): string[];
+  /**
+   * The next such request (`POST sessions`) gets no usable answer: the connection breaks
+   * before the server has seen it, or after the server has done it.
+   */
+  lose(line: string, when: 'before' | 'after'): void;
   close(): Promise<void>;
 }
 
@@ -127,13 +132,30 @@ export async function watched(
   const wire: { method: string; url: string }[] = [];
   const told: Asked[] = [];
   const comparison = new Set<string>();
+  const losing: { line: string; when: 'before' | 'after' }[] = [];
+  /** A head and no body.  Without the head the browser would send the request again by itself. */
+  const breakOff = (response: http.ServerResponse): void => {
+    response.writeHead(200, { 'content-type': 'application/json', 'content-length': '1000' });
+    response.write('{', () => response.destroy());
+  };
   const proxy = http.createServer((request, response) => {
     const url = request.url!;
     wire.push({ method: request.method!, url });
+    const line = `${request.method} ${new URL(url).pathname.split('/').at(-1)}`;
+    const index = losing.findIndex((one) => one.line === line);
+    const lost = index < 0 ? null : losing.splice(index, 1)[0].when;
+    if (lost === 'before') {
+      breakOff(response);
+      return;
+    }
     const passed = http.request(
       url,
       { method: request.method, headers: request.headers },
       (answer) => {
+        if (lost === 'after') {
+          answer.on('end', () => breakOff(response)).resume();
+          return;
+        }
         response.writeHead(answer.statusCode!, answer.headers);
         response.flushHeaders();
         if (url.endsWith('/comparisons/50')) {
@@ -198,6 +220,7 @@ export async function watched(
       asked()
         .map((one) => refusal(one, comparison))
         .filter((one) => one !== null),
+    lose: (line, when) => void losing.push({ line, when }),
     close: async () => {
       await context.close();
       proxy.closeAllConnections();
