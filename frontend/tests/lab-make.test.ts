@@ -174,6 +174,22 @@ describe('one wish makes one session', () => {
     expect(mine(one).map((session) => session.runner_state)).toEqual(['RUNNING']);
   });
 
+  it('after a clear refusal the next try does not wait, after a lost answer it does', async () => {
+    for (const [fate, waits] of [
+      [{ refuse: 429 }, false],
+      [{ refuse: 503 }, true],
+    ] as const) {
+      for (const wanted of [wish(), wish({ id: 'old0' })]) {
+        const one = server('code' in wanted.vehicle ? ['ok', fate] : [fate]);
+        others(one, 1);
+        expect((await launch(one, wanted)).kind).toBe('refused');
+        const then = one.time.now();
+        expect((await launch(one, wanted)).kind).toBe('ok');
+        expect(one.time.now() - then >= SETTLE_MS).toBe(waits);
+      }
+    }
+  });
+
   it('a session that has begun or ended is left as it is', async () => {
     for (const state of ['OPERATOR_PAUSED', 'RESTART_PAUSED', 'FINISHED', 'CANCELLED'] as const) {
       const one = server();

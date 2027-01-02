@@ -27,7 +27,12 @@ describe('the three documents of the live build', () => {
       (one) => loads.lab.includes(one) && loads.evaluation.includes(one),
     );
     expect(shared.flatMap((one) => files[one].modules)).toContain('src/frame/Head.tsx');
-    const own = (one: string) => without(loads[one].filter((file) => !shared.includes(file)));
+    const own = (one: string) =>
+      without(
+        loads[one].filter(
+          (file) => Object.values(loads).filter((files) => files.includes(file)).length === 1,
+        ),
+      );
     expect(own('technician')).toEqual(['assets/live.css', 'assets/live.js', 'live.html']);
     expect(own('lab')).toEqual(['assets/lab.css', 'assets/lab.js', 'lab.html']);
     expect(own('evaluation')).toEqual([

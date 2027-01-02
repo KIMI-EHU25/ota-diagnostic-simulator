@@ -36,6 +36,8 @@ export function Launch({ code }: { code: string }) {
     cameBack() ? { kind: 'asleep' } : { kind: 'working', words: 'One moment…' },
   );
   const page = useRef(new AbortController());
+  /** The same wish for every try of this page. */
+  const wish = useRef<Wanted | null>(null);
 
   const launch = useCallback(async (): Promise<void> => {
     page.current.abort();
@@ -57,14 +59,14 @@ export function Launch({ code }: { code: string }) {
           message: 'The backend has no presets. The step “seed” of the installation adds them.',
           details: {},
         };
-      const wanted: Wanted = {
+      wish.current ??= {
         vehicle: { code },
         scenarioId: preset.scenario.id,
         target: TARGET_VERSION,
         seed: 42,
         speed: 60,
       };
-      const session = await makeSession(wanted, api, realTime(signal), () =>
+      const session = await makeSession(wish.current, api, realTime(signal), () =>
         say('Something was sent before. Looking whether the session is there already.'),
       );
       return session.kind === 'ok' ? startIfNew(session.value, api) : session;

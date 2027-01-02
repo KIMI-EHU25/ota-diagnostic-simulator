@@ -14,6 +14,11 @@ export interface Wanted {
    * sessions that a known vehicle had when the wish was first sent; `makeSession` fills it.
    */
   vehicle: { code: string } | { id: string; before?: ReadonlySet<string> };
+  /**
+   * True while this page knows that no request for this wish can still be at work, because the
+   * server answered every one.  `makeSession` keeps it, so that the next try does not wait.
+   */
+  calm?: boolean;
   scenarioId: string;
   target: string;
   seed: number;
@@ -98,7 +103,14 @@ export async function makeSession(
       });
       if (before.kind !== 'ok') return before.kind === 'lost' ? away : before;
       vehicle.before = known;
-    } else unsure = true;
+      wanted.calm = true;
+    } else {
+      const there = await look();
+      if (there.kind === 'lost') return away;
+      if (there.kind === 'refused') return there;
+      if (there.value !== null) return { kind: 'ok', value: there.value };
+      unsure = wanted.calm !== true;
+    }
   } else {
     const there = await look();
     if (there.kind === 'lost') return away;
@@ -106,8 +118,10 @@ export async function makeSession(
     if (there.value !== null) return { kind: 'ok', value: there.value };
     const made = await api.makeVehicle({ synthetic_code: vehicle.code, ...NEW_VEHICLE });
     if (made.kind === 'refused' && made.status !== 409) return made;
-    if (made.kind === 'ok') vehicleId = made.value.id;
-    else {
+    if (made.kind === 'ok') {
+      vehicleId = made.value.id;
+      wanted.calm = true;
+    } else {
       const found = await findIn(api.vehicles, (one) => one.synthetic_code === vehicle.code);
       if (found.kind === 'lost') return away;
       if (found.kind === 'refused') return found;
@@ -119,7 +133,7 @@ export async function makeSession(
         vehicleId = again.value.id;
       }
       // Somebody made the vehicle before, so its session may be on the way.
-      unsure = true;
+      unsure = wanted.calm !== true;
     }
   }
   for (let turn = 0; ; turn += 1) {
@@ -127,9 +141,11 @@ export async function makeSession(
       const found = await settle();
       if (found.kind !== 'ok') return found;
       if (found.value !== null) return { kind: 'ok', value: found.value };
+      wanted.calm = true;
     }
     // Two answers lost in a row, and the server can be read: the person decides.
     if (turn === 2) return away;
+    wanted.calm = false;
     const made = await api.makeSession({
       vehicle_id: vehicleId,
       scenario_id: wanted.scenarioId,
@@ -137,6 +153,8 @@ export async function makeSession(
       seed: wanted.seed,
       speed: wanted.speed,
     });
+    // An error of the server can come after the work was done; a refusal comes before it.
+    wanted.calm = made.kind === 'ok' || (made.kind === 'refused' && made.status < 500);
     if (made.kind !== 'lost') return made;
     unsure = true;
   }
