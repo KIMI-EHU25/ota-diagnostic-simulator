@@ -125,7 +125,7 @@ Run on 2026-12-24 with the Node 22 directory first on `PATH`:
 | `cd frontend && npm run build` | exit 0; Vite built `dist/` with relative `./assets/` paths |
 | `cd frontend && npx playwright install chromium` | exit 0; Playwright 1.66.1, Chromium 161.0.8219.4 and its headless shell installed |
 | `cd frontend && npm run playwright` | exit 0; 19 Chromium browser tests against the built files |
-| `./scripts/test-live-page.sh` | exit 0; 26 Chromium browser tests of the live page with a real backend and a temporary PostgreSQL |
+| `./scripts/test-live-page.sh` | exit 0; 122 Chromium browser tests of the live pages with a real backend and a temporary PostgreSQL |
 | `./scripts/check.sh` | exit 0; static checks plus 919 backend tests (535 no-database + 378 PostgreSQL integration), including the real-process recovery tests |
 | `cd frontend && npm run screenshots` | exit 0; two real screenshots in `docs/images/`; scrolled/pressed views go to ignored test-results |
 | `uv run --frozen python scripts/export_demo.py --check` | exit 0; both recorded parts reproduce byte for byte |

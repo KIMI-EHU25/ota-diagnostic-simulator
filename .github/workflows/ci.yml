@@ -49,6 +49,7 @@ env:
   BACKEND_INTEGRATION_1_FILES: >-
     backend/tests/integration/test_api.py
     backend/tests/integration/test_checkpoint_resume.py
+    backend/tests/integration/test_comparison_report.py
     backend/tests/integration/test_environment_guard.py
     backend/tests/integration/test_event_visibility_defaults.py
     backend/tests/integration/test_function_default_privileges.py
@@ -62,7 +63,6 @@ env:
     backend/tests/integration/test_zz_log_hygiene.py
   BACKEND_INTEGRATION_2_FILES: >-
     backend/tests/integration/test_assessment_events.py
-    backend/tests/integration/test_comparison_report.py
     backend/tests/integration/test_constraints.py
     backend/tests/integration/test_events.py
     backend/tests/integration/test_privileges.py
@@ -365,7 +365,7 @@ jobs:
   # `playwright install chromium` installs both.
   live-page:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
