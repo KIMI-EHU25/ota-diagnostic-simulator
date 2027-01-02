@@ -31,7 +31,9 @@ const BUTTONS: readonly [Command, string][] = [
   ['resume', 'Resume'],
   ['cancel', 'Cancel for good'],
 ];
-const isOver = (state: RunnerState) => state === 'FINISHED' || state === 'CANCELLED';
+/** The state in words; also the list of the sessions uses them. */
+export const stateWord = (state: RunnerState): string => STATES[state] ?? state;
+export const isOver = (state: RunnerState) => state === 'FINISHED' || state === 'CANCELLED';
 
 /** Why this command is not possible now, or null.  The server has the last word. */
 export function whyNot(action: Action, state: RunnerState): string | null {
@@ -189,7 +191,7 @@ export function Control({ id }: { id: string }) {
           <div>
             <dt>State</dt>
             <dd role="status">
-              <b>{STATES[session.runner_state] ?? session.runner_state}</b>
+              <b>{stateWord(session.runner_state)}</b>
               {!over && session.pause_reason !== null && (
                 <small>{PAUSES[session.pause_reason] ?? session.pause_reason}</small>
               )}

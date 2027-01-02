@@ -96,8 +96,8 @@ const pageOf =
     return page !== null && page.items.every((item) => one(item) !== null) ? page : null;
   };
 
-const list = (path: string, cursor: string | null) =>
-  `${path}?limit=200${cursor === null ? '' : `&cursor=${encodeURIComponent(cursor)}`}`;
+const list = (path: string, cursor: string | null, limit = 200) =>
+  `${path}?limit=${limit}${cursor === null ? '' : `&cursor=${encodeURIComponent(cursor)}`}`;
 const sending = (method: string, body?: unknown): RequestInit => ({
   method,
   ...(body === undefined
@@ -112,8 +112,8 @@ export function labApi(signal: AbortSignal) {
     scenarios: () => request('/scenarios?limit=200', pageOf(isScenario), signal),
     vehicles: (cursor: string | null = null) =>
       request(list('/vehicles', cursor), pageOf(isVehicle), signal),
-    sessions: (cursor: string | null = null) =>
-      request(list('/sessions', cursor), pageOf(isSession), signal),
+    sessions: (cursor: string | null = null, limit?: number) =>
+      request(list('/sessions', cursor, limit), pageOf(isSession), signal),
     session: (id: string) => request(one(id), isSession, signal),
     makeVehicle: (body: {
       synthetic_code: string;

@@ -143,6 +143,24 @@
   display: block;
 }
 
+.lab-sessions {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 8px 0 12px;
+}
+
+.lab-sessions :is(th, td) {
+  text-align: left;
+  vertical-align: top;
+  padding: 6px 10px 6px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+/* A code can have 64 signs without a place to break; the words beside it stay whole. */
+.lab-sessions th[scope='row'] {
+  overflow-wrap: anywhere;
+}
+
 .ways,
 .running-list {
   padding-left: 18px;
