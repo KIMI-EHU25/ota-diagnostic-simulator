@@ -593,7 +593,7 @@ def seeded_vehicle(client: httpx.Client) -> dict[str, Any]:
     raise AssertionError("the seeded vehicle SYN-VEH-001 was not listed")
 
 
-def start_scenario(client: httpx.Client, scenario: str, *, speed: int) -> str:
+def start_scenario(client: httpx.Client, scenario: str, *, speed: int | str) -> str:
     """Create and start a session; an older release may answer with fewer fields."""
 
     created = client.post(

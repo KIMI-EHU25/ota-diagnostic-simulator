@@ -6,6 +6,7 @@ import asyncio
 import concurrent.futures
 import contextlib
 import functools
+import html
 import io
 import pathlib
 import re
@@ -680,6 +681,69 @@ def test_sessions_of_an_older_release_go_on_and_keep_what_they_have(
         if server is not None:
             server.stop()
         support.drop_database(db_urls, urls.database)
+
+
+@pytest.mark.parametrize("release", ["beta.1", "beta.2"])
+def test_the_report_of_an_older_session_keeps_its_policy_timeline_and_limits(
+    db_urls: DatabaseUrls, tmp_path: pathlib.Path, release: str
+) -> None:
+    """A silence that recovered, told by the new program as the old one stored it."""
+
+    commit, policy = {
+        "beta.1": (OLD_RELEASE, load_policy_v1()),
+        "beta.2": ("674c800476ae6657832104be4b2734e3330b146a", load_policy_v1_1()),
+    }[release]
+    urls = db_urls.with_database(support.derived_database_name(db_urls, "older_report"))
+    support.drop_database(db_urls, urls.database)
+    server = None
+    try:
+        old = _old_release(tmp_path / "old", commit)
+        for command in ("bootstrap", "migrate", "seed"):
+            assert _run_old(old, urls, "-m", "ota_sim.manage", command).wait(120) == 0, command
+        with _old_backend(old, urls) as client:
+            session = support.start_scenario(client, "missing_telemetry_recovery", speed="instant")
+            support.wait_for_sim_ms(client, session, 1_095_000)
+            path = f"/sessions/{session}/report"
+            before = client.get(path).json() if release == "beta.2" else None
+        stored, _ = support.stored_evidence(urls, session)
+
+        for command in ("migrate", "seed"):
+            assert support.run_manage(command, urls).returncode == 0
+        server = support.start_api_server(urls, tmp_path / "server.log")
+        with httpx.Client(base_url=server.api_url, timeout=30) as client:
+            report = client.get(path).json()
+            page = client.get(path, params={"format": "html"}).text
+            listed = client.get("/sessions").json()["items"]
+    finally:
+        if server is not None:
+            server.stop()
+        support.drop_database(db_urls, urls.database)
+
+    content = report["content"]
+    if before is not None:
+        # The old server had reports itself: the same content, to the last character.
+        assert content == before["content"]
+        assert report["content_sha256"] == before["content_sha256"]
+    assert [one["id"] for one in listed] == [session]
+    assert listed[0]["observed_outcome"] == "COMPLETED"
+    assert content["policy"]["version"] == policy.version
+    assert content["policy"]["hash"] == policy.policy_hash
+    assert content["policy"]["parameters"]["download_stalled_after_ms"] == 120_000
+    (finding,) = content["findings"]
+    assert finding["code"] == "TELEMETRY_STALE"
+    assert finding["uncertainty"] == policy.rule("TELEMETRY_STALE").uncertainty
+    assert [e["phase"] for e in finding["evidence_history"]] == [
+        "FINDING_OPENED",
+        "FINDING_RECOVERED",
+    ]
+    assert [e["sample_refs"] for e in finding["evidence_history"]] == [
+        e["sample_refs"] for e in stored["evidence_history"]
+    ]
+    assert finding["resolved_sim_ms"] == 695_000
+    times = [entry["sim_ms"] for entry in content["timeline"]]
+    assert times == sorted(times) and times[-1] == 1_095_000
+    for text in (*content["limitations"], policy.version, report["content_sha256"]):
+        assert html.escape(text) in page, text
 
 
 def test_missing_database_setting_stops_startup_and_names_the_variable(
