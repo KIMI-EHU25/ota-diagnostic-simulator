@@ -213,7 +213,9 @@ def check_knowledge(stack: Stack, details: dict[str, dict[str, Any]]) -> None:
             if known[f"OTA_DB_{name}_PASSWORD"] in config
         }
         check(found == PASSWORDS[service], f"{service}: knows the passwords {sorted(found)}")
-        check("OTA_EVALUATOR_TOKEN" not in config, f"{service}: no evaluator token")
+        # The backend has the setting, and it is empty.
+        token = re.search(r"OTA_EVALUATOR_TOKEN=[^\"]", config)
+        check(token is None, f"{service}: no evaluator token")
 
 
 def check_networks(stack: Stack, details: dict[str, dict[str, Any]]) -> None:
@@ -327,6 +329,30 @@ def check_isolation(stack: Stack) -> None:
             check("--reload" not in " ".join(programs), "backend: no reload mode")
 
 
+def check_lab() -> None:
+    """One session by the requests of the lab, through the address of the page."""
+
+    base = f"{PAGE}/api/v1"
+    scenarios = json.loads(call("GET", f"{base}/scenarios?limit=200")[1])["items"]
+    preset = next(item["id"] for item in scenarios if item["slug"] == "healthy")
+    code = f"SYN-{uuid.uuid4().hex[:10].upper()}"
+    vehicle = {"synthetic_code": code, "profile": "synthetic-sedan-lr-v1"}
+    status, body = call(
+        "POST", f"{base}/vehicles", vehicle | {"last_confirmed_version": "SYN-1.4.0"}
+    )
+    wanted = {"vehicle_id": json.loads(body).get("id"), "scenario_id": preset, "seed": 42}
+    status, body = call(
+        "POST", f"{base}/sessions", wanted | {"target_version": "SYN-1.5.0", "speed": "instant"}
+    )
+    check(status == 201, f"the lab makes a session: {status}")
+    made = [json.loads(body).get("id", "")]
+    command(made, "start")
+    wait_for(
+        "the session of the lab ends, completed",
+        lambda: sessions(made)[0].get("observed_outcome") == "COMPLETED",
+    )
+
+
 def start_second_backend(stack: Stack) -> subprocess.Popen[str]:
     return subprocess.Popen(
         ("docker", "compose", "run", "--rm", "--no-deps", "backend"),
@@ -394,6 +420,7 @@ def scenario(stack: Stack) -> None:
     print(versions, end="")
     check(versions.count(" ok\n") == 5, "five versions inside the containers")
     check_isolation(stack)
+    check_lab()
     second = start_second_backend(stack)
 
     status, body = call(

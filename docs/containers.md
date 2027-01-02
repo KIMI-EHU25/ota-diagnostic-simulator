@@ -87,6 +87,17 @@ Letters, digits and `. _ ~ -` are allowed. The last three can be changed later: 
 value and run `docker compose up --detach --wait`. The administrator password belongs to the
 data volume and stays the one of its first start.
 
+### The evaluation
+The page `evaluation.html` shows what really happened in an ended simulation. It asks for a token
+that you choose yourself. Without one it stays closed, which is the default. Set it in the shell or
+in `.env`; it needs visible ASCII characters without spaces:
+```bash
+OTA_EVALUATOR_TOKEN=choose-your-own docker compose up --detach --wait
+```
+Everybody who knows the token and uses this computer can then read the truth. Whoever wants to
+diagnose a vehicle without knowing it should not have it. Start again without the variable to close
+it.
+
 ## Seed
 Every start runs `bootstrap`, `migrate` and `seed`. They add what is missing and change no
 session. To run them again by hand, also while the backend runs:
@@ -216,7 +227,7 @@ docker compose down --rmi local
 - **No second backend.** One process owns the simulation. Do not scale the service: a second
   backend on the same database ends after 20 s without a change.
 - **No access to the hidden truth.** No evaluator token is set, so the API answers 403 there,
-  as it does without containers.
+  as it does without containers. [The evaluation](#the-evaluation) says how to set one.
 - **No automatic restart** and no automatic resume.
 - **No tests, no recorded demo.** For those see [quick-start.md](quick-start.md).
 

@@ -77,6 +77,8 @@ services:
       dockerfile: docker/backend.Dockerfile
     environment:
       <<: *app-urls
+      # Empty unless you set it: then nobody can read the truth of a simulation.
+      OTA_EVALUATOR_TOKEN: ${OTA_EVALUATOR_TOKEN:-}
     ports:
       - "127.0.0.1:${OTA_API_PORT:-8000}:8000"
     networks: [database, page]
