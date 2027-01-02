@@ -120,7 +120,7 @@ threshold text and a human-readable code, never a vehicle-specific guess.
 ## Adding a live adapter: the live page and other sources
 
 The live page (`frontend/live.html`, `src/live-main.tsx`) is a build of its own and runs
-only on your own computer: see [the quick start](quick-start.md#i-the-live-page). The published
+only on your own computer: see [the quick start](quick-start.md#i-the-live-pages). The published
 page contains the recording and no live source. Both use the same `ComparisonPage`. The live
 source in `frontend/src/source/live/` implements the same `ComparisonSource` as the recording.
 A source publishes `SourceState`:
@@ -156,7 +156,8 @@ belongs to the published recorded page, which has no links. `import.meta.env.LIV
 only in the live build and chooses the head there.
 
 Links between documents are ordinary links; inside the technician's document the view changes
-without a new page. The head has: for the technician Overview, History (`?view=history`) and Lab, for the lab and the evaluation Overview. The technician has no link to the evaluation.
+without a new page. The head has: for the technician Overview, History (`?view=history`) and Lab, for
+the lab and the evaluation Overview. The technician has no link to the evaluation.
 
 | What is kept apart | Checked by |
 |---|---|

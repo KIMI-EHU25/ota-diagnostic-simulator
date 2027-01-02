@@ -56,7 +56,7 @@ and use the program version that made the backup.
 ./scripts/check-m1.sh
 ./scripts/check.sh
 ```
-The first command needs no database. The second runs the complete backend suite with its own temporary PostgreSQL; it needs the programs of PostgreSQL 16 on the `PATH` and takes several minutes. One test makes its old database with the code of `v0.2.0-beta.1`, so it needs that tag; in a shallow clone run `git fetch --depth 1 origin tag v0.2.0-beta.1` first.
+The first command needs no database. The second runs the complete backend suite with its own temporary PostgreSQL; it needs the programs of PostgreSQL 16 on the `PATH` and takes several minutes. Some tests make their old database with the code of `v0.2.0-beta.1` and `v0.2.0-beta.2`, so they need both tags; in a shallow clone run `git fetch --depth 1 origin tag v0.2.0-beta.1` and the same for `v0.2.0-beta.2` first.
 ```bash
 cd frontend
 npm ci
@@ -175,7 +175,7 @@ Open the three files in a browser. One update failed, one completed, and one sta
 
 `last_event_id` now counts only events that a technician may see. Discard event cursors from earlier versions: load a new snapshot, then follow the stream from there.
 
-## I. The live page
+## I. The live pages
 Not in v0.2.0-beta.2: it needs the source on `main` (`git checkout main` in the clone) for the backend and the page. If the database was made with v0.2.0-beta.2, nothing has to be migrated.
 
 Needs Node 22.24.0 and the backend from C on port 8000. In a second terminal, in the folder of the clone:
@@ -185,14 +185,25 @@ npm ci
 npm run build:live
 npm run preview:live
 ```
-Open <http://127.0.0.1:4174/live.html> and press **Compare 50% Conditions**. All three vehicles stop 600 s after the start of the download. Look at them, save the reports, then press **Play**. **In detail** in the head of a column opens one vehicle with its values, charts, findings and log; **Back to the comparison** leads to the same run. One window of a browser has the live connection. The page runs only on your own computer and is tested in Chromium only.
+Open <http://127.0.0.1:4174/live.html>. The overview counts all stored sessions and has two ways to begin:
+
+- **Launch Demo Scenario** makes one vehicle, starts its update at 60x and opens its page. After about 7 seconds on the clock the download stops, and about 2 seconds later the finding opens, with the reports it stands on. The simulated update is meant to fail.
+- **Compare 50% Conditions** starts three vehicles. All three stop 600 s after the start of the download. Look at them, save the reports, then press **Play**. **In detail** in the head of a column opens one vehicle with its values, charts, findings and log; **Back to the comparison** leads to the same run.
+
+**History** lists every stored session with its report. **Lab** chooses what is simulated: one of four presets, the vehicle, the version, the seed and the speed. It shows before the start what will happen, and controls one session.
+
+When a session has ended, the lab also leads to its evaluation: what really happened, beside what the engine said. That needs a token of your choice. Start the backend with it, and type it on that page:
+```bash
+OTA_EVALUATOR_TOKEN=choose-your-own uv run --frozen uvicorn ota_sim.api.app:app
+```
+One window of a browser has the live connection. The pages run only on your own computer and are tested in Chromium only.
 
 ## J. Everything in containers
 Needs only Docker with Compose, no Python, Node or PostgreSQL. Not in v0.2.0-beta.2: it needs the source on `main`. On macOS start Docker Desktop or Colima first; on Linux use Docker Engine 28 or newer.
 ```bash
 docker compose up --build
 ```
-The first start takes a few minutes. Then open <http://localhost:5173> and press **Compare 50% Conditions**. The API documents are at <http://localhost:8000/docs>. Ctrl-C ends everything; your sessions are kept.
+The first start takes a few minutes. Then open <http://localhost:5173> and press **Launch Demo Scenario** or **Compare 50% Conditions**; [I](#i-the-live-pages) says what the pages show. The API documents are at <http://localhost:8000/docs>. Ctrl-C ends everything; your sessions are kept.
 
 If the ports 5173 and 8000 are in use:
 ```bash

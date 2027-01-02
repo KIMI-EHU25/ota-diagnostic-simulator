@@ -56,6 +56,7 @@ env:
     backend/tests/integration/test_isolation.py
     backend/tests/integration/test_manage_passwords.py
     backend/tests/integration/test_migrations.py
+    backend/tests/integration/test_overview.py
     backend/tests/integration/test_pools.py
     backend/tests/integration/test_runner_db.py
     backend/tests/integration/test_zz_log_hygiene.py

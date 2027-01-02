@@ -41,7 +41,7 @@ Three vehicles appear to be stuck at 50% during a software update. They are cont
 | What it is | a web page that replays recorded output of the engine | a program that simulates sessions now, with a database |
 | Where it runs | [in the browser](https://kimi-ehu25.github.io/ota-diagnostic-simulator/), nothing to install | only on your own computer |
 | What you can do | play, pause and move through one recording | start, pause, resume and cancel sessions, change their speed, compare them, follow them live, export reports |
-| How you use it | with the mouse | with live pages for the three conditions and for one vehicle in detail, on the same computer; everything through a REST API |
+| How you use it | with the mouse | with live pages on the same computer: an overview, the history, a lab that chooses what is simulated, the three conditions, and one vehicle in detail; everything through a REST API |
 | Data | synthetic | synthetic |
 
 **The public demo is recorded.** It is not connected to the backend or to a vehicle. The live pages run only on your own computer.
@@ -54,6 +54,8 @@ Three vehicles appear to be stuck at 50% during a software update. They are cont
 - **Recovery.** Each simulated second is one database transaction with a checkpoint. After a restart of the backend, interrupted sessions stay paused until somebody resumes them from their last committed second.
 - **An interface for technicians.** Snapshot, history and a live event stream. Clients can reconnect with a valid event cursor and get the committed events after it in order; they must handle duplicates.
 - **One vehicle in detail.** Every value with its age or as unknown, the four charts on one virtual axis with one cursor, each finding with the reports it stands on, a filtered event log, and the policy of the session. The page only looks: it sends no command.
+- **Overview, history and lab.** All sessions in numbers, each share and duration with the number of sessions behind it, and "no data" instead of a zero. The lab chooses preset, vehicle, version, seed and speed and shows before the start what will happen. The technician's pages get the ID of the session and nothing else from it.
+- **The truth beside the diagnosis.** When a session has ended, a person with the evaluator's token sees what really happened beside what the engine said, and what it could not know.
 - **Comparison and reports.** Two or three sessions at one moment; the three 50% conditions as one bundle that stops at a common point; a report as JSON or HTML whose timeline is checked against the stored visible events; delivered telemetry as CSV.
 
 ## Architecture and information boundaries
@@ -89,7 +91,7 @@ One process, Python 3.12, FastAPI, SQLAlchemy and PostgreSQL 16; React, TypeScri
 | see the demo | [open it](https://kimi-ehu25.github.io/ota-diagnostic-simulator/), nothing to install |
 | run the demo page locally | Node 22.24.0, then `./scripts/demo.sh` |
 | run simulations, compare the three conditions live | CPython 3.12.13, uv 0.12.3, PostgreSQL 16: [step by step](docs/quick-start.md) |
-| see the three conditions live on a page | source on `main`, not in v0.2.0-beta.2: start the backend, then [four commands](docs/quick-start.md#i-the-live-page) |
+| use the live pages: overview, demo scenario, three conditions, lab | source on `main`, not in v0.2.0-beta.2: start the backend, then [four commands](docs/quick-start.md#i-the-live-pages) |
 | run everything in containers | source on `main`, not in v0.2.0-beta.2: `docker compose up --build`, then open `http://localhost:5173`: [containers](docs/containers.md) |
 | look at the API | start the backend, open `http://localhost:8000/docs`; machine-readable: `/openapi.json` |
 | run the tests | `uv sync --frozen`, then `./scripts/check-m1.sh` (no database) or `./scripts/check.sh` (complete, with its own temporary PostgreSQL) |
@@ -116,7 +118,7 @@ Three problems found while building this, each with the assumption that proved i
 ## Limitations
 
 - Everything is synthetic, and the thresholds are design choices. Nothing here measures real vehicles, networks or technicians, and diagnostic accuracy has not been measured.
-- The demo is a recording. The live pages run only on your own computer. They start the three 50% conditions; other simulations are started through the REST API and can be opened in detail.
+- The demo is a recording. The live pages run only on your own computer.
 - One window of a browser has the live connection. Another window says so, marks its values as not current and offers to continue there.
 - For local use: no login, one process, not tested at production scale.
 - Legitimate local processing may satisfy the transfer-stall rule when the reported stage and telemetry do not distinguish it from a stalled download.
@@ -127,7 +129,7 @@ Three problems found while building this, each with the assumption that proved i
 
 ## Next steps
 
-1. Pages to choose a scenario, an overview and the history of sessions; a usability check with people who see the pages for the first time.
+1. A usability check with people who see the pages for the first time.
 2. Hardware experiments with an ESP32-S3 board: first the message protocol with a software stand-in, then a real download with telemetry, then a firmware update with recovery on this board.
 
 ## Related work
