@@ -1,5 +1,6 @@
 import { expect, test, type Browser, type Page } from '@playwright/test';
 import {
+  API,
   LIVE,
   VIRTUAL_TIME,
   cancelAll,
@@ -126,6 +127,30 @@ test('a reload in the middle, at each step', async ({ browser }) => {
     expect(idOf(page)).toBe(one(code));
     await window.close();
   }
+});
+
+test('a launch that was interrupted after the vehicle, opened in two windows at once', async ({
+  browser,
+}) => {
+  const { window, page, code, url } = await open(browser);
+  // Neither window can know whether the session of the interrupted launch is still on its way,
+  // so both look for ten seconds.  Only one of them may make it then.
+  const made = await fetch(`${API}/vehicles`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      synthetic_code: code,
+      profile: 'synthetic-sedan-lr-v1',
+      last_confirmed_version: 'SYN-1.4.0',
+    }),
+  });
+  expect(made.status).toBe(201);
+  const second = await window.context.newPage();
+  await Promise.all([page.goto(url), second.goto(url)]);
+  await Promise.all([arrived(page), arrived(second)]);
+  const id = one(code);
+  expect([idOf(page), idOf(second)]).toEqual([id, id]);
+  await window.close();
 });
 
 test('Back and Forward to a launch that did not end start nothing until the person says so', async ({
