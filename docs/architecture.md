@@ -431,6 +431,21 @@ stored session keeps its own policy row by hash; a version 1 diagnostic checkpoi
 is converted in its own form and resumes (a damaged one is refused).
 
 
+## The overview of all sessions
+
+`GET /api/v1/overview` counts all stored sessions in one repeatable-read moment of the
+technician's role; it reads the technician views only and is never cached. Every session is in
+exactly one of seven groups: cancelled; not over (created, running, paused); and after the end
+completed, failed or unconfirmed, by what the vehicle reported. The shares are of completed
+plus failed, with one decimal place, and `null` when there is none of both. Durations are
+virtual time from the first report of the download to the final report, of completed sessions
+only: the median, and the 95th percentile by nearest rank. When the report before the first one
+of the download was not delivered, nobody knows when the download began; the session is counted
+in `left_out` and has no duration. `open_findings` has the numbers by severity and names at most
+20, the most severe first; `recent` has the ten newest sessions in the order of
+`GET /api/v1/sessions`. An answer whose parts do not fit each other is refused with 500.
+
+
 ## Comparison, the three-session bundle, reports and ground truth
 
 `GET /api/v1/sessions/compare` (two or three distinct session ids, request order kept)

@@ -16,13 +16,14 @@ from contextlib import asynccontextmanager
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import FastAPI, Query, Request
+from fastapi import FastAPI, Query, Request, Response
 from sqlalchemy.exc import DisconnectionError, InterfaceError, OperationalError
 
 from ota_sim import ENGINE_VERSION
 from ota_sim.api import (
     comparison_report_routes,
     lab_reads,
+    overview,
     pagination,
     readiness,
     schemas,
@@ -426,6 +427,20 @@ def create_app(
         if row is None:
             raise ApiError.not_found()
         return schemas.ScenarioOut.model_validate(row)
+
+    @app.get(
+        "/api/v1/overview",
+        response_model=overview.Overview,
+        responses=_responses(),
+        tags=["sessions"],
+    )
+    async def read_overview(request: Request, response: Response) -> overview.Overview:
+        _check_query(request, frozenset())
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            return await overview.read_overview(technician_pool, session_out)
+        except technician_views.ContractRefused:
+            raise ApiError(500, "INTERNAL_ERROR") from None
 
     @app.get(
         "/api/v1/sessions",

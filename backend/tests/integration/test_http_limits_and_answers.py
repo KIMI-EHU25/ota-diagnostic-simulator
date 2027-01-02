@@ -139,6 +139,13 @@ EXPECTED_ANSWERS: dict[tuple[str, str], dict[str, str]] = {
         "500": INTERNAL,
         "503": UNAVAILABLE,
     },
+    ("/api/v1/overview", "get"): {
+        "200": SUCCESSFUL,
+        "413": PAYLOAD_TOO_LARGE,
+        "422": VALIDATION,
+        "500": INTERNAL,
+        "503": UNAVAILABLE,
+    },
     ("/api/v1/sessions", "get"): {
         "200": SUCCESSFUL,
         "413": PAYLOAD_TOO_LARGE,
@@ -309,6 +316,7 @@ SUCCESS_SCHEMAS: dict[tuple[str, str], str] = {
     ("/api/v1/vehicles/{vehicle_id}", "get"): "VehicleOut",
     ("/api/v1/scenarios", "get"): "ScenarioList",
     ("/api/v1/scenarios/{scenario_id}", "get"): "ScenarioOut",
+    ("/api/v1/overview", "get"): "Overview",
     ("/api/v1/sessions", "get"): "SessionList",
     ("/api/v1/sessions", "post"): "SessionOut",
     ("/api/v1/sessions/{session_id}", "get"): "SessionOut",
