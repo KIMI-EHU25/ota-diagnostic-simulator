@@ -190,7 +190,7 @@ Open <http://127.0.0.1:4174/live.html>. The overview counts all stored sessions 
 - **Launch Demo Scenario** makes one vehicle, starts its update at 60x and opens its page. After about 7 seconds on the clock the download stops, and about 2 seconds later the finding opens, with the reports it stands on. The simulated update is meant to fail.
 - **Compare 50% Conditions** starts three vehicles. All three stop 600 s after the start of the download. Look at them, save the reports, then press **Play**. **In detail** in the head of a column opens one vehicle with its values, charts, findings and log; **Back to the comparison** leads to the same run.
 
-**History** lists every stored session with its report. **Lab** chooses what is simulated: one of four presets, the vehicle, the version, the seed and the speed. It shows before the start what will happen, and controls one session.
+**History** lists every stored session with its report. **Lab** chooses what is simulated: one of four presets, the vehicle, the version, the seed and the speed. It shows before the start what will happen, controls one session, and lists the stored ones.
 
 When a session has ended, the lab also leads to its evaluation: what really happened, beside what the engine said. That needs a token of your choice. Start the backend with it, and type it on that page:
 ```bash

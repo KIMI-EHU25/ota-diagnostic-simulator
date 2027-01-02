@@ -177,8 +177,8 @@ vehicle, target version and speed. `inputs.ts` checks as the API does; the API h
 and `words.ts` says its refusals in words. The preview (`preview.ts`) is worked out from the settings
 of the preset and sends nothing but GET. `lab.html?session=ID` controls one session: it reads the
 state of the server twice a second while it runs, starts nothing by itself, and says beside each
-disabled command why it is not possible. The evaluation is linked here and in
-the list of sessions only, when a session has ended.
+disabled command why it is not possible. The evaluation is linked here and in the list of sessions
+only, when a session has ended.
 
 Below the preview stand the stored sessions (`Sessions.tsx`), ten at first and more on request, each
 with the way to its control; a launched demo is reached there as well. The list reads when the page
