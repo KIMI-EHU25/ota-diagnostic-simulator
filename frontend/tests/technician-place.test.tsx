@@ -51,12 +51,15 @@ describe('every page has the same head', () => {
   });
 
   it('lab and evaluation: the overview, and no way from one to the other', () => {
-    for (const page of [<LabPage key="lab" />, <EvaluationPage key="evaluation" />]) {
+    for (const page of [
+      <LabPage key="lab" search="" />,
+      <EvaluationPage key="evaluation" search={`?session=${ID}`} />,
+    ]) {
       const html = renderToStaticMarkup(page);
       expect(links(html)).toEqual(['Overview: live.html']);
       expect(html).toContain('Local live simulation, synthetic data');
       expect(html).toContain('It does not monitor a vehicle.');
-      expect(html).toContain('Not built yet');
+      expect(html).toContain('Loading the ');
     }
   });
 

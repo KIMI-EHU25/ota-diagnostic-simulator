@@ -17,18 +17,24 @@ describe('the three documents of the live build', () => {
   });
 
   it('each document has its own start file, and the shared piece counts for all three', () => {
-    expect(without(loadedBy(files, DOCUMENTS.technician))).toEqual([
-      'assets/frame.js',
-      'assets/live.css',
-      'assets/live.js',
-      'live.html',
+    const loads = Object.fromEntries(
+      (['technician', 'lab', 'evaluation'] as const).map((one) => [
+        one,
+        loadedBy(files, DOCUMENTS[one]),
+      ]),
+    );
+    const shared = loads.technician.filter(
+      (one) => loads.lab.includes(one) && loads.evaluation.includes(one),
+    );
+    expect(shared.flatMap((one) => files[one].modules)).toContain('src/frame/Head.tsx');
+    const own = (one: string) => without(loads[one].filter((file) => !shared.includes(file)));
+    expect(own('technician')).toEqual(['assets/live.css', 'assets/live.js', 'live.html']);
+    expect(own('lab')).toEqual(['assets/lab.css', 'assets/lab.js', 'lab.html']);
+    expect(own('evaluation')).toEqual([
+      'assets/evaluation.css',
+      'assets/evaluation.js',
+      'evaluation.html',
     ]);
-    for (const name of ['lab', 'evaluation'] as const) {
-      const loaded = without(loadedBy(files, DOCUMENTS[name]));
-      expect(loaded).toContain(`assets/${name}.js`);
-      expect(loaded).toContain('assets/frame.js');
-      expect(loaded).not.toContain('assets/live.js');
-    }
   });
 
   it('the program of each document is really looked at', () => {

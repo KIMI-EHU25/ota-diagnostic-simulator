@@ -5,6 +5,6 @@ import { EvaluationPage } from './EvaluationPage';
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <EvaluationPage />
+    <EvaluationPage search={window.location.search} />
   </StrictMode>,
 );
