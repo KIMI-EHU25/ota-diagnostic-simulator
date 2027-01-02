@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from ota_sim import server_log
+from ota_sim.runner.config import COMMAND_TIMEOUT_SECONDS
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -312,3 +313,15 @@ def test_a_log_file_that_cannot_be_written_refuses_the_start_with_one_sentence(
             assert result.stderr == f"OTA_LOG_FILE cannot be written: {reason}.\n"
     finally:
         closed.chmod(0o700)
+
+
+def test_the_lab_waits_clearly_longer_than_a_create_request_can_last() -> None:
+    """The lab sends a request again only after the lost one must have ended."""
+
+    source = (ROOT / "frontend" / "src" / "lab" / "make.ts").read_text(encoding="utf-8")
+    found = re.findall(r"^export const SETTLE_MS = ([\d_]+);$", source, flags=re.MULTILINE)
+    assert len(found) == 1, found
+    settle_seconds = int(found[0].replace("_", "")) / 1000
+    assert settle_seconds >= 1.5 * COMMAND_TIMEOUT_SECONDS, (
+        f"SETTLE_MS is {settle_seconds} s and the limit of the backend {COMMAND_TIMEOUT_SECONDS} s"
+    )

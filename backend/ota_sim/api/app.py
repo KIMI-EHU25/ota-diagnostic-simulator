@@ -46,7 +46,7 @@ from ota_sim.api.report_routes import NEW_SESSION_503
 from ota_sim.api.shutdown import ConnectionAbortMiddleware, ConnectionRegistry
 from ota_sim.persistence.pools import ApplicationPool, TechnicianPool, create_pools
 from ota_sim.persistence.settings import Settings, load_settings
-from ota_sim.runner.config import COMMAND_ANSWER_TIMEOUT_SECONDS
+from ota_sim.runner.config import COMMAND_ANSWER_TIMEOUT_SECONDS, COMMAND_TIMEOUT_SECONDS
 from ota_sim.runner.db import ConnectionLayerError
 from ota_sim.runner.service import RunnerSupervisor, RunnerUnavailable
 from ota_sim.runner.store import (
@@ -383,13 +383,14 @@ def create_app(
     )
     async def create_vehicle(request: Request, body: schemas.VehicleCreate) -> schemas.VehicleOut:
         _check_query(request, frozenset())
-        vehicle_id = await writes.create_vehicle(
-            app_pool,
-            synthetic_code=body.synthetic_code,
-            profile=body.profile,
-            last_confirmed_version=body.last_confirmed_version,
-        )
-        row = await technician_reads.get_vehicle(technician_pool, vehicle_id)
+        async with asyncio.timeout(COMMAND_TIMEOUT_SECONDS):
+            vehicle_id = await writes.create_vehicle(
+                app_pool,
+                synthetic_code=body.synthetic_code,
+                profile=body.profile,
+                last_confirmed_version=body.last_confirmed_version,
+            )
+            row = await technician_reads.get_vehicle(technician_pool, vehicle_id)
         if row is None:
             raise ApiError(500, "INTERNAL_ERROR")
         return schemas.VehicleOut.model_validate(row)
@@ -486,20 +487,21 @@ def create_app(
     async def create_session(request: Request, body: schemas.SessionCreate) -> schemas.SessionOut:
         _check_query(request, frozenset())
         try:
-            session_id = await writes.create_session(
-                app_pool,
-                vehicle_id=body.vehicle_id,
-                scenario_id=body.scenario_id,
-                target_version=body.target_version,
-                seed=body.seed,
-                speed=body.speed,
-                limits=settings.limits,
-            )
+            async with asyncio.timeout(COMMAND_TIMEOUT_SECONDS):
+                session_id = await writes.create_session(
+                    app_pool,
+                    vehicle_id=body.vehicle_id,
+                    scenario_id=body.scenario_id,
+                    target_version=body.target_version,
+                    seed=body.seed,
+                    speed=body.speed,
+                    limits=settings.limits,
+                )
+                # The response is read back through the technician view, never from write
+                # values, so a POST cannot reveal more than a GET.
+                return await session_response(session_id)
         except LimitExceeded as error:
             raise _limit_error(error) from None
-        # The response is read back through the technician view, never from write
-        # values, so a POST cannot reveal more than a GET.
-        return await session_response(session_id)
 
     @app.post(
         "/api/v1/sessions/{session_id}/start",

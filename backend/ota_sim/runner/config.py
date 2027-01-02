@@ -17,6 +17,9 @@ MAX_TIME_MS = 2_147_483_647
 # Serializes limit counting and creating/starting; acquired inside the transaction.
 LIMIT_LOCK_KEY = 0x4F54415F4C494D49  # "OTA_LIMI"
 # Every control command is bounded: a pool wait or a stuck task cannot hold an API answer.
+# So are POST /vehicles and POST /sessions as a whole.  They have no key against repetition:
+# a client that lost the answer waits until the request must have ended, looks, and only then
+# sends again.  SETTLE_MS in frontend/src/lab/make.ts is that wait and rests on this number.
 COMMAND_TIMEOUT_SECONDS = 5.0
 # The HTTP answer also reads the session through the technician pool after the commit;
 # the whole command, with that read, answers within 10 s.

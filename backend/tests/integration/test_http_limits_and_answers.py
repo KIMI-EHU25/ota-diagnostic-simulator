@@ -42,7 +42,11 @@ from ota_sim.api.errors import (
 from ota_sim.persistence.pools import ApplicationPool, TechnicianPool
 from ota_sim.persistence.settings import Settings, load_settings
 from ota_sim.runner.clock import ManualClock
-from ota_sim.runner.config import COMMAND_ANSWER_TIMEOUT_SECONDS, COMMAND_TIMEOUT_SECONDS
+from ota_sim.runner.config import (
+    COMMAND_ANSWER_TIMEOUT_SECONDS,
+    COMMAND_TIMEOUT_SECONDS,
+    LIMIT_LOCK_KEY,
+)
 
 from . import support
 from .support import DatabaseUrls, assert_error
@@ -2557,3 +2561,152 @@ def test_a_command_with_an_announced_but_incomplete_body_never_runs(
         assert len(support.list_items(api_client, "/sessions")) == before_count
 
     asyncio.run(rest())
+
+
+# --------------------------------------------------------------------------------------
+# The two routes without a key against repetition end as a whole within one limit
+# --------------------------------------------------------------------------------------
+
+# A client that lost the answer looks for ten seconds (SETTLE_MS of the lab) and then sends
+# again.  Whatever is stored later than that would be a second session.
+CLIENT_LOOKS_SECONDS = 10.0
+# The lock that counts the stored sessions does not concern a vehicle.
+HINDERED = [
+    (route, hindrance)
+    for route in ("/vehicles", "/sessions")
+    for hindrance in ("lock", "table", "pool", "reads", "commit")
+    if (route, hindrance) != ("/vehicles", "lock")
+]
+
+
+class _CommitFreezer(_DatabaseFreezer):
+    """Lets one COMMIT through to PostgreSQL and holds back everything after it."""
+
+    armed = False
+
+    def _pump(self, source: socket.socket, target: socket.socket) -> None:
+        with contextlib.suppress(OSError):
+            while data := source.recv(65536):
+                self._open.wait()
+                target.sendall(data)
+                if self.armed and b"COMMIT" in data:
+                    self.armed = False
+                    self.freeze()
+        for end in (source, target):
+            with contextlib.suppress(OSError):
+                end.shutdown(socket.SHUT_RDWR)
+
+
+@pytest.mark.parametrize(("route", "hindrance"), HINDERED)
+def test_a_create_route_ends_within_its_limit_and_stores_nothing_later(
+    answer_database: DatabaseUrls, route: str, hindrance: str
+) -> None:
+    """The limit covers the pool, every statement and the read of the answer.
+
+    Held up before the commit, the request answers 503 and no row appears after the
+    hindrance is gone.  Held up at the commit or after it, the answer is 503 as well and
+    the row is there at once, so a client that looks before it repeats finds it.
+    """
+
+    urls = answer_database
+
+    async def scenario() -> None:
+        from ota_sim.api.app import create_app
+
+        freezer = _CommitFreezer(urls)
+        app_url = freezer.app.render_as_string(hide_password=False)
+        technician_url = freezer.technician.render_as_string(hide_password=False)
+        app_pool, tech_pool = ApplicationPool(app_url), TechnicianPool(technician_url)
+        settings = Settings(
+            app_database_url=app_url,
+            technician_database_url=technician_url,
+            limits=load_settings().limits,
+        )
+        app = create_app(app_pool, tech_pool, settings)
+        code = f"SYN-LIMIT-{uuid.uuid4().hex[:8]}"
+        held = contextlib.AsyncExitStack()
+        try:
+            async with (
+                support.connected(urls.owner_dsn) as owner,
+                support.connected(urls.owner_dsn) as other,
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://testserver/api/v1",
+                    timeout=60.0,
+                ) as client,
+            ):
+                scenario_id = await owner.fetchval(
+                    "SELECT id FROM private.scenario_presets WHERE slug = 'healthy'"
+                )
+                vehicle_id = await owner.fetchval(
+                    "SELECT id FROM observed.vehicles WHERE synthetic_code = 'SYN-VEH-001'"
+                )
+
+                async def stored() -> int:
+                    return await owner.fetchval(
+                        "SELECT count(*) FROM observed.vehicles WHERE synthetic_code = $1", code
+                    ) + await owner.fetchval("SELECT count(*) FROM runner.update_sessions")
+
+                body = (
+                    {"synthetic_code": code, "profile": "p", "last_confirmed_version": "v"}
+                    if route == "/vehicles"
+                    else {
+                        "vehicle_id": str(vehicle_id),
+                        "scenario_id": str(scenario_id),
+                        "target_version": TARGET_VERSION,
+                    }
+                )
+                assert await stored() == 0
+                transaction = other.transaction()
+                await transaction.start()
+                if hindrance == "lock":
+                    await other.execute("SELECT pg_advisory_xact_lock($1)", LIMIT_LOCK_KEY)
+                elif hindrance == "table":
+                    table = (
+                        "observed.vehicles" if route == "/vehicles" else "runner.update_sessions"
+                    )
+                    await other.execute(f"LOCK TABLE {table} IN EXCLUSIVE MODE")
+                elif hindrance == "pool":
+                    for _ in range(10):
+                        await held.enter_async_context(app_pool.begin())
+                elif hindrance == "reads":
+                    for _ in range(3):
+                        await held.enter_async_context(tech_pool.begin())
+                else:
+                    freezer.armed = True
+
+                begun = time.monotonic()
+                response = await client.post(route, json=body)
+                took = time.monotonic() - begun
+                assert_error(response, 503, "DATABASE_UNAVAILABLE")
+                assert COMMAND_TIMEOUT_SECONDS - 0.5 <= took < CLIENT_LOOKS_SECONDS, took
+
+                # Seen by another connection at the moment of the answer, and never changed
+                # by what comes after the hindrance.
+                expected = 1 if hindrance in ("reads", "commit") else 0
+                assert await stored() == expected
+                await transaction.rollback()
+                await held.aclose()
+                freezer.thaw()
+                until = time.monotonic() + 3.0
+                while time.monotonic() < until:
+                    assert await stored() == expected
+                    await asyncio.sleep(0.1)
+                await _wait_until(
+                    lambda: (
+                        app_pool.engine.pool.checkedout() + tech_pool.engine.pool.checkedout() == 0
+                    ),
+                    timeout=10.0,
+                    what="every connection to return to its pool",
+                )
+                # The same request works again.
+                again = await client.post(route, json=body)
+                assert again.status_code == (409 if expected and route == "/vehicles" else 201)
+        finally:
+            freezer.thaw()
+            await held.aclose()
+            await app_pool.dispose()
+            await tech_pool.dispose()
+            freezer.close()
+
+    asyncio.run(scenario())
