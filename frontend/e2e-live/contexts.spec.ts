@@ -78,6 +78,7 @@ test('three documents with one head; / leads to the technician; opening one comm
         'technician GET /api/v1/overview',
         'technician GET /api/v1/sessions',
         'lab GET /api/v1/scenarios',
+        'lab GET /api/v1/sessions',
         'lab GET /api/v1/vehicles',
       ]),
     );

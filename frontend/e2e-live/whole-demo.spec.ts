@@ -88,8 +88,11 @@ test('from the button to the evaluation: one session, and only its ID goes from 
   // 4. To the lab, the control of this session, and the truth beside the finding.
   await head(page, 'Lab').click();
   await expect(page.getByRole('heading', { level: 1, name: 'Lab' })).toBeVisible();
-  // The lab has no list of sessions: a person writes the ID behind its address.
-  await page.goto(at(`/lab.html?session=${id}`));
+  await page
+    .getByRole('region', { name: 'Sessions' })
+    .getByRole('link', { name: code, exact: true })
+    .click();
+  await expect(page).toHaveURL(at(`/lab.html?session=${id}`));
   await expect(page.locator('[data-runner]')).toHaveAttribute('data-runner', 'FINISHED');
   await page.getByRole('link', { name: /^Evaluation/ }).click();
   await page.locator('input[type=password]').fill(TOKEN);
